@@ -3269,7 +3269,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, RAY_MISS, Role, Views};
+        use crate::ambient::{ALPHA, ALPHA_FALLBACK, AIR, DEPTH, LIGHT, RADIANCE, RAY_MISS, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3303,6 +3303,8 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::RayMiss => RAY_MISS,
+            Role::Alpha => ALPHA,
+            Role::AlphaFallback => ALPHA_FALLBACK,
         };
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
@@ -3320,12 +3322,13 @@ impl State {
                 }
                 Some(depth)
             }
-            Role::Radiance | Role::Air | Role::RayMiss => None,
+            Role::Radiance | Role::Air | Role::RayMiss | Role::Alpha | Role::AlphaFallback => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        let expect_volume = matches!(role, Role::Air | Role::Alpha | Role::AlphaFallback);
+        if of.Format.0 != format || volume != expect_volume {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
