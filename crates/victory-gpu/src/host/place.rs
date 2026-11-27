@@ -225,7 +225,7 @@ impl HostList {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
+                    let Some(between) = self.between_reused(host, len as u64) else {
                         return false;
                     };
                     unsafe {
@@ -233,6 +233,9 @@ impl HostList {
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        // Leave reusable intermediate buffer in COMMON so later
+                        // same-buffer copies in this list promote cleanly to COPY_DEST.
+                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                     }
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
@@ -281,6 +284,28 @@ impl HostList {
             wait_for_all(host, &self.list);
         }
         Some(between)
+    }
+
+    /// A reusable buffer on the card for same-buffer copies on this list,
+    /// grown by doubling as needed (older smaller buffers stay alive until reset).
+    fn between_reused(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+        let needed = len.max(64 << 10).next_multiple_of(1 << 16);
+        let mut slot = self.place_between.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buffer, cap)) = &*slot
+            && *cap >= needed
+        {
+            return Some(buffer.clone());
+        }
+        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+        let alloc = prev.saturating_mul(2).max(needed).next_multiple_of(1 << 16);
+        let buffer = host.uav_buffer(alloc)?;
+        name(&buffer, || format!("bytes between copies {alloc:#x}"));
+        let old = slot.replace((buffer.clone(), alloc));
+        drop(slot);
+        if let Some((old_buf, _)) = old {
+            self.keep(&old_buf);
+        }
+        Some(buffer)
     }
 
     /// A buffer on the card for this recording alone.

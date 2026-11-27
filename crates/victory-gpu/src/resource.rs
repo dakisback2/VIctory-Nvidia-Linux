@@ -2070,7 +2070,11 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            // Do not subtract `pool::texture_room()`: fragmented free holes
+            // inside non-empty texture pool blocks are still committed VRAM
+            // held by D3D12/Vulkan and can only be returned to the OS by
+            // evicting more idle textures until whole blocks empty out.
+            let used = used
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep(budget, used)
@@ -2156,6 +2160,75 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    // Always reclaim placed filled textures whose backing title memory has
+    // been unmapped by the title (dead weight), even below the VRAM pressure
+    // threshold. Bounded per 1 s sweep so VirtualQuery cost stays sub-ms.
+    const UNMAPPED_CHECK_LIMIT: usize = 512;
+    const UNMAPPED_IDLE_MS: u64 = 2_000;
+    static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let unmapped_from = UNMAPPED_FROM.load(Relaxed);
+    let mut checked = 0usize;
+    let mut last_at = 0usize;
+    for &at in all.range(unmapped_from..) {
+        if checked >= UNMAPPED_CHECK_LIMIT {
+            break;
+        }
+        last_at = at;
+        // SAFETY: as above.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0
+            || !r.host.placed.load(Relaxed)
+            || !fills(&r.desc)
+            || !crate::host::long_ago(used, UNMAPPED_IDLE_MS, IDLE_FRAMES)
+            || crate::texture::host_wrote(at)
+        {
+            continue;
+        }
+        let has_unheld = {
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            made.as_ref().is_some_and(|(host, _)| {
+                std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
+            })
+        };
+        if !has_unheld {
+            continue;
+        }
+        checked += 1;
+        if crate::texture::committed(r.data().cast_const(), 1) {
+            continue;
+        }
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), UNMAPPED_IDLE_MS, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            });
+            if idle {
+                crate::texture::unstage(at as This);
+                r.host.wanted.store(u32::MAX, Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        if let Some((host, _)) = gone {
+            r.host.gone.store(true, Relaxed);
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+            went += 1;
+            bytes += host.bytes;
+            if first.is_none() {
+                first = Some(at);
+            }
+            crate::host::retire(host);
+        }
+    }
+    UNMAPPED_FROM.store(
+        if checked >= UNMAPPED_CHECK_LIMIT { last_at.saturating_add(1) } else { 0 },
+        Relaxed,
+    );
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);

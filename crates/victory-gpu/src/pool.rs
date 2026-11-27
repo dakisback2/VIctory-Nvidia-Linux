@@ -27,20 +27,22 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
-const BLOCK: u64 = 64 << 20;
-/// Blocks with nothing in them that are kept.
+/// 16 MiB keeps fragmentation waste 4x smaller than 64 MiB blocks so draining
+/// blocks empty out and return real VRAM to D3D12/Vulkan, while still
+/// amortizing heap allocations across hundreds of textures per block.
+const BLOCK: u64 = 16 << 20;
+/// Blocks with nothing in them that are kept under moderate pressure.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
-/// The same of blocks of staging buffers, which are the PC's memory: run
-/// crash-1 held 5.2 GB of them.
+/// The same while the card has room ([`room`]): 256 MiB of them.
+const SPARE_KEPT: usize = 16;
+/// The same of blocks of staging buffers, which are the PC's memory.
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// [`SPARE_KEPT`] below 80 % ([`crate::host::keep_freed`]), [`SPARE`] below
+/// 90 %, and 0 at or above 90 %. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
@@ -65,7 +67,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 90 => 0,
+        Some([budget, used, ..]) if keep && budget > 0 && u128::from(used) * 100 < u128::from(budget) * 80 => SPARE_KEPT,
         _ => SPARE,
     }
 }
@@ -127,45 +130,60 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
-/// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// The free ranges of a block: start and length, never two that touch, plus
+/// the total free bytes for fullest-block-first packing.
+struct Ranges {
+    ranges: BTreeMap<u64, u64>,
+    bytes: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges { ranges: BTreeMap::from([(0, size)]), bytes: size }
+    }
+
+    fn fits(&self, len: u64, align: u64) -> bool {
+        self.bytes >= len
+            && self.ranges.iter().any(|(&start, &size)| {
+                let at = start.next_multiple_of(align);
+                at + len <= start + size
+            })
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let (start, size, at) = self.ranges.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
-        self.0.remove(&start);
+        self.ranges.remove(&start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.ranges.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.ranges.insert(at + len, start + size - at - len);
         }
+        self.bytes -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        let added = len;
+        if let Some((&before, &size)) = self.ranges.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.ranges.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.ranges.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.ranges.insert(start, len);
+        self.bytes += added;
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.bytes == size && self.ranges.get(&0) == Some(&size)
     }
 }
 
@@ -228,16 +246,21 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
+        // Fullest-ripe-block-first packing: prefer partially-filled blocks with
+        // the least free space so sparser draining blocks empty out cleanly and
+        // return whole heaps to D3D12/Vulkan instead of staying fragmented.
+        let mut best: Option<(bool, u64, usize)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
             if let Some(block) = block
                 && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
             {
-                found = Some((i, start));
-                break;
+                let key = (block.free.whole(BLOCK), block.free.bytes, i);
+                if best.is_none_or(|b| key < b) && block.free.fits(len, align) {
+                    best = Some(key);
+                }
             }
         }
+        let mut found = best.and_then(|(_, _, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
@@ -599,10 +622,46 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 79, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 80, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 89, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 90, 0, 0]), true), 0);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn fullest_block_packing_lets_draining_blocks_reclaim() {
+        let mut pool: Pool<u32> = Pool::new(0);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let q = BLOCK / 4;
+        // Fill block 0 (4 quarters) and block 1 (3 quarters).
+        let mut b0 = Vec::new();
+        for _ in 0..4 {
+            b0.push(pool.take(q, 1, 0, make).unwrap().0);
+        }
+        let mut b1 = Vec::new();
+        for _ in 0..3 {
+            b1.push(pool.take(q, 1, 0, make).unwrap().0);
+        }
+        assert_eq!(pool.blocks(), 2);
+        // Drain 3 of 4 pieces from block 0 so block 0 is sparse (3*q free)
+        // while block 1 is nearly full (1*q free).
+        for p in b0.drain(..3) {
+            pool.give(p, 0);
+        }
+        // A new allocation at t=REST must pack into block 1 (fuller), NOT
+        // re-contaminate sparse block 0.
+        let (packed, _, _) = pool.take(q, 1, REST, make).unwrap();
+        assert_eq!(packed.block, b1[0].block);
+        // Giving back block 0's last piece lets block 0 empty out and reclaim.
+        pool.give(b0.pop().unwrap(), REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.blocks(), 1);
     }
 
     #[test]

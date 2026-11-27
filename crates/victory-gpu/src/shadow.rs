@@ -2814,6 +2814,11 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    // Prune dead Weak references so CARDED stays bounded over long sessions.
+    CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|w| w.strong_count() > 0);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2821,10 +2826,12 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let ram_idle = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let vram_idle = crate::host::vram_window_idle_ms(crate::host::host().and_then(|h| h.video_memory())).min(ram_idle);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
+                let idle_ms = if s.mapped || s.card.is_some() { vram_idle } else { ram_idle };
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
