@@ -2589,6 +2589,20 @@ pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
 
+/// Whether `Host::present_planes` settles the frame's in-flight submissions
+/// before returning (`VICTORY_SETTLE_PRESENT=0` restores async presents).
+///
+/// Even with `VICTORY_THIN=1` / `VICTORY_ASYNC_SUBMIT=1` (where the title's
+/// recording threads stay one frame ahead), overlapping Frame N+1's GPU
+/// submissions with Frame N's still-in-flight work behind an async present
+/// causes 1-frame stretched character polygons when `VICTORY_CARD_STEPS` is
+/// active. Settling at present on the submit thread keeps async recording and
+/// mid-frame `card_steps` active while eliminating cross-frame GPU overlap.
+fn settle_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SETTLE_PRESENT").is_none_or(|v| v != "0"))
+}
+
 /// The relay's first stage (`VICTORY_RELAY=1`; off by default; it turns
 /// [`late`] on at stage 3 unless `VICTORY_LATE_WAIT` says another stage,
 /// and is off with it, in the timing run and with kept snapshots).
@@ -2930,14 +2944,14 @@ fn flying() -> bool {
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
-    let (written, copies) = {
+    let (written, writers) = {
         let line = line();
         if line.written.is_empty() {
             return None;
         }
-        (line.written.clone(), card_steps::copies(&line))
+        (line.written.clone(), card_steps::flight_writers(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&writers, runs).then_some(WHY_READ))
 }
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
@@ -3603,9 +3617,7 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                if card_steps::stage() > 0 {
-                    line.landing = card_steps::writers(&items);
-                }
+                line.landing = card_steps::writers(&items);
                 break Ok(items);
             }
         };
@@ -5645,7 +5657,8 @@ impl Host {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
-                    blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    blocked_by(&line.written, runs, false).is_none()
+                        && !card_steps::copied_read(&card_steps::flight_writers(line), runs)
                 });
             } else {
                 self.settle(&mut submitted, why);
@@ -9256,7 +9269,7 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let slot = if late_free_present() && !read_now {
+            let slot = if late_free_present() && !settle_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;

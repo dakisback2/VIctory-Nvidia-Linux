@@ -134,7 +134,7 @@ pub(super) struct Writer {
     copy: bool,
 }
 
-/// What `items` of the line write.
+/// What `items` of the line write, in chronological order.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     let mut out = Vec::new();
     for item in items {
@@ -172,36 +172,41 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     out
 }
 
-/// The destinations of copies done here that have not landed.
-pub(super) fn copies(line: &Line) -> Vec<Writer> {
-    if stage() < 2 {
-        return Vec::new();
-    }
-    let flying = line.line.iter().filter_map(|l| match l {
-        Late::Run(flight) => flight.own.as_ref(),
-        _ => None,
-    });
-    let landing = line.landing.iter().filter(|w| w.copy).map(|w| Writer {
-        shadow: w.shadow.clone(),
-        ..*w
-    });
-    flying.flat_map(Taken::copied).chain(landing).collect()
+/// What flights currently landing and flights still in the air write, in
+/// chronological order (oldest first: `line.landing` before `line.line`).
+pub(super) fn flight_writers(line: &Line) -> Vec<Writer> {
+    let mut out: Vec<Writer> = line
+        .landing
+        .iter()
+        .map(|w| Writer {
+            shadow: w.shadow.clone(),
+            ..*w
+        })
+        .collect();
+    out.extend(writers(&line.line));
+    out
 }
 
-/// Whether `runs` refresh another host copy of a destination in `copies`,
-/// or read it in a step that flights are not waited for otherwise
-/// (`Step::Host`): that reads title memory, where the copy is not yet.
-pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
-    if copies.is_empty() {
+/// Whether `runs` refresh a host copy over title memory that a flight in the
+/// air (or currently landing) writes through a *different* host copy (or a
+/// copy done on the card that has not landed), or read a card-step copy's
+/// destination in a step that flights are not waited for otherwise.
+pub(super) fn copied_read(writers: &[Writer], runs: &[&HostList]) -> bool {
+    if writers.is_empty() {
         return false;
     }
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) => copies
-                .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+            Step::Refresh(shadow, at, len) => writers.iter().any(|w| {
+                w.from < *at + *len
+                    && *at < w.to
+                    && match &w.shadow {
+                        Some(s) => !Arc::ptr_eq(s, shadow),
+                        None => w.copy,
+                    }
+            }),
+            Step::Host(_, (from, to)) => writers.iter().any(|w| w.copy && w.from < *to && *from < w.to),
+            Step::Plane((at, len), _) => writers.iter().any(|w| w.copy && w.from < at.saturating_add(*len) && *at < w.to),
             _ => false,
         })
     })
@@ -219,7 +224,19 @@ enum Does {
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    /// `waits_yes`: reads `src` on the CPU while a flight may write it (`Waits::Yes`).
+    /// `waits_readers`: a flight may write `src` or `dst`, so `prepare(false)` does
+    /// not write `dst` to title memory (`Waits::ForReaders`); any non-taken CPU
+    /// reader of `dst` in the submission would read stale title memory.
+    /// `from_cpu`: `prepare` reads `src` from title memory on the CPU.
+    Placed {
+        dst: usize,
+        src: usize,
+        len: usize,
+        waits_yes: bool,
+        waits_readers: bool,
+        from_cpu: bool,
+    },
     /// Anything, anywhere.
     Run,
 }
@@ -269,6 +286,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
+            Does::Placed { waits_yes: true, .. } => return Err("a copy at its place reads what a flight writes"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
@@ -309,19 +327,43 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     }
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
-    // behind it that read or write its bytes.
+    // behind it that read or write its bytes. Also, if a flight in the air may
+    // write its source or destination (`waits_readers`), `Placed::prepare(false)`
+    // leaves title memory at `dst` untouched, so any non-taken CPU reader of
+    // `dst` in this submission would read stale bytes.
+    let mut placed_unwritten: Vec<(usize, usize)> = Vec::new();
     for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
-            && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
-        {
-            let (to, from) = ((dst, dst + len), (src, src + len));
-            let in_the_way = |i: usize| {
-                reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+        if let Does::Placed { dst, src, len, waits_readers, .. } = *d {
+            if waits_readers {
+                placed_unwritten.push((dst, dst + len));
+            }
+            if touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)) {
+                let (to, from) = ((dst, dst + len), (src, src + len));
+                let in_the_way = |i: usize| {
+                    reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+                };
+                let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
+                *behind = found.map(|i| (p, i));
+                if !by_order || found.is_some() {
+                    return Err(BEHIND_PLACED);
+                }
+            }
+        }
+    }
+    if !placed_unwritten.is_empty() {
+        join_ranges(&mut placed_unwritten, []);
+        for (i, d) in does.iter().enumerate() {
+            if taken[i] {
+                continue;
+            }
+            let reads_unwritten = match *d {
+                Does::Copy { src, len, .. } | Does::Fill { src, len, .. } => touched(&placed_unwritten, (src, src + len)),
+                Does::Read { from, to, .. } => touched(&placed_unwritten, (from, to)),
+                Does::Placed { src, len, from_cpu: true, .. } => touched(&placed_unwritten, (src, src + len)),
+                _ => false,
             };
-            let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
-            *behind = found.map(|i| (p, i));
-            if !by_order || found.is_some() {
-                return Err(BEHIND_PLACED);
+            if reads_unwritten {
+                return Err("a CPU step reads what a copy at its place left out of title memory");
             }
         }
     }
@@ -453,7 +495,17 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     to: *at + *len,
                 },
                 Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => {
+                    let waits = p.waits(written);
+                    Does::Placed {
+                        dst: p.dst,
+                        src: p.src,
+                        len: p.len,
+                        waits_yes: matches!(waits, place::Waits::Yes),
+                        waits_readers: matches!(waits, place::Waits::ForReaders),
+                        from_cpu: p.from_cpu(),
+                    }
+                }
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
@@ -562,7 +614,10 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    let constants = source
+        | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -661,18 +716,18 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
-        let (written, copies) = {
+        let (written, writers) = {
             let line = line();
             if line.written.is_empty() {
                 return None;
             }
-            (line.written.clone(), copies(&line))
+            (line.written.clone(), flight_writers(&line))
         };
         blocked_by(&written, runs, false)?;
-        let taken = if copied_read(&copies, runs) {
-            Err("a copy done on the card is read through another host copy")
+        let taken = if copied_read(&writers, runs) {
+            Err("a host copy refreshes memory a flight writes through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, writers, runs)
         };
         match taken {
             Ok(taken) => taken,
@@ -686,7 +741,7 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], mut writers: Vec<Writer>, runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
@@ -694,15 +749,6 @@ impl Host {
             return Ok(None);
         }
         spent.next("steps on the card: what holds their bytes");
-        let mut writers = {
-            let line = line();
-            let mut all = writers(&line.line);
-            all.extend(line.landing.iter().map(|w| Writer {
-                shadow: w.shadow.clone(),
-                ..*w
-            }));
-            all
-        };
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
@@ -1022,7 +1068,14 @@ mod tests {
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = Does::Placed {
+            dst: 2000,
+            src: 3000,
+            len: 64,
+            waits_yes: false,
+            waits_readers: false,
+            from_cpu: false,
+        };
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
@@ -1039,6 +1092,30 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+
+        // A placed copy with `Waits::Yes` refuses even when another fill is taken.
+        let placed_yes = Does::Placed {
+            dst: 2000,
+            src: 3000,
+            len: 64,
+            waits_yes: true,
+            waits_readers: false,
+            from_cpu: true,
+        };
+        assert!(plan(&[fill(5000, 64, true), placed_yes], 2, true, &mut None).is_err());
+
+        // A placed copy with `Waits::ForReaders` (`prepare(false)` skips title memory)
+        // refuses when any non-taken CPU step reads `dst`, even if an unrelated fill is taken.
+        let placed_readers = Does::Placed {
+            dst: 2000,
+            src: 3000,
+            len: 64,
+            waits_yes: false,
+            waits_readers: true,
+            from_cpu: false,
+        };
+        assert!(plan(&[fill(5000, 64, true), placed_readers, fill(2016, 16, false)], 2, true, &mut None).is_err());
+        assert!(plan(&[fill(5000, 64, true), placed_readers, fill(6000, 16, false)], 2, true, &mut None).is_ok());
     }
 
     /// Whatever the steps, done level by level (in a level every read
