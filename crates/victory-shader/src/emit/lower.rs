@@ -5064,6 +5064,41 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// `waveReadLaneAt(x, lane)` guarded against reading an inactive host lane
+    /// on non-RDNA hosts (NVIDIA `SHFL.IDX` returns undefined values when the
+    /// target lane has diverged or exited, whereas RDNA `v_readlane_b32` reads
+    /// the lane's VGPR regardless of EXEC).
+    fn safe_read_lane(&mut self, x: V, lane: V) -> V {
+        if host_rdna() != 0 {
+            return self.read_lane(x, lane);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let k31 = self.s.m.i32(31);
+        let k32 = self.s.m.i32(32);
+        let k64 = self.s.m.i32(64);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let mask = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let lo = self.s.m.extract(c, mask, 0);
+        let hi = self.s.m.extract(c, mask, 1);
+        let lower = self.s.m.cmp(c, pred::IULT, lane, k32);
+        let word = self.s.m.select(c, lower, lo, hi);
+        let shift = self.s.m.bin(c, Bin::And, lane, k31);
+        let bit = self.s.m.bin(c, Bin::LShr, word, shift);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let in_range = self.s.m.cmp(c, pred::IULT, lane, k64);
+        let has_bit = self.s.m.cmp(c, pred::NE, bit, zero);
+        let active = self.s.m.bin(c, Bin::And, in_range, has_bit);
+        let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let safe = self.s.m.select(c, active, lane, me);
+        let read = self.read_lane(x, safe);
+        self.s.m.select(c, active, read, zero)
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -8992,7 +9027,7 @@ impl<'a> Lower<'a> {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                         let k31 = self.s.m.i32(31);
                         let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
-                        let r = self.read_lane(a, here);
+                        let r = self.safe_read_lane(a, here);
                         return int(self, r);
                     }
                     if self.local {
@@ -9000,7 +9035,7 @@ impl<'a> Lower<'a> {
                     }
                     if self.exchange.as_ref().is_some_and(|e| e.1) {
                         // a group of 32 or fewer: the lane is in this host wave
-                        let r = self.read_lane(a, lane);
+                        let r = self.safe_read_lane(a, lane);
                         return int(self, r);
                     }
                     // the lane that holds it may be in the other host wave: it gives it through LDS
@@ -9023,7 +9058,7 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
-                let r = self.read_lane(a, lane);
+                let r = self.safe_read_lane(a, lane);
                 int(self, r)
             }
             "v_writelane_b32" => {
@@ -13777,5 +13812,30 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn v_readlane_guards_inactive_lanes_on_non_rdna() {
+        // v_readlane_b32 s4, v0, 5; v_mov_b32 v1, s4; ds_write_b32 v0, v1; s_endpgm
+        // (VOP3 opcode 0x360 = v_readlane_b32, dst=s4, src0=v0 (256), src1=inline 5 (133))
+        let words = [
+            (0xD5u32 << 24) | (0x360u32 << 16) | 4,
+            256 | (133u32 << 9),
+            0x7E02_0204, // v_mov_b32 v1, s4
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let prev = super::TEST_RDNA.replace(Some(0));
+        let non_rdna = lower_wave(&words, vec![], vec![], false).unwrap();
+        super::TEST_RDNA.set(Some(1));
+        let rdna = lower_wave(&words, vec![], vec![], false).unwrap();
+        super::TEST_RDNA.set(prev);
+
+        assert!(non_rdna.wave_ops && rdna.wave_ops);
+        assert!(
+            non_rdna.dxil.len() > rdna.dxil.len(),
+            "non-RDNA v_readlane_b32 should emit active-lane ballot guard"
+        );
     }
 }
