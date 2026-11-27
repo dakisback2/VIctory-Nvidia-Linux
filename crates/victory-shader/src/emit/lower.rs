@@ -510,11 +510,15 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         if st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
+        // Blocks reachable from the lane branch before a strict post-dominator
+        // of `d`. `d` itself is excluded from the stop condition (`b != d`) so
+        // a divergent loop whose back edge returns to `d` (including a
+        // self-loop or a loop latch) marks `d` and the whole loop body as
+        // divergent rather than treating `d` as an all-lane block.
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || (b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1) {
                 continue;
             }
             seen[b] = true;
@@ -13836,6 +13840,147 @@ mod tests {
         assert!(
             non_rdna.dxil.len() > rdna.dxil.len(),
             "non-RDNA v_readlane_b32 should emit active-lane ballot guard"
+        );
+    }
+
+    #[test]
+    fn all_lane_blocks_marks_divergent_loops_and_latches() {
+        use structure::LaneExit;
+        let check = |words: &[u32]| {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, true, 256).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let all = super::all_lane_blocks(&st).unwrap();
+            (st, all)
+        };
+
+        // 1. Divergent self-loop: blk 0 -> blk 1 (back to 1 or exit to 2).
+        // `lane_regions` must not stop at `b == d` (self-post-dominance), so
+        // blk 1 is divergent (`all[1] == false`) while entry/exit stay all-lane.
+        let (st, all) = check(&[
+            0xBE82_0480, // blk 0: s_mov_b64 s[2:3], 0
+            0x4A00_0081, // blk 1: v_add_nc_u32 v0, 1, v0
+            0x7D84_0080, //        v_cmp_eq_u32 vcc, 0, v0
+            0x8882_026A, //        s_or_b64 s[2:3], vcc, s[2:3]
+            0x8AFE_027E, //        s_andn2_b64 exec, exec, s[2:3]
+            0xBF89_FFFB, //        s_cbranch_execnz -> blk 1
+            0x88FE_027E, // blk 2: s_or_b64 exec, exec, s[2:3]
+            0x7E02_0280, //        v_mov_b32 v1, 0
+            S_ENDPGM,
+        ]);
+        assert!(matches!(
+            st.exits[1],
+            LaneExit::Branch { taken: 1, not_taken: 2, .. }
+        ));
+        assert_eq!(all, vec![true, false, true]);
+
+        // 2. Divergent multi-block loop: blk 0 -> blk 1 (header) -> blk 2 (latch -> {1, 3}).
+        // Both header and latch must be marked divergent; entry and exit stay all-lane.
+        let (st, all) = check(&[
+            0xBE82_0480, // blk 0: s_mov_b64 s[2:3], 0
+            0x4A00_0081, // blk 1: v_add_nc_u32 v0, 1, v0
+            0xBF82_0000, //        s_branch -> blk 2
+            0x7D84_0080, // blk 2: v_cmp_eq_u32 vcc, 0, v0
+            0x8882_026A, //        s_or_b64 s[2:3], vcc, s[2:3]
+            0x8AFE_027E, //        s_andn2_b64 exec, exec, s[2:3]
+            0xBF89_FFFA, //        s_cbranch_execnz -> blk 1
+            0x88FE_027E, // blk 3: s_or_b64 exec, exec, s[2:3]
+            0x7E02_0280, //        v_mov_b32 v1, 0
+            S_ENDPGM,
+        ]);
+        assert!(matches!(
+            st.exits[2],
+            LaneExit::Branch { taken: 1, not_taken: 3, .. }
+        ));
+        assert_eq!(all, vec![true, false, false, true]);
+
+        // 3. Control: acyclic divergent branch (`blk 0 -> {1, 2}`, `1 -> 2`).
+        // The branch header (blk 0) and post-dominating merge (blk 2) stay all-lane.
+        let (st, all) = check(&[
+            0x7D84_0080, // blk 0: v_cmp_eq_u32 vcc, 0, v0
+            0xBE82_3C6A, //        s_and_saveexec_b64 s[2:3], vcc
+            0xBF88_0001, //        s_cbranch_execz -> blk 2
+            0x7E02_0281, // blk 1: v_mov_b32 v1, 1
+            0xBEFE_0402, // blk 2: s_mov_b64 exec, s[2:3]
+            0x7E04_0280, //        v_mov_b32 v2, 0
+            S_ENDPGM,
+        ]);
+        assert!(matches!(
+            st.exits[0],
+            LaneExit::Branch { taken: 2, not_taken: 1, .. }
+                | LaneExit::Branch { taken: 1, not_taken: 2, .. }
+        ));
+        assert_eq!(all, vec![true, false, true]);
+    }
+
+    #[test]
+    fn wave64_on_wave32_refuses_exchange_barrier_in_divergent_self_loop() {
+        // Wave64 compute shader (64 threads -> two host wave32 halves exchanging via LDS)
+        // with a per-lane v_readfirstlane_b32 inside a divergent self-loop. Lowering must
+        // refuse rather than emit a group barrier (BAR.SYNC) inside the divergent loop.
+        let words = [
+            // Cross-half op in entry so wave32 lowering enables half-wave LDS exchange.
+            (0xD5u32 << 24) | (0x360u32 << 16) | 6,
+            256 | (133u32 << 9), // v_readlane_b32 s6, v0, 5
+            0x7E02_0206,         // v_mov_b32 v1, s6
+            0xBE82_0480,         // s_mov_b64 s[2:3], 0
+            // blk 1 (divergent self-loop):
+            0x7E08_0500, // v_readfirstlane_b32 s4, v0
+            0x4A02_0204, // v_add_nc_u32 v1, s4, v1
+            0x4A00_0081, // v_add_nc_u32 v0, 1, v0
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0x8882_026A, // s_or_b64 s[2:3], vcc, s[2:3]
+            0x8AFE_027E, // s_andn2_b64 exec, exec, s[2:3]
+            0xBF89_FFF9, // s_cbranch_execnz -> blk 1
+            // blk 2 (reconverged):
+            0x88FE_027E, // s_or_b64 exec, exec, s[2:3]
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (2 << 1),
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let prev = super::TEST_HOST_WAVE.replace(Some(32));
+        let res = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::TEST_HOST_WAVE.set(prev);
+        let err = match res {
+            Err(err) => err,
+            Ok(_) => panic!("divergent self-loop v_readfirstlane_b32 must not lower with exchange barriers"),
+        };
+        assert!(
+            matches!(
+                err,
+                crate::ShaderError::Unsupported {
+                    what: "a first-lane read where not every lane runs",
+                    ..
+                }
+            ),
+            "expected divergent first-lane read refusal, got {err:?}"
         );
     }
 }
