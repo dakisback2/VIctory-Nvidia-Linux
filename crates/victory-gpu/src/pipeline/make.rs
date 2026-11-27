@@ -120,7 +120,8 @@ impl Pending {
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
-            || scene_input;
+            || scene_input
+            || shaders.iter().any(|s| s.is_bake);
         let left_out = left_out(&shaders);
         Pending {
             screen,

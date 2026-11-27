@@ -142,23 +142,23 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
 /// of the card (`used`: actual D3D12 local usage plus what is kept free for
-/// buffers and targets) is under 82 % of its budget, else enough to come
-/// down to 78 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
+/// buffers and targets) is under 86 % of its budget, else enough to come
+/// down to 82 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
 /// all that are idle; `=1`: that rule with its two longer times.
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    const SHORT_MS: u64 = 1_500;
+    const IDLE_MS: u64 = 15_000;
+    const SHORT_MS: u64 = 4_000;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(82) {
+    if used < share(86) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(90) {
-        (IDLE_MS, used - share(78))
+    } else if used < share(94) {
+        (IDLE_MS, used - share(82))
     } else {
-        (SHORT_MS, used - share(78))
+        (SHORT_MS, used - share(82))
     }
 }
 
@@ -10819,13 +10819,13 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 81 * gib).0, 600_000);
-        // Past 82 %: the longest idle ones, enough to come down to 78 %.
-        let (ms, bytes) = vram_keep(100 * gib, 85 * gib);
-        assert_eq!((ms, bytes), (5_000, 7 * gib));
-        assert_eq!(vram_keep(100 * gib, 90 * gib), (1_500, 12 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 42 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
+        assert_eq!(vram_keep(100 * gib, 85 * gib).0, 600_000);
+        // Past 86 %: the longest idle ones, enough to come down to 82 %.
+        let (ms, bytes) = vram_keep(100 * gib, 88 * gib);
+        assert_eq!((ms, bytes), (15_000, 6 * gib));
+        assert_eq!(vram_keep(100 * gib, 94 * gib), (4_000, 12 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (4_000, 38 * gib));
+        assert_eq!(vram_keep(0, 7).0, 15_000);
         assert_eq!(super::vram_window_idle_ms(Some([100, 79, 0, 0])), u64::MAX);
         assert_eq!(super::vram_window_idle_ms(Some([100, 80, 0, 0])), 5_000);
         assert_eq!(super::vram_window_idle_ms(Some([100, 90, 0, 0])), 2_500);

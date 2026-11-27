@@ -1730,7 +1730,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            // Do not subtract `pool::texture_room()`: match `let_go_idle()`'s
+            // exact committed-VRAM measurement so `room()` pauses new uploads
+            // before `vram_keep()` starts evicting.
+            used + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
@@ -1788,12 +1791,10 @@ pub(crate) fn room_lately() -> bool {
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 90 unless
-/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
-/// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
-/// textures wait (runs 170-174); the card copies of title buffers from
-/// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
+/// textures picked by index are made ([`room`]): 84 unless
+/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). Staying below
+/// [`crate::host::vram_keep`]'s 86% eviction trigger keeps a hysteresis band
+/// so uploads pause before eviction starts thrashing live textures.
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1801,7 +1802,7 @@ fn room_percent() -> u64 {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+            .map_or(84, |percent| percent.clamp(50, 97))
     })
 }
 
@@ -2195,7 +2196,8 @@ pub(crate) fn let_go_idle() {
             continue;
         }
         checked += 1;
-        if crate::texture::committed(r.data().cast_const(), 1) {
+        let len = footprint(&r.desc).map_or(1, |f| f.size as usize).max(1);
+        if crate::texture::mapped_bytes(r.data().cast_const(), len) > 0 {
             continue;
         }
         let gone = {

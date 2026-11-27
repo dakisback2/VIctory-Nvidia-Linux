@@ -60,6 +60,10 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Whether the container's embedded shader name identifies a decoration
+    /// bake shader (`BakeDecorations`), so all ~350 MRT variants get
+    /// synchronous texture flushing and screen-priority pipeline wait budgets.
+    pub(crate) is_bake: bool,
     container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
@@ -113,6 +117,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                is_bake: bytes
+                    .windows(b"BakeDecorations".len())
+                    .any(|w| w == b"BakeDecorations"),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
