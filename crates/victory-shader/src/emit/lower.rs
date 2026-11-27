@@ -1481,6 +1481,20 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if let StageIo::Ps {
+            db_shader_control, ..
+        } = x.native.io
+        {
+            // `DB_SHADER_CONTROL` bit 12 (`DEPTH_BEFORE_SHADER`): the console
+            // pixel shader declared `[earlydepthstencil]`. Without this flag,
+            // D3D12/vkd3d-proton runs UAV-writing pixel shaders in Late-Z so
+            // occluded glass/alpha prepasses write their UAVs before depth
+            // rejection.
+            const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+            if db_shader_control & DEPTH_BEFORE_SHADER != 0 {
+                s.flags |= flags::FORCE_EARLY_DEPTH_STENCIL;
+            }
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })

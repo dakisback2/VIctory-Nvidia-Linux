@@ -102,8 +102,12 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
-    pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// Pixel shader `[earlydepthstencil]` (`m_bForceEarlyDepthStencil`,
+    /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`): depth and stencil tests run
+    /// before the shader, even when it writes UAVs. No `SFI0` bit.
+    pub const FORCE_EARLY_DEPTH_STENCIL: u64 = 1 << 3;
+    pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -788,6 +792,16 @@ impl Shader {
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
+        }
+        // DXIL forbids `ForceEarlyDepthStencil` on pixel shaders that export
+        // coverage (14), depth (17..=19), or stencil ref (20).
+        if self.pixel
+            && self
+                .outputs
+                .iter()
+                .any(|o| matches!(o.kind, 14 | 17..=20))
+        {
+            self.flags &= !flags::FORCE_EARLY_DEPTH_STENCIL;
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).

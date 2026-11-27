@@ -3133,4 +3133,73 @@ mod barycentric_tests {
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
     }
+
+    /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` (bit 12) sets DXIL shader flag
+    /// `ForceEarlyDepthStencil` (`1 << 3`) without adding any `SFI0` feature bit,
+    /// and is cleared if the pixel shader exports depth.
+    #[test]
+    fn pixel_depth_before_shader_emits_force_early_depth_stencil() {
+        let [e0, e1] = exp_mrt0(0);
+        let words = [e0, e1, S_ENDPGM];
+        let build_ps = |db_shader_control: u32, export_depth: bool| {
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: crate::native::StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let mut outputs = vec![SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            }];
+            if export_depth {
+                outputs.push(SigElement {
+                    name: "SV_Depth".into(),
+                    index: 0,
+                    kind: 17,
+                    comp: 9,
+                    interp: 0,
+                    row: None,
+                    col: 0,
+                    cols: 1,
+                    usage: 1,
+                    half: false,
+                });
+            }
+            let osg1 = container::signature(&outputs, false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            emit(&c, &native, &p, &st, &io, &res).unwrap().dxil
+        };
+        let without = build_ps(0x0010, false);
+        let with = build_ps(0x1450, false);
+        let with_depth = build_ps(0x1000, true);
+        // Same SFI0 (ForceEarlyDepthStencil has no SFI0 feature bit), different DXIL bitcode.
+        let sfi0 = |dxil: &[u8]| Container::parse(dxil).unwrap().part(FourCC::SFI0).unwrap().data.to_vec();
+        assert_eq!(sfi0(&without), sfi0(&with));
+        assert_ne!(without, with);
+        // Exporting SV_Depth strips ForceEarlyDepthStencil so it matches the non-early DXIL flags.
+        let with_depth_no_flag = build_ps(0x0010, true);
+        assert_eq!(with_depth, with_depth_no_flag);
+    }
 }
