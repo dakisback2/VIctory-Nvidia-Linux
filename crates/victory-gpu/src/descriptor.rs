@@ -284,6 +284,12 @@ impl Drop for SyncedHeaps {
     }
 }
 
+/// Serializes [`sync_heaps`] and [`sync_heaps_for_bake`] so a bake sync never
+/// misses dirty write-watch pages already taken by an in-flight background
+/// `victory-heap-sync` round before it finishes mirroring them.
+#[cfg(windows)]
+static SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -295,17 +301,36 @@ impl Drop for SyncedHeaps {
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    let _ = sync_heaps_inner(false);
+}
+
+/// Synchronously mirrors dirty placed-heap pages AND immediately flushes all
+/// pending `PLACED` records held in `copied_wait` (`COPIED_GRACE = 4` frames)
+/// before a one-shot decoration/ped bake draw. Without this, bindless texture
+/// slots `memcpy`'d within the last 4 frames still point to whatever previous
+/// texture occupied those slots (e.g. normal or mask maps) when the bake runs.
+/// Returns the number of `PLACED` slots flushed or mirrored directly for bake.
+#[cfg(windows)]
+pub(crate) fn sync_heaps_for_bake() -> u64 {
+    sync_heaps_inner(true)
+}
+
+#[cfg(windows)]
+fn sync_heaps_inner(flush_placed: bool) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
-        return;
+        return 0;
     }
+    let _sync_guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
+    let mut flushed_placed = 0u64;
     let mut spent = [0u64; 3];
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
     let mut wait: Vec<u32> = Vec::new();
+    let mut wait_placed: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
@@ -321,8 +346,14 @@ pub(crate) fn sync_heaps() {
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
-        // since: a shader may pick them by index.
-        let before = host.copied_before(frame);
+        // since: a shader may pick them by index. For a decoration bake,
+        // flush all pending `PLACED` records immediately so bindless texture
+        // slots never stay stale behind `COPIED_GRACE`.
+        let before = if flush_placed {
+            host.copied_before_bake(frame)
+        } else {
+            host.copied_before(frame)
+        };
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(SYNC_AT_A_TIME), &|n| {
             for &index in before.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
@@ -334,9 +365,13 @@ pub(crate) fn sync_heaps() {
             }
         });
         let of_tables = of_tables.into_inner();
+        let before_mirrored = before.len() as u64 - of_tables;
         tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
+        mirrored += before_mirrored;
+        kinds[4] += before_mirrored;
+        if flush_placed {
+            flushed_placed += before_mirrored;
+        }
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
@@ -406,9 +441,24 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            out.wait.push(index);
-                            continue;
+                        // During a bake sync, mirror `PLACED` immediately
+                        // so newly copied bindless texture views enter the
+                        // texture queue right away.
+                        if host.copied_waits() {
+                            match word(2) >> KIND_SHIFT {
+                                CONSTANT => {
+                                    out.wait.push(index);
+                                    continue;
+                                }
+                                PLACED if !flush_placed => {
+                                    out.wait_placed.push(index);
+                                    continue;
+                                }
+                                PLACED => {
+                                    out.flushed_placed += 1;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     // No view, in a slot that shows none: nothing to make or
@@ -441,9 +491,11 @@ pub(crate) fn sync_heaps() {
             looked += part.looked;
             tabled += part.tabled;
             kinds[0] += part.nothing;
-            later += part.wait.len() as u64;
+            later += (part.wait.len() + part.wait_placed.len()) as u64;
             mirrored += part.make.len() as u64;
+            flushed_placed += part.flushed_placed;
             wait.append(&mut part.wait);
+            wait_placed.append(&mut part.wait_placed);
             make.append(&mut part.make);
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
@@ -460,6 +512,9 @@ pub(crate) fn sync_heaps() {
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
         }
+        if !wait_placed.is_empty() {
+            host.copied_wait_placed(frame, std::mem::take(&mut wait_placed));
+        }
     }
     drop(heaps);
     let micros = started.elapsed().as_micros() as u64;
@@ -473,6 +528,7 @@ pub(crate) fn sync_heaps() {
     for (count, n) in SYNCED_KINDS.iter().zip(kinds) {
         count.fetch_add(n, Relaxed);
     }
+    flushed_placed
 }
 
 /// Of those mirrored, since the last frame line: no view, a view of an object,
@@ -490,8 +546,10 @@ struct SyncPart {
     looked: u64,
     tabled: u64,
     nothing: u64,
+    flushed_placed: u64,
     make: Vec<u32>,
     wait: Vec<u32>,
+    wait_placed: Vec<u32>,
     kinds: [u64; 5],
 }
 

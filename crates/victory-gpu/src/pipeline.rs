@@ -60,9 +60,11 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    /// Whether the container's embedded shader name identifies a decoration
-    /// bake shader (`BakeDecorations`), so all ~350 MRT variants get
-    /// synchronous texture flushing and screen-priority pipeline wait budgets.
+    /// Whether the container's embedded shader name identifies a ped
+    /// decoration/bake shader (`BakeDecorations`, `DecorationBlend`,
+    /// `DecorationCopy`, `DecorationDilate`), so all graphics and compute
+    /// variants get synchronous texture flushing and screen-priority pipeline
+    /// wait budgets.
     pub(crate) is_bake: bool,
     container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
@@ -104,6 +106,28 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Whether `bytes` contains the embedded name of a one-shot ped/decoration
+/// texture bake shader (graphics or compute).
+fn is_bake_shader(bytes: &[u8]) -> bool {
+    const NAMES: [&[u8]; 4] = [
+        b"BakeDecorations",
+        b"DecorationBlend",
+        b"DecorationCopy",
+        b"DecorationDilate",
+    ];
+    NAMES.iter().any(|name| bytes.windows(name.len()).any(|w| w == *name))
+}
+
+#[cfg(test)]
+#[test]
+fn bake_shader_detection_matches_graphics_and_compute_variants() {
+    assert!(is_bake_shader(b"...PS_BakeDecorations_0010_b1e4d949_Wrapped..."));
+    assert!(is_bake_shader(b"...PS_DecorationBlend_1011_ff00f5de_Wrapped..."));
+    assert!(is_bake_shader(b"...CS_DecorationCopy_c8599a44_Wrapped..."));
+    assert!(is_bake_shader(b"...CS_DecorationDilate_bd897855_Wrapped..."));
+    assert!(!is_bake_shader(b"...PS_CompositeNoise_97148495_Wrapped..."));
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -117,9 +141,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                is_bake: bytes
-                    .windows(b"BakeDecorations".len())
-                    .any(|w| w == b"BakeDecorations"),
+                is_bake: is_bake_shader(bytes),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),

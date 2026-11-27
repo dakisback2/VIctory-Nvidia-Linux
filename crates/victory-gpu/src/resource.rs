@@ -1740,6 +1740,22 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+/// Like [`room`], for a one-shot decoration/ped texture bake whose inputs
+/// cannot be retried later: allows creating required host textures up to an
+/// emergency VRAM ceiling (`95%` of budget, ignoring speculative reserves)
+/// so a bake never permanently bakes a stale or missing skin texture when
+/// normal prefetching has paused at [`room_percent`].
+#[cfg(windows)]
+pub(crate) fn room_for_bake(memory: Option<[u64; 4]>) -> bool {
+    if room(memory) {
+        return true;
+    }
+    match memory {
+        Some([budget, used, ..]) if budget > 0 => used < budget / 100 * room_percent().max(95),
+        _ => true,
+    }
+}
+
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
 /// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as

@@ -142,8 +142,12 @@ pub(crate) struct HostHeap {
     /// use.
     copied: Mutex<Vec<u8>>,
     /// New ones of them that wait for a draw ([`HostHeap::copied_wait`]),
-    /// by the frame they were found in.
+    /// by the frame they were found in (constant buffer views).
     waiting: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
+    /// Newly copied `PLACED` descriptors waiting for a draw
+    /// ([`HostHeap::copied_wait_placed`]), flushed immediately ahead of
+    /// one-shot decoration/ped texture bakes ([`HostHeap::copied_before_bake`]).
+    waiting_placed: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
     /// The slots made from a texture whose memory was found away, with what
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
@@ -953,6 +957,10 @@ struct Waiting {
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
     writes: u64,
+    /// Latest upload frame recorded by [`TextureQueue::recheck`], for an O(1)
+    /// fast path checking whether any recently uploaded texture needs a bake
+    /// alias-write recheck.
+    recent_recheck: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
@@ -1081,6 +1089,7 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+            self.recent_recheck = self.recent_recheck.max(uploaded);
         }
     }
 
@@ -1088,6 +1097,35 @@ impl TextureQueue {
     /// waiting for such a look.
     fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
         self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+    }
+
+    /// Whether slot `index` is currently scheduled as due on or before `frame`.
+    fn is_due(&self, index: u32, frame: u64) -> bool {
+        self.slots.get(&index).is_some_and(|w| w.due <= frame)
+    }
+
+    /// Recheck slots uploaded within `max_age` frames of `frame`, for a
+    /// decoration/ped bake pass that must catch late alias writes before
+    /// `RECHECK_FRAMES` expires.
+    fn bake_rechecks(&self, frame: u64, max_age: u64) -> Vec<(u32, u64)> {
+        if self.recent_recheck == 0 || frame.saturating_sub(self.recent_recheck) > max_age {
+            return Vec::new();
+        }
+        self.slots
+            .iter()
+            .filter(|(_, w)| w.checked.2 != 0 && frame.saturating_sub(w.checked.4) <= max_age)
+            .map(|(&index, w)| (index, w.write))
+            .collect()
+    }
+
+    /// Whether any recheck slot was uploaded within `max_age` frames of `frame`.
+    fn has_recent_rechecks(&self, frame: u64, max_age: u64) -> bool {
+        self.recent_recheck > 0
+            && frame.saturating_sub(self.recent_recheck) <= max_age
+            && self
+                .slots
+                .values()
+                .any(|w| w.checked.2 != 0 && frame.saturating_sub(w.checked.4) <= max_age)
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -1634,6 +1672,7 @@ impl HostHeap {
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
+            waiting_placed: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
@@ -1949,6 +1988,21 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
     }
 
+    /// See [`TextureQueue::is_due`].
+    pub(crate) fn texture_slot_is_due(&self, index: u32, frame: u64) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).is_due(index, frame)
+    }
+
+    /// See [`TextureQueue::bake_rechecks`].
+    pub(crate) fn texture_slots_bake_rechecks(&self, frame: u64, max_age: u64) -> Vec<(u32, u64)> {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).bake_rechecks(frame, max_age)
+    }
+
+    /// See [`TextureQueue::has_recent_rechecks`].
+    pub(crate) fn has_recent_rechecks(&self, frame: u64, max_age: u64) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).has_recent_rechecks(frame, max_age)
+    }
+
     /// Nothing to upload at title slot `index` now (its memory is not
     /// mapped, or no more of it than before): looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
@@ -2064,9 +2118,10 @@ impl HostHeap {
         made_due
     }
 
-    /// Wakes uploaded placed-texture slots touched by recent physical-page
-    /// writes (DirectStorage completions) immediately (`due = frame`) right
-    /// before a one-shot ped/decoration bake draw.
+    /// Wakes placed-texture slots (both already uploaded and backed-off
+    /// first-upload slots) touched by recent physical-page writes
+    /// (DirectStorage completions) immediately (`due = frame`) right before a
+    /// one-shot ped/decoration bake draw.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
         let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
@@ -2084,7 +2139,6 @@ impl HostHeap {
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
         for &slot in &slots {
             textures.changed(slot, frame, frame);
         }
@@ -3289,21 +3343,58 @@ impl HostHeap {
         stamp != 0 && now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
     }
 
-    /// New records the title copied into slots `slots` in `frame` wait for
-    /// the draw that may read them through a table.
+    /// New constant-buffer records the title copied into slots `slots` in
+    /// `frame` wait for the draw that may read them through a table.
     pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
     }
 
+    /// New `PLACED` records the title copied into slots `slots` in `frame`
+    /// wait for a draw normally, or flush immediately ahead of a bake
+    /// ([`HostHeap::copied_before_bake`]).
+    pub(crate) fn copied_wait_placed(&self, frame: u64, slots: Vec<u32>) {
+        self.waiting_placed.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+    }
+
     /// The slots that have waited long enough at `frame`
-    /// ([`HostHeap::copied_wait`]), each once.
+    /// ([`HostHeap::copied_wait`] and [`HostHeap::copied_wait_placed`]), each once.
     pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
-            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
+                out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+            }
         }
-        drop(waiting);
+        {
+            let mut placed = self.waiting_placed.lock().unwrap_or_else(|e| e.into_inner());
+            while placed.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
+                out.extend(placed.pop_front().into_iter().flat_map(|(_, slots)| slots));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Like [`HostHeap::copied_before`], for a decoration/ped texture bake:
+    /// drains expired CBV slots AND immediately flushes every pending `PLACED`
+    /// record regardless of `COPIED_GRACE` so newly copied bindless textures
+    /// enter `TextureQueue` before the bake samples them.
+    pub(crate) fn copied_before_bake(&self, frame: u64) -> Vec<u32> {
+        let mut out = Vec::new();
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
+                out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+            }
+        }
+        {
+            let mut placed = self.waiting_placed.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, slots) in placed.drain(..) {
+                out.extend(slots);
+            }
+        }
         out.sort_unstable();
         out.dedup();
         out
@@ -6400,5 +6491,24 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+
+    #[test]
+    fn bake_rechecks_returns_recent_checked_slots_without_marking_early_due() {
+        let mut q = TextureQueue::default();
+        q.written(10, 100, 0, false);
+        q.written(20, 100, 0, false);
+        let due = q.due(100, 16);
+        let w10 = due.iter().find(|&&(i, _)| i == 10).unwrap().1;
+        let w20 = due.iter().find(|&&(i, _)| i == 20).unwrap().1;
+        q.recheck(10, w10, 140, (0x1000, 4096), 0xabc1, 1, 100);
+        q.recheck(20, w20, 200, (0x2000, 4096), 0xdef1, 2, 50);
+
+        assert!(!q.is_due(10, 115));
+        assert!(q.is_due(10, 140));
+        assert!(q.has_recent_rechecks(115, 20));
+        assert!(!q.has_recent_rechecks(125, 20));
+        assert_eq!(q.bake_rechecks(115, 20), vec![(10, w10)]);
+        assert_eq!(q.bake_rechecks(115, 70), vec![(10, w10), (20, w20)]);
     }
 }

@@ -207,15 +207,21 @@ fn recheck_soon() -> bool {
 }
 
 /// Frames ahead the pass before a bake takes slots from that are due only
-/// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
-/// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
-/// look reads 48 KiB, and a frame bakes up to sixteen times).
-const BAKE_AHEAD: [u64; 2] = [12, 2];
+/// then ([`bake_exact`]): those of notices (1 and 2), `TABLED_GRACE` (8),
+/// and the first looks again ([`RECHECK_FRAMES`]).
+const BAKE_AHEAD: [u64; 2] = [12, 8];
 
 /// What [`crate::descriptor::host::HostHeap::texture_news`] said when the
 /// pass before a bake last served all there was, plus one (0: it did not):
 /// until something is new, the next bakes of the frame need no pass.
 static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes one-shot decoration/ped bake texture passes (write lock)
+/// against concurrent non-bake `heap_textures` passes on other
+/// `VICTORY_THIN=1` recording workers (read lock) so a non-bake worker
+/// cannot pull a due slot onto a later unsubmitted list or in-flight
+/// `ahead::take` job while a bake is flushing.
+static HEAP_TEXTURES_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Free-threaded wrapper around a reusable upload-only [`HostList`] protected
 /// by [`BAKE_UPLOAD`]. D3D12 command allocators, lists, and retained COM
@@ -2120,7 +2126,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
-        let _ = self.heap_textures(list, heap, host, None);
+        {
+            let _gate = HEAP_TEXTURES_GATE.read().unwrap_or_else(|e| e.into_inner());
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2265,13 +2274,15 @@ impl State {
         }
     }
 
-    /// Whether a graphics draw is a one-shot texture compositor / decoration
-    /// bake whose bindless texture inputs must be flushed and up to date
-    /// before recording the draw. Matches known bake pixel/geometry shaders
-    /// and structurally detects depth-less 4+ MRT square atlas bakes
-    /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
-    /// bake `neutral()` or `null` stand-ins into permanent ped textures.
-    fn is_bake_draw(&self, p: &HostPipeline) -> bool {
+    /// Whether a draw or compute dispatch is a one-shot texture compositor /
+    /// decoration bake whose bindless texture inputs must be flushed and up
+    /// to date before recording. Matches known bake pixel/geometry/compute
+    /// shaders (`BakeDecorations`, `DecorationBlend`, `DecorationCopy`,
+    /// `DecorationDilate`) and structurally detects depth-less 4+ MRT square
+    /// atlas bakes (`>= 512x512`) so unseen NPC/head/clothing shader
+    /// permutations never bake stale or stand-in textures into permanent ped
+    /// textures.
+    fn is_bake_draw(&self, p: &HostPipeline, compute: bool) -> bool {
         if p.stages.iter().any(|s| {
             s.shader.is_bake || {
                 let h = s.shader.hash.as_str();
@@ -2280,7 +2291,8 @@ impl State {
         }) {
             return true;
         }
-        self.depth == 0
+        !compute
+            && self.depth == 0
             && self.targets.len() >= 4
             && self
                 .targets
@@ -2293,26 +2305,28 @@ impl State {
     /// ([`State::heap_textures`]) where nothing has asked for it yet
     /// ([`early_budgets`]): once a frame for a few milliseconds, at the
     /// frame's first draw with a view heap set, and with a larger budget
-    /// of its own before every draw whose pixel shader is one of the
-    /// title's bake programs. For decoration bakes, uploads run synchronously
-    /// on a dedicated internal command list and descriptors are published only
-    /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
-    /// never submit a bake draw ahead of its texture uploads.
+    /// of its own before every draw or dispatch of the title's bake programs.
+    /// For decoration bakes, placed-heap descriptor copies are synced and
+    /// flushed synchronously, uploads run on a dedicated internal command list,
+    /// and descriptors are published only after the GPU copy finishes so
+    /// concurrent `VICTORY_THIN=1` lists can never submit a bake ahead of its
+    /// texture uploads.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
-        if compute || (early_ms == 0 && bake_ms == 0) {
+        if early_ms == 0 && bake_ms == 0 {
             return;
         }
-        let is_bake = bake_ms > 0 && self.is_bake_draw(p);
+        let is_bake = bake_ms > 0 && self.is_bake_draw(p, compute);
+        if compute && !is_bake {
+            return;
+        }
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static BAKE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
-            BAKED_MS.store(0, Ordering::Relaxed);
-        }
+        let first = if compute { false } else { FRAME.swap(frame, Ordering::Relaxed) != frame };
         if !is_bake && !(first && early_ms > 0) {
             return;
         }
@@ -2322,6 +2336,12 @@ impl State {
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())
+            .or_else(|| {
+                (is_bake && compute)
+                    .then(crate::descriptor::lent_heap)
+                    .flatten()
+                    .map(|h| crate::descriptor::heap(h as This))
+            })
         else {
             return;
         };
@@ -2330,7 +2350,29 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
+            let first_bake = BAKE_FRAME.swap(frame, Ordering::Relaxed) != frame;
+            if first_bake {
+                BAKED_MS.store(0, Ordering::Relaxed);
+            }
+            let _gate = HEAP_TEXTURES_GATE.write().unwrap_or_else(|e| e.into_inner());
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+            let synced_placed = crate::descriptor::sync_heaps_for_bake();
+            crate::descriptor::make_waiting();
+            if synced_placed > 0 {
+                static SYNCED_BAKE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+                let n = SYNCED_BAKE[0].fetch_add(1, Ordering::Relaxed) + 1;
+                let total = SYNCED_BAKE[1].fetch_add(synced_placed, Ordering::Relaxed) + synced_placed;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        frame,
+                        syncs = n,
+                        placed_this_bake = synced_placed,
+                        placed_total = total,
+                        compute,
+                        "flushed copied_wait placed descriptors before decoration bake"
+                    );
+                }
+            }
             let gpu = crate::host::host();
             if bake_slot.is_none()
                 && let Some(gpu) = gpu
@@ -2347,11 +2389,14 @@ impl State {
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
                 let run_pass = left > 0
-                    && (first
+                    && (first_bake
+                        || synced_placed > 0
                         || !exact
                         || {
                             let (writes, noted) = host.texture_news();
-                            noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
+                            noted
+                                || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
+                                || host.has_recent_rechecks(frame, 4)
                         });
                 let mut served = false;
                 if run_pass {
@@ -2400,9 +2445,12 @@ impl State {
             if left == 0 {
                 return;
             }
-            if !first && exact {
+            if !first_bake && synced_placed == 0 && exact {
                 let (writes, noted) = host.texture_news();
-                if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
+                if !noted
+                    && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1
+                    && !host.has_recent_rechecks(frame, 4)
+                {
                     return;
                 }
             }
@@ -2421,6 +2469,7 @@ impl State {
             return;
         };
         EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
+        let _gate = HEAP_TEXTURES_GATE.read().unwrap_or_else(|e| e.into_inner());
         PASS_BUDGET.set(Some((budget.0, budget.1, false)));
         let _ = self.heap_textures(list, heap, host, None);
         PASS_BUDGET.set(None);
@@ -2557,7 +2606,12 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
-        let mut room = crate::resource::room(memory);
+        let baking = crate::texture::BAKING.get();
+        let mut room = if baking {
+            crate::resource::room_for_bake(memory)
+        } else {
+            crate::resource::room(memory)
+        };
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -2576,7 +2630,6 @@ impl State {
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
-        let baking = crate::texture::BAKING.get();
         if baking {
             host.texture_slots_bake_written(frame);
         }
@@ -2597,11 +2650,23 @@ impl State {
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
-            let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+            let mut known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+            for item in ahead {
+                if known.insert(item.0) {
+                    due.push(item);
+                }
+            }
+            // Also verify recently uploaded recheck slots so alias-written
+            // textures (`blocks_shown_elsewhere`) are caught immediately even
+            // when their next scheduled `RECHECK_FRAMES` slot is past `BAKE_AHEAD`.
+            for item in host.texture_slots_bake_rechecks(frame, if again { 4 } else { 60 }) {
+                if known.insert(item.0) {
+                    due.push(item);
+                }
+            }
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -2707,11 +2772,16 @@ impl State {
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                    // When checked early ahead of a bake (`w.due > frame`),
+                    // keep the scheduled recheck frame and look count intact
+                    // so subsequent bakes still catch late alias writes.
+                    if !baking || host.texture_slot_is_due(index, frame) {
+                        match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                            Some(wait) => {
+                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                            }
+                            None => host.texture_slot_done(index, write, None),
                         }
-                        None => host.texture_slot_done(index, write, None),
                     }
                     continue;
                 }
@@ -2970,11 +3040,15 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                host.texture_slot_flip(list, index, handle);
-            }
-            if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+            if !sync_bake && ahead.is_none() && let Some(handle) = heap.handle(index) {
+                if late {
+                    host.texture_slot_show_after(list, index, handle);
+                } else {
+                    // Track both mip-upgrade (`shows_other`) and in-place
+                    // re-uploads on `list` so a concurrent bake on another
+                    // `VICTORY_THIN=1` worker promotes or settles the upload.
+                    host.texture_slot_flip(list, index, handle);
+                }
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -3040,7 +3114,12 @@ impl State {
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
-                room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
+                let mem = crate::host::host().and_then(|h| h.video_memory());
+                room = if baking {
+                    crate::resource::room_for_bake(mem)
+                } else {
+                    crate::resource::room(mem)
+                };
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
