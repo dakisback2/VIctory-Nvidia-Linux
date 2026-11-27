@@ -2929,7 +2929,7 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
 }
 
 /// Whether anything is in the air.
-fn flying() -> bool {
+pub(crate) fn flying() -> bool {
     if !late() {
         return false;
     }
@@ -3628,11 +3628,61 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
+                let mut removed = false;
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
+                        removed = host.wait_fence_event(event, |elapsed| {
+                            let line = line();
+                            let runs: Vec<&HostList> = line
+                                .line
+                                .iter()
+                                .filter_map(|l| match l {
+                                    Late::Run(f) => Some(f),
+                                    _ => None,
+                                })
+                                .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                                .collect();
+                            let pipelines: std::collections::BTreeSet<String> = runs
+                                .iter()
+                                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                                .collect();
+                            tracing::warn!(
+                                target,
+                                elapsed_ms = elapsed.as_millis() as u64,
+                                lists = runs.len(),
+                                ?pipelines,
+                                "relay fence wait stalled; GPU may have hung"
+                            );
+                        });
                     })
                 };
+                if removed {
+                    let line = line();
+                    let flights: Vec<&Flight> = line
+                        .line
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(f) => Some(f),
+                            _ => None,
+                        })
+                        .collect();
+                    let runs: Vec<&HostList> = flights
+                        .iter()
+                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                        .collect();
+                    let pipelines: std::collections::BTreeSet<String> = runs
+                        .iter()
+                        .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                        .collect();
+                    fail(format_args!(
+                        "host GPU device removed while waiting for relay fence {target} ({} flights, {} lists, pipelines {:?}){}{}",
+                        flights.len(),
+                        runs.len(),
+                        pipelines,
+                        host.removal_data(&runs),
+                        last_notes(&runs)
+                    ));
+                }
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -4899,7 +4949,14 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    if self.wait_fence_event(event, |elapsed| {
+                        tracing::warn!(
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            "relay copy-queue fetch fence wait stalled; GPU may have hung"
+                        );
+                    }) {
+                        return Err(self.device.GetDeviceRemovedReason().unwrap_err());
+                    }
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -4914,7 +4971,14 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                if self.wait_fence_event(event, |elapsed| {
+                    tracing::warn!(
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "relay direct-queue fetch fence wait stalled; GPU may have hung"
+                    );
+                }) {
+                    return Err(self.device.GetDeviceRemovedReason().unwrap_err());
+                }
                 Ok(after)
             })()
         };
@@ -5482,7 +5546,13 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            let _ = self.wait_fence_event(self.event, |elapsed| {
+                                tracing::warn!(
+                                    elapsed_ms = elapsed.as_millis() as u64,
+                                    flights,
+                                    "settle fence wait stalled; GPU may have hung"
+                                );
+                            });
                             stood(waiting);
                             working(true);
                         }
@@ -5958,7 +6028,18 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        let _ = self.wait_fence_event(self.event, |elapsed| {
+                            let pipelines: std::collections::BTreeSet<String> = runs
+                                .iter()
+                                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                                .collect();
+                            tracing::warn!(
+                                elapsed_ms = elapsed.as_millis() as u64,
+                                lists = runs.len(),
+                                ?pipelines,
+                                "synchronous submission fence wait stalled; GPU may have hung"
+                            );
+                        });
                         stood(started);
                         working(true);
                     }
@@ -6073,6 +6154,36 @@ impl Host {
         }
         working(was_working);
         None
+    }
+
+    /// Waits on `event` (armed via `SetEventOnCompletion`) in 2-second slices,
+    /// polling `GetDeviceRemovedReason()` between slices so a Linux/vkd3d GPU
+    /// hang (e.g. NVIDIA Xid 109) reports DRED/pipeline diagnostics immediately
+    /// instead of sitting silently until the title's 30-second hang watchdog
+    /// terminates the process. Invokes `on_stall` once if waiting exceeds 8 s.
+    /// Returns `true` if the host device was removed.
+    fn wait_fence_event(&self, event: HANDLE, mut on_stall: impl FnMut(std::time::Duration)) -> bool {
+        const SLICE_MS: u32 = 2_000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        let started = std::time::Instant::now();
+        let mut warned = false;
+        loop {
+            // SAFETY: `event` is a valid event handle owned by the caller.
+            let rc = unsafe { WaitForSingleObject(event, SLICE_MS) }.0;
+            if rc != WAIT_TIMEOUT {
+                // SAFETY: a plain query.
+                return unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+            }
+            // SAFETY: a plain query.
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                return true;
+            }
+            let elapsed = started.elapsed();
+            if !warned && elapsed >= std::time::Duration::from_secs(8) {
+                warned = true;
+                on_stall(elapsed);
+            }
+        }
     }
 
     /// With `VICTORY_D3D12_DRED`: the faulting address and the allocations

@@ -219,6 +219,25 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Whether the line's thread is running a job or has a pending wakeup that
+    /// may still submit work and free dynamic descriptor slots.
+    pub(super) fn active(&self) -> bool {
+        let state = self.lock();
+        state.running.is_some() || state.served < state.asked
+    }
+
+    /// The oldest folded job (`Job::Lists`) whose recordings have not finished
+    /// translating yet, if any.
+    pub(super) fn first_untranslated(&self) -> Option<W::Ask> {
+        let state = self.lock();
+        state
+            .items
+            .iter()
+            .filter(|e| e.what.folded())
+            .filter_map(|e| e.what.ask())
+            .find(|ask| !W::met(ask))
+    }
+
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
         loop {
@@ -464,7 +483,7 @@ impl Work for Job {
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
-        if most < 2 {
+        if most < 2 || crate::descriptor::dynamic_tight() {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
@@ -712,6 +731,11 @@ pub(super) fn wake() {
     LANE.wake();
 }
 
+/// Whether the line's thread is running a job or has a pending wakeup.
+pub(super) fn active() -> bool {
+    LANE.active()
+}
+
 /// This thread does work the line waits for.
 pub(super) fn no_drain_here() {
     OURS.set(true);
@@ -755,7 +779,9 @@ pub(super) fn submit(this: This, lists: &[This]) {
     room(before + runs);
 }
 
-/// Waits for room in the line, with `queued` submissions in it.
+/// Waits for room in the line, with `queued` submissions in it, and paces new
+/// submissions when the dynamic descriptor pool is running low so earlier
+/// flights can release their slots instead of exhausting the pool.
 fn room(queued: u64) {
     if queued > runs_most() as u64 {
         let began = Instant::now();
@@ -763,6 +789,43 @@ fn room(queued: u64) {
         LANE.wait_runs(runs_most());
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
+    pace_dynamic();
+}
+
+/// When the primary view heap's dynamic descriptor pool is low (< 25% free),
+/// lets already-submitted lists finish translating and earlier GPU flights
+/// land and release slots before accepting more submissions from the title.
+///
+/// Deadlock-safe: never waits when nothing is translating or flying on the GPU
+/// (so queues waiting on a fence or memory value a later title call will meet
+/// return right away), and bounds its wait.
+fn pace_dynamic() {
+    if OURS.get() || !crate::descriptor::dynamic_low() {
+        return;
+    }
+    let began = Instant::now();
+    let _waiting = crate::timeline::span("a submission waits for dynamic descriptor slots");
+    let deadline = Duration::from_millis(120);
+    while crate::descriptor::dynamic_low() && began.elapsed() < deadline {
+        if let Some(ask) = LANE.first_untranslated() {
+            Job::settle(&ask);
+        }
+        LANE.wake();
+        LANE.wait_runs(0);
+        if !crate::descriptor::dynamic_low() {
+            break;
+        }
+        if crate::host::flying() {
+            let left = deadline.saturating_sub(began.elapsed()).min(Duration::from_millis(10));
+            if left.is_zero() {
+                break;
+            }
+            let _ = crate::descriptor::wait_dynamic_release(left);
+        } else if LANE.first_untranslated().is_none() {
+            break;
+        }
+    }
+    STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
 /// What a submission of `lists` is in the line.
@@ -1082,5 +1145,25 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn lane_active_reflects_pending_work_and_idle_waits() {
+        let lane = Lane::new();
+        assert!(!lane.active(), "empty lane starts idle");
+        let f = fence();
+        let log: Log = Default::default();
+        // Pushing a blocked wait wakes the lane (`asked > served`), making it
+        // active until `look` / `serve` processes the check.
+        lane.push(1, [T::Wait(f, 99), T::Run("blocked", log.clone())]);
+        assert!(lane.active(), "unserved push makes lane active");
+        let (asked, limit) = {
+            let state = lane.lock();
+            (state.asked, state.next)
+        };
+        lane.look(limit);
+        lane.lock().served = asked;
+        assert!(!lane.active(), "lane standing on unmet wait with nothing running is idle");
+        assert!(lane.first_untranslated().is_none(), "no folded jobs present");
     }
 }

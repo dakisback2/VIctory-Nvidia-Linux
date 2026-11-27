@@ -3043,11 +3043,14 @@ impl State {
             if !sync_bake && ahead.is_none() && let Some(handle) = heap.handle(index) {
                 if late {
                     host.texture_slot_show_after(list, index, handle);
-                } else {
-                    // Track both mip-upgrade (`shows_other`) and in-place
-                    // re-uploads on `list` so a concurrent bake on another
-                    // `VICTORY_THIN=1` worker promotes or settles the upload.
+                } else if shows_other {
                     host.texture_slot_flip(list, index, handle);
+                } else {
+                    // Track in-place re-uploads on `list` without scheduling a
+                    // redundant post-submit descriptor flip so a concurrent
+                    // bake on another `VICTORY_THIN=1` worker promotes the
+                    // upload before sampling it.
+                    host.texture_slot_pending_upload(list, index, handle);
                 }
             }
             #[cfg(feature = "diagnostics")]

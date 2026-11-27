@@ -696,6 +696,27 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Whether the primary view heap's dynamic descriptor pool is tight enough to
+/// pause speculative translation of unsubmitted `VICTORY_THIN=1` lists.
+#[cfg(windows)]
+pub(crate) fn dynamic_tight() -> bool {
+    with_view_heap(host::HostHeap::dynamic_tight).unwrap_or(false)
+}
+
+/// Whether the primary view heap's dynamic descriptor pool is low enough to
+/// pace new title submissions until earlier flights release slots.
+#[cfg(windows)]
+pub(crate) fn dynamic_low() -> bool {
+    with_view_heap(host::HostHeap::dynamic_low).unwrap_or(false)
+}
+
+/// Waits up to `timeout` for the primary view heap to release dynamic slots.
+/// Returns `true` if slots were released or headroom recovered.
+#[cfg(windows)]
+pub(crate) fn wait_dynamic_release(timeout: std::time::Duration) -> bool {
+    with_view_heap(|h| h.wait_dynamic_release(timeout)).unwrap_or(false)
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
 /// bytes of `buffer` at `gpu`.

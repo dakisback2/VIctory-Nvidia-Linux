@@ -454,6 +454,13 @@ pub(crate) fn line_moved() {
     behind::wake();
 }
 
+/// Whether the submission line thread is currently running work or has a
+/// pending wakeup that may submit lists and free dynamic descriptor slots.
+#[cfg(windows)]
+pub(crate) fn line_active() -> bool {
+    behind::on() && behind::active()
+}
+
 /// This thread does work the line waits for: it does not wait for the line.
 #[cfg(windows)]
 pub(crate) fn no_drain_here() {

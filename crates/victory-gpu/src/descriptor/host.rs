@@ -111,6 +111,45 @@ impl Made {
     }
 }
 
+/// Tracks dynamic-slot release epochs and short-circuits repeated
+/// [`HostHeap::dynamic_or_wait`] timeouts during circular self-starvation (when
+/// all dynamic slots are held by lists waiting on the currently-blocked list to
+/// finish translating).
+#[derive(Default)]
+struct DynamicWaitGate {
+    /// Incremented every time [`HostHeap::release`] returns slots.
+    release_epoch: std::sync::atomic::AtomicU64,
+    /// Set to `release_epoch.wrapping_add(1)` when a waiter times out while no
+    /// GPU flights or submit-lane activity can free slots; `0` when clear.
+    exhausted_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl DynamicWaitGate {
+    fn epoch(&self) -> u64 {
+        self.release_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether another draw already proved this epoch is self-starved and no
+    /// GPU work is flying to break it.
+    fn should_fast_fail(&self, epoch: u64, flying: bool) -> bool {
+        !flying && self.exhausted_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch.wrapping_add(1)
+    }
+
+    /// Marks `epoch` as exhausted if no release has occurred since `epoch`.
+    fn mark_exhausted(&self, epoch: u64) {
+        if self.release_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch {
+            self.exhausted_epoch
+                .store(epoch.wrapping_add(1), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Advances the release epoch and clears any exhausted fast-fail mark.
+    fn note_released(&self) {
+        self.release_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.exhausted_epoch.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
@@ -167,6 +206,8 @@ pub(crate) struct HostHeap {
     /// Notified whenever [`HostHeap::release`] frees dynamic slots so recording
     /// threads can wait briefly instead of dropping draws when the pool is full.
     released: std::sync::Condvar,
+    /// Release epoch and fast-fail state for [`HostHeap::dynamic_or_wait`].
+    wait_gate: DynamicWaitGate,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -435,11 +476,15 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// Deferred slot flips recorded into an open or not-yet-submitted command
 /// list (`HostHeap::flip`), tracked so a one-shot decoration bake draw can
-/// promote them out of the `neutral()` gray stand-in before sampling them.
+/// promote them out of the `neutral()` gray stand-in (or promote in-place
+/// re-uploads on another worker's unsubmitted list) before sampling them.
 pub(crate) struct PendingListFlip {
     id: u64,
     pub(crate) origin: (usize, u64),
     flip: Flip,
+    /// Whether submitting `origin` still needs to push `flip` to `FLIPS`
+    /// (`false` for in-place re-uploads on an already-published slot).
+    needs_flip: bool,
 }
 
 impl PendingListFlip {
@@ -460,7 +505,26 @@ static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
 static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn take_pending_list_flip(id: u64) -> Option<Flip> {
+/// Inserts `item` into `PENDING_LIST_FLIPS`, replacing any older entry for the
+/// same `(heap, index)` so repeated re-uploads of the same slot on queued lists
+/// never pile up duplicates for `flush_for_bake` to re-upload redundantly.
+fn push_pending_list_flip(mut item: PendingListFlip) {
+    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = pending
+        .iter()
+        .position(|p| p.flip.heap == item.flip.heap && p.flip.index == item.flip.index)
+    {
+        let old = pending.swap_remove(pos);
+        if old.flip.key == item.flip.key {
+            item.flip.late = item.flip.late.or(old.flip.late);
+            item.needs_flip |= old.needs_flip;
+        }
+    }
+    pending.push(item);
+    PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+}
+
+fn take_pending_list_flip(id: u64) -> Option<(Flip, bool)> {
     if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
     }
@@ -468,7 +532,7 @@ fn take_pending_list_flip(id: u64) -> Option<Flip> {
     let pos = pending.iter().position(|p| p.id == id)?;
     let entry = pending.swap_remove(pos);
     PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-    Some(entry.flip)
+    Some((entry.flip, entry.needs_flip))
 }
 
 fn remove_pending_list_flip(id: u64) {
@@ -1677,6 +1741,7 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             released: std::sync::Condvar::new(),
+            wait_gate: DynamicWaitGate::default(),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1851,6 +1916,13 @@ impl HostHeap {
     /// the GPU and `VICTORY_ASYNC_SUBMIT=1` queues earlier lists), wakes the
     /// submit queue, settles flights, and waits up to a short bound for
     /// [`HostHeap::release`] to return slots instead of dropping draws.
+    ///
+    /// Guards against circular self-starvation: if no GPU flights or
+    /// submit-lane work are active to release slots (because `victory-submit`
+    /// is waiting on the currently blocked list(s) to finish translating),
+    /// breaks out quickly and marks the current release epoch exhausted so
+    /// remaining draws on the blocked list fail fast instead of stalling
+    /// 400 ms per draw and tripping the title's 30-second hang watchdog.
     pub(crate) fn dynamic_or_wait(&self, n: u32) -> Option<u32> {
         if let Some(first) = self.try_dynamic(n) {
             return Some(first);
@@ -1858,16 +1930,27 @@ impl HostHeap {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
+        let mut epoch = self.wait_gate.epoch();
+        if self.wait_gate.should_fast_fail(epoch, crate::host::flying()) {
+            self.note_dynamic_refused(n, 0, true);
+            return None;
+        }
         let started = std::time::Instant::now();
-        let deadline = std::time::Duration::from_millis(400);
+        let deadline = std::time::Duration::from_millis(200);
+        let idle_limit = std::time::Duration::from_millis(15);
         crate::queue::line_moved();
-        crate::host::settle_for_fence();
+        if crate::host::flying() {
+            crate::host::settle_for_fence();
+        }
+        let mut idle_since: Option<std::time::Instant> = None;
         loop {
             if let Some(first) = self.try_dynamic(n) {
                 static RESCUED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if RESCUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                let rescued = RESCUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if rescued < 4 || (rescued + 1).is_power_of_two() {
                     tracing::info!(
                         n,
+                        rescued = rescued + 1,
                         waited_ms = started.elapsed().as_millis() as u64,
                         free = self.free.load(std::sync::atomic::Ordering::Relaxed),
                         "waited for dynamic descriptor slots to be released"
@@ -1875,12 +1958,27 @@ impl HostHeap {
                 }
                 return Some(first);
             }
+            let now_epoch = self.wait_gate.epoch();
+            if now_epoch != epoch {
+                epoch = now_epoch;
+                idle_since = None;
+            }
             let elapsed = started.elapsed();
             if elapsed >= deadline {
                 break;
             }
+            let flying = crate::host::flying();
+            let line_active = crate::queue::line_active();
+            if !flying && !line_active {
+                let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= idle_limit {
+                    break;
+                }
+            } else {
+                idle_since = None;
+            }
             crate::queue::line_moved();
-            let slice = (deadline - elapsed).min(std::time::Duration::from_millis(10));
+            let slice = (deadline - elapsed).min(std::time::Duration::from_millis(5));
             let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
             let still_blocked = self.free.load(std::sync::atomic::Ordering::Relaxed) < n
                 || n >= self.too_long.load(std::sync::atomic::Ordering::Relaxed);
@@ -1889,22 +1987,68 @@ impl HostHeap {
             } else {
                 drop(guard);
             }
-            if !crate::host::relay() {
+            if !crate::host::relay() && crate::host::flying() {
                 crate::host::settle_for_fence();
             }
         }
+        if !crate::host::flying() {
+            self.wait_gate.mark_exhausted(epoch);
+        }
+        self.note_dynamic_refused(n, started.elapsed().as_millis() as u64, false);
+        None
+    }
+
+    fn note_dynamic_refused(&self, n: u32, waited_ms: u64, fast_fail: bool) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if count <= 4 || count.is_power_of_two() {
             tracing::warn!(
                 n,
+                refused_total = count,
                 free = self.free.load(std::sync::atomic::Ordering::Relaxed),
-                waited_ms = started.elapsed().as_millis() as u64,
+                waited_ms,
+                fast_fail,
+                flying = crate::host::flying(),
                 "no free dynamic descriptor slots: a table is not made"
             );
-        });
-        None
+        }
+    }
+
+    /// Whether dynamic slots are below 1/3 free: pause speculative translation
+    /// of unsubmitted `VICTORY_THIN=1` lists so submitted lists keep headroom.
+    pub(crate) fn dynamic_tight(&self) -> bool {
+        if self.sampler || self.dynamic == 0 {
+            return false;
+        }
+        self.free.load(std::sync::atomic::Ordering::Relaxed) < self.dynamic / 3
+    }
+
+    /// Whether dynamic slots are below 1/4 free or fragmented enough that
+    /// medium tables fail (`too_long <= 64`): pace new title submissions until
+    /// earlier GPU flights release their dynamic slots.
+    pub(crate) fn dynamic_low(&self) -> bool {
+        if self.sampler || self.dynamic == 0 {
+            return false;
+        }
+        self.free.load(std::sync::atomic::Ordering::Relaxed) < self.dynamic / 4
+            || self.too_long.load(std::sync::atomic::Ordering::Relaxed) <= 64
+    }
+
+    /// Waits up to `timeout` for [`HostHeap::release`] to return dynamic slots.
+    /// Returns `true` if any slots were released or headroom recovered.
+    pub(crate) fn wait_dynamic_release(&self, timeout: std::time::Duration) -> bool {
+        if self.sampler || self.dynamic == 0 {
+            return false;
+        }
+        let before = self.wait_gate.epoch();
+        let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if self.wait_gate.epoch() != before || !self.dynamic_low() {
+            return true;
+        }
+        let _ = self.released.wait_timeout(guard, timeout);
+        self.wait_gate.epoch() != before || !self.dynamic_low()
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -2365,7 +2509,15 @@ impl HostHeap {
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
     pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+        self.flip(list, index, handle, None, true);
+    }
+
+    /// Tracks an in-place texture re-upload on `list` whose host slot already
+    /// points to the record at `handle`, so a concurrent decoration bake on
+    /// another `VICTORY_THIN=1` worker promotes the upload before sampling it
+    /// without queuing a redundant post-submit descriptor flip into `FLIPS`.
+    pub(crate) fn texture_slot_pending_upload(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        self.flip(list, index, handle, None, false);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
@@ -2373,7 +2525,7 @@ impl HostHeap {
     /// texture ([`show_after`]).
     pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+            self.flip(list, index, handle, Some(crate::frame::current()), true);
         }
     }
 
@@ -2451,20 +2603,17 @@ impl HostHeap {
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        use std::sync::atomic::Ordering::{Relaxed, Release};
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>, needs_flip: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            pending.push(PendingListFlip {
-                id,
-                origin,
-                flip: Flip { after: 0, heap, index, handle, key, late },
-            });
-            PENDING_LIST_COUNT.store(pending.len(), Release);
-        }
+        push_pending_list_flip(PendingListFlip {
+            id,
+            origin,
+            flip: Flip { after: 0, heap, index, handle, key, late },
+            needs_flip,
+        });
         struct PendingGuard(u64);
         impl PendingGuard {
             fn id(&self) -> u64 {
@@ -2481,26 +2630,25 @@ impl HostHeap {
             // Call a `&self` method so Rust 2021+ moves the whole `guard`
             // into this closure rather than copying `guard.0` and dropping
             // `guard` immediately at the end of `flip()`.
-            let Some(mut flip) = take_pending_list_flip(guard.id()) else {
+            let Some((mut flip, needs_flip)) = take_pending_list_flip(guard.id()) else {
                 return;
             };
+            if !needs_flip {
+                return;
+            }
             flip.after = crate::host::submissions().0;
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
 
-    /// Whether any deferred slot flip or view remake for this heap requires
-    /// settling in-flight GPU submissions before exposing real textures to a
-    /// one-shot decoration bake draw.
+    /// Whether any already-submitted deferred slot flip or view remake for this
+    /// heap requires settling in-flight GPU submissions before exposing real
+    /// textures to a one-shot decoration bake draw. Unsubmitted
+    /// `PENDING_LIST_FLIPS` are promoted directly by
+    /// [`HostHeap::take_pending_list_flips`] and do not need GPU settles.
     pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
         let own = std::ptr::from_ref(self) as usize;
         let finished = crate::host::submissions().1;
-        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.iter().any(|p| p.flip.heap == own) {
-                return true;
-            }
-        }
         {
             let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
             if flips.iter().any(|f| f.heap == own && f.after > finished) {
@@ -2532,9 +2680,7 @@ impl HostHeap {
     /// [`HostHeap::take_pending_list_flips`] so its originating command list
     /// still flips it out of `neutral()` once submitted.
     pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlip) {
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        pending.push(item);
-        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+        push_pending_list_flip(item);
     }
 
     /// Whether title descriptor slot `handle` still holds record `key`.
@@ -2929,16 +3075,27 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            if given > 0 {
-                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-                slots.fill(false);
-                self.released.notify_all();
+        let woke = {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                let given = slots.iter().filter(|taken| **taken).count() as u32;
+                if given > 0 {
+                    self.free.fetch_add(given, std::sync::atomic::Ordering::Release);
+                    self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                    self.wait_gate.note_released();
+                    slots.fill(false);
+                    self.released.notify_all();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        if woke {
+            crate::list::thin::wake_on_release();
         }
     }
 
@@ -6432,25 +6589,93 @@ mod bake_flip_tests {
         let heap = 0xdead_beefusize;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            pending.push(PendingListFlip {
-                id: id1,
-                origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
-            });
-            pending.push(PendingListFlip {
-                id: id2,
-                origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
-            });
-            PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        }
-        let taken = take_pending_list_flip(id1).expect("id1 should be present");
+        push_pending_list_flip(PendingListFlip {
+            id: id1,
+            origin: (1, 1),
+            flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
+            needs_flip: true,
+        });
+        push_pending_list_flip(PendingListFlip {
+            id: id2,
+            origin: (2, 1),
+            flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
+            needs_flip: true,
+        });
+        let (taken, needs_flip) = take_pending_list_flip(id1).expect("id1 should be present");
         assert_eq!(taken.index, 7);
+        assert!(needs_flip);
         assert!(take_pending_list_flip(id1).is_none(), "second take must be a no-op");
         remove_pending_list_flip(id2);
         assert!(take_pending_list_flip(id2).is_none(), "removed entry must be gone");
+    }
+
+    #[test]
+    fn pending_list_flips_deduplicate_per_slot_and_preserve_late() {
+        let heap = 0xfeed_faceusize;
+        let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id3 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // First a late stand-in entry for slot 42, key 100.
+        push_pending_list_flip(PendingListFlip {
+            id: id1,
+            origin: (10, 1),
+            flip: Flip { after: 0, heap, index: 42, handle: 0, key: 100, late: Some(5) },
+            needs_flip: true,
+        });
+        // An in-place re-upload of the same slot and key replaces id1 while
+        // preserving `late` and `needs_flip` so the neutral stand-in still flips.
+        push_pending_list_flip(PendingListFlip {
+            id: id2,
+            origin: (11, 1),
+            flip: Flip { after: 0, heap, index: 42, handle: 0, key: 100, late: None },
+            needs_flip: false,
+        });
+        assert!(take_pending_list_flip(id1).is_none(), "replaced entry must be evicted");
+        let (flip, needs_flip) = take_pending_list_flip(id2).expect("newer entry must remain");
+        assert_eq!(flip.late, Some(5));
+        assert!(needs_flip);
+
+        // Replacing with a different key does not inherit stale `late`/`needs_flip`.
+        push_pending_list_flip(PendingListFlip {
+            id: id2,
+            origin: (12, 1),
+            flip: Flip { after: 0, heap, index: 43, handle: 0, key: 200, late: Some(9) },
+            needs_flip: true,
+        });
+        push_pending_list_flip(PendingListFlip {
+            id: id3,
+            origin: (13, 1),
+            flip: Flip { after: 0, heap, index: 43, handle: 0, key: 201, late: None },
+            needs_flip: false,
+        });
+        assert!(take_pending_list_flip(id2).is_none());
+        let (flip, needs_flip) = take_pending_list_flip(id3).expect("new-key entry must remain");
+        assert_eq!(flip.late, None);
+        assert!(!needs_flip);
+    }
+
+    #[test]
+    fn dynamic_wait_gate_fast_fails_until_release_or_flight() {
+        let gate = DynamicWaitGate::default();
+        let e0 = gate.epoch();
+        assert!(!gate.should_fast_fail(e0, false));
+        assert!(!gate.should_fast_fail(e0, true));
+
+        // Exhaustion while idle activates fast-fail for subsequent idle draws,
+        // but never while GPU flights are in the air.
+        gate.mark_exhausted(e0);
+        assert!(gate.should_fast_fail(e0, false));
+        assert!(!gate.should_fast_fail(e0, true));
+
+        // Releasing slots advances the epoch and clears fast-fail.
+        gate.note_released();
+        let e1 = gate.epoch();
+        assert_ne!(e1, e0);
+        assert!(!gate.should_fast_fail(e1, false));
+
+        // A stale exhaustion mark from an older epoch cannot poison the new epoch.
+        gate.mark_exhausted(e0);
+        assert!(!gate.should_fast_fail(e1, false));
     }
 
     #[test]
@@ -6458,16 +6683,13 @@ mod bake_flip_tests {
         let heap = 0xcafe_babeusize;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            for (id, idx) in [(id1, 10), (id2, 11)] {
-                pending.push(PendingListFlip {
-                    id,
-                    origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
-                });
-            }
-            PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+        for (id, idx) in [(id1, 10), (id2, 11)] {
+            push_pending_list_flip(PendingListFlip {
+                id,
+                origin: (3, 1),
+                flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
+                needs_flip: true,
+            });
         }
         struct TestGuard(u64);
         impl TestGuard {
@@ -6482,7 +6704,7 @@ mod bake_flip_tests {
         }
         let make_cb = |id: u64| -> Box<dyn Fn() -> Option<u32> + Send + 'static> {
             let guard = TestGuard(id);
-            Box::new(move || take_pending_list_flip(guard.id()).map(|f| f.index))
+            Box::new(move || take_pending_list_flip(guard.id()).map(|(f, _)| f.index))
         };
         let cb1 = make_cb(id1);
         let cb2 = make_cb(id2);

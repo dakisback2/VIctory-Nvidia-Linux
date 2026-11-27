@@ -144,7 +144,13 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            let mut ready = held(&READY);
+            if recording.submitted.load(Acquire) {
+                ready.submitted.push_back(recording.clone());
+            } else {
+                ready.recording.push_back(recording.clone());
+            }
+            drop(ready);
             WORK.notify_one();
         }
     }
@@ -159,11 +165,51 @@ impl Front {
     }
 }
 
+/// Recordings waiting for a translation worker, split so already-submitted
+/// lists (which unblock `victory-submit` and allow the GPU to release dynamic
+/// descriptor slots) always run ahead of speculative unsubmitted lists.
+struct ReadyQueue {
+    submitted: VecDeque<Arc<Recording>>,
+    recording: VecDeque<Arc<Recording>>,
+}
+
+impl ReadyQueue {
+    const fn new() -> Self {
+        ReadyQueue {
+            submitted: VecDeque::new(),
+            recording: VecDeque::new(),
+        }
+    }
+
+    fn pop_next(&mut self, allow_speculative: bool) -> Option<Arc<Recording>> {
+        if let Some(r) = self.submitted.pop_front() {
+            return Some(r);
+        }
+        if allow_speculative {
+            return self.recording.pop_front();
+        }
+        None
+    }
+
+    fn promote(&mut self, target: &Arc<Recording>) -> bool {
+        if let Some(pos) = self.recording.iter().position(|r| Arc::ptr_eq(r, target))
+            && let Some(moved) = self.recording.remove(pos)
+        {
+            self.submitted.push_back(moved);
+            return true;
+        }
+        false
+    }
+}
+
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
+/// Set when workers are holding off speculative unsubmitted recordings while
+/// dynamic descriptor slots are tight, so `HostHeap::release` wakes them.
+static PAUSED_WAITERS: AtomicBool = AtomicBool::new(false);
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -171,6 +217,14 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Wakes any `victory-list` workers that paused speculative translation while
+/// dynamic descriptor slots were tight.
+pub(crate) fn wake_on_release() {
+    if PAUSED_WAITERS.swap(false, AcqRel) {
+        WORK.notify_all();
+    }
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -185,6 +239,9 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Passed to `submitted()`: must never be paused behind dynamic-slot
+    /// throttling because `victory-submit` waits on it before freeing slots.
+    submitted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -208,6 +265,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            submitted: AtomicBool::new(false),
         }
     }
 
@@ -229,8 +287,38 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         loop {
+            if !self.submitted.load(Acquire)
+                && !self.abandoned.load(Acquire)
+                && crate::descriptor::dynamic_tight()
+            {
+                let has_more = {
+                    let mut inner = held(&self.inner);
+                    if inner.chunks.is_empty() {
+                        inner.scheduled = false;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if !has_more {
+                    return;
+                }
+                // Re-queue under `READY` while re-checking `submitted` so a
+                // concurrent `submitted()` call can never leave this recording
+                // parked in `ready.recording`.
+                let mut ready = held(&READY);
+                if self.submitted.load(Acquire) {
+                    ready.submitted.push_front(self.clone());
+                    drop(ready);
+                    WORK.notify_one();
+                } else {
+                    ready.recording.push_back(self.clone());
+                    PAUSED_WAITERS.store(true, Release);
+                }
+                return;
+            }
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
@@ -309,9 +397,21 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                        let tight = crate::descriptor::dynamic_tight();
+                        if let Some(r) = ready.pop_next(!tight) {
+                            break r;
+                        }
+                        if !ready.recording.is_empty() && tight {
+                            PAUSED_WAITERS.store(true, Release);
+                            if !crate::descriptor::dynamic_tight() {
+                                continue;
+                            }
+                            let (back, _) = WORK
+                                .wait_timeout(ready, std::time::Duration::from_millis(20))
+                                .unwrap_or_else(|e| e.into_inner());
+                            ready = back;
+                        } else {
+                            ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                         }
                     }
                 };
@@ -330,17 +430,29 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
+    let mut promoted = false;
+    let recordings: Arc<[Arc<Recording>]> = lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+            if let Some(recording) = &front.recording {
+                recording.submitted.store(true, Release);
+            }
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let rec = front.recording.clone()?;
+            if held(&READY).promote(&rec) {
+                promoted = true;
+            }
+            Some(rec)
         })
-        .collect()
+        .collect();
+    if promoted {
+        WORK.notify_all();
+    }
+    recordings
 }
 
 /// For the frame-rate line.
@@ -908,5 +1020,37 @@ mod tests {
         slot[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// Submitted recordings always run ahead of speculative unsubmitted ones
+    /// and are never blocked when speculative translation pauses under
+    /// dynamic-slot pressure.
+    #[test]
+    fn ready_queue_prioritizes_submitted_and_pauses_speculative() {
+        let mut q = ReadyQueue::new();
+        let spec_a = Arc::new(Recording::new(0));
+        let spec_b = Arc::new(Recording::new(0));
+        let sub_c = Arc::new(Recording::new(0));
+        q.recording.push_back(spec_a.clone());
+        q.recording.push_back(spec_b.clone());
+        q.submitted.push_back(sub_c.clone());
+
+        // Under pressure (`allow_speculative = false`), submitted work pops first
+        // and speculative recordings wait.
+        let first = q.pop_next(false).expect("submitted work must pop");
+        assert!(Arc::ptr_eq(&first, &sub_c));
+        assert!(q.pop_next(false).is_none(), "speculative work pauses under pressure");
+
+        // Promoting `spec_b` on submission moves it ahead of `spec_a` and makes
+        // it immediately runnable even while speculative work stays paused.
+        assert!(q.promote(&spec_b));
+        assert!(!q.promote(&spec_b), "promoting twice is a no-op");
+        let second = q.pop_next(false).expect("promoted recording must pop");
+        assert!(Arc::ptr_eq(&second, &spec_b));
+        assert!(q.pop_next(false).is_none());
+
+        // Once pressure clears, remaining speculative work resumes.
+        let third = q.pop_next(true).expect("speculative work resumes");
+        assert!(Arc::ptr_eq(&third, &spec_a));
     }
 }
