@@ -1651,6 +1651,10 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
+            #[cfg(feature = "diagnostics")]
+            if !compute {
+                list.gpu_breadcrumb("gfx_pipe", &p.name, [0, 0, 0]);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3247,6 +3251,8 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        #[cfg(feature = "diagnostics")]
+        list.gpu_breadcrumb("dispatch", &p.name, [x, y, z]);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
@@ -4512,6 +4518,8 @@ impl State {
         });
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        #[cfg(feature = "diagnostics")]
+        list.gpu_breadcrumb("indirect", &p.name, [kind, max, arguments as u32]);
         if kind == MESH {
             self.mesh_scissor(list, true);
         }

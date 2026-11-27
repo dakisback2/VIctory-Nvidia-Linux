@@ -1234,6 +1234,175 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_GPU_BREADCRUMBS`: GPU-side `WriteBufferImmediate` markers
+    /// and compact per-step log so a hung fence identifies the exact draw or
+    /// dispatch even when DRED is unavailable (e.g. vkd3d-proton on Linux).
+    #[cfg(feature = "diagnostics")]
+    breadcrumbs: Mutex<Breadcrumbs>,
+}
+
+/// Whether lightweight GPU `WriteBufferImmediate` breadcrumbs are active
+/// (`VICTORY_GPU_BREADCRUMBS=1`, diagnostics builds only).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn gpu_breadcrumbs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_BREADCRUMBS"))
+}
+
+/// Global persistently-mapped `READBACK` buffer holding per-list `(in, out)`
+/// 32-bit breadcrumb counters, one 64-byte cache line per live list.
+#[cfg(feature = "diagnostics")]
+struct BreadPool {
+    _buffer: ID3D12Resource,
+    gpu_va: u64,
+    cpu: usize,
+    next: AtomicU32,
+    free: Mutex<Vec<u32>>,
+}
+
+#[cfg(feature = "diagnostics")]
+const BREAD_SLOTS: u32 = 4096;
+#[cfg(feature = "diagnostics")]
+const BREAD_STRIDE: u64 = 64;
+
+#[cfg(feature = "diagnostics")]
+static BREAD_POOL: OnceLock<Option<BreadPool>> = OnceLock::new();
+
+#[cfg(feature = "diagnostics")]
+fn bread_pool() -> Option<&'static BreadPool> {
+    BREAD_POOL
+        .get_or_init(|| {
+            let device = &host()?.device;
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: u64::from(BREAD_SLOTS) * BREAD_STRIDE,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain readback buffer creation, permanent COPY_DEST state,
+            // persistently mapped for process lifetime.
+            let ok = unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        b.Map(0, None, Some(&mut data))
+                    })
+            };
+            if let Err(e) = ok {
+                tracing::warn!(error = %e, "could not allocate GPU breadcrumb readback buffer");
+                return None;
+            }
+            let buffer = buffer?;
+            // SAFETY: buffer is live and mapped across BREAD_SLOTS * BREAD_STRIDE bytes.
+            let gpu_va = unsafe {
+                std::ptr::write_bytes(data.cast::<u8>(), 0, (u64::from(BREAD_SLOTS) * BREAD_STRIDE) as usize);
+                buffer.GetGPUVirtualAddress()
+            };
+            tracing::info!(slots = BREAD_SLOTS, "GPU WriteBufferImmediate breadcrumbs enabled");
+            Some(BreadPool {
+                _buffer: buffer,
+                gpu_va,
+                cpu: data as usize,
+                next: AtomicU32::new(0),
+                free: Mutex::new(Vec::new()),
+            })
+        })
+        .as_ref()
+}
+
+#[cfg(feature = "diagnostics")]
+struct BreadSlot {
+    slot: u32,
+    gpu_va: u64,
+    cpu: *mut u32,
+}
+
+// SAFETY: each slot is uniquely owned by one `HostList` behind its `Mutex`
+// and points into the `'static` mapped `BREAD_POOL` buffer.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for BreadSlot {}
+
+#[cfg(feature = "diagnostics")]
+impl BreadSlot {
+    fn alloc() -> Option<Self> {
+        let pool = bread_pool()?;
+        let slot = pool
+            .free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .or_else(|| {
+                let s = pool.next.fetch_add(1, Ordering::Relaxed);
+                (s < BREAD_SLOTS).then_some(s)
+            })?;
+        let offset = u64::from(slot) * BREAD_STRIDE;
+        let cpu = (pool.cpu + offset as usize) as *mut u32;
+        // SAFETY: slot is uniquely owned and 64-byte aligned inside mapped buffer.
+        unsafe {
+            std::ptr::write_volatile(cpu, 0);
+            std::ptr::write_volatile(cpu.add(1), 0);
+        }
+        Some(Self {
+            slot,
+            gpu_va: pool.gpu_va + offset,
+            cpu,
+        })
+    }
+
+    fn zero(&self) {
+        // SAFETY: uniquely owned 2-dword slot in mapped buffer.
+        unsafe {
+            std::ptr::write_volatile(self.cpu, 0);
+            std::ptr::write_volatile(self.cpu.add(1), 0);
+        }
+    }
+
+    fn read(&self) -> (u32, u32) {
+        // SAFETY: uniquely owned 2-dword slot in mapped buffer.
+        unsafe { (std::ptr::read_volatile(self.cpu), std::ptr::read_volatile(self.cpu.add(1))) }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for BreadSlot {
+    fn drop(&mut self) {
+        if let Some(pool) = BREAD_POOL.get().and_then(Option::as_ref) {
+            pool.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+struct BreadStep {
+    kind: &'static str,
+    pipe: u16,
+    args: [u32; 3],
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Breadcrumbs {
+    slot: Option<BreadSlot>,
+    names: Vec<String>,
+    steps: Vec<BreadStep>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3632,26 +3801,44 @@ fn relay_worker() {
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
                         removed = host.wait_fence_event(event, |elapsed| {
+                            let completed = host.fence.GetCompletedValue();
                             let line = line();
-                            let runs: Vec<&HostList> = line
+                            let flights: Vec<&Flight> = line
                                 .line
                                 .iter()
                                 .filter_map(|l| match l {
                                     Late::Run(f) => Some(f),
                                     _ => None,
                                 })
+                                .collect();
+                            let stuck: Vec<&Flight> = flights
+                                .iter()
+                                .copied()
+                                .filter(|f| f.fence == target)
+                                .collect();
+                            let inspect = if stuck.is_empty() { &flights } else { &stuck };
+                            let runs: Vec<&HostList> = inspect
+                                .iter()
                                 .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
                                 .collect();
-                            let pipelines: std::collections::BTreeSet<String> = runs
+                            let per_list: Vec<(usize, std::collections::BTreeSet<String>)> = runs
                                 .iter()
-                                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                                .enumerate()
+                                .map(|(idx, l)| {
+                                    (idx, l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                                })
                                 .collect();
+                            let dred = host.removal_data(&runs);
+                            let notes = last_notes(&runs);
+                            let crumbs = breadcrumb_report(&runs);
                             tracing::warn!(
                                 target,
+                                completed,
                                 elapsed_ms = elapsed.as_millis() as u64,
-                                lists = runs.len(),
-                                ?pipelines,
-                                "relay fence wait stalled; GPU may have hung"
+                                flights_in_line = flights.len(),
+                                target_lists = runs.len(),
+                                ?per_list,
+                                "relay fence wait stalled; GPU may have hung{crumbs}{dred}{notes}"
                             );
                         });
                     })
@@ -4333,6 +4520,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                breadcrumbs: Mutex::default(),
             })
         }
     }
@@ -6567,6 +6756,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.close_breadcrumbs();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -6615,6 +6806,8 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.reset_breadcrumbs();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -7062,6 +7255,131 @@ impl HostList {
                 .push((what, range));
             crate::copystat::add(crate::copystat::C::NoteNs, started.elapsed().as_nanos() as u64);
         }
+    }
+
+    /// Records a lightweight GPU-side `WriteBufferImmediate` marker pair
+    /// (`MARKER_IN = step`, `MARKER_OUT = step - 1`) before a shader execution
+    /// or pipeline bind when `VICTORY_GPU_BREADCRUMBS=1` is set (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn gpu_breadcrumb(&self, kind: &'static str, pipeline: &str, args: [u32; 3]) {
+        if !gpu_breadcrumbs_on() {
+            return;
+        }
+        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+            return;
+        };
+        let mut bc = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        if bc.slot.is_none() {
+            bc.slot = BreadSlot::alloc();
+        }
+        let Some(va) = bc.slot.as_ref().map(|s| s.gpu_va) else {
+            return;
+        };
+        let pipe = if pipeline.is_empty() {
+            u16::MAX
+        } else if bc.names.last().is_some_and(|n| n == pipeline) {
+            (bc.names.len() - 1) as u16
+        } else if let Some(idx) = bc.names.iter().position(|n| n == pipeline) {
+            idx as u16
+        } else if bc.names.len() < u16::MAX as usize {
+            bc.names.push(pipeline.to_owned());
+            (bc.names.len() - 1) as u16
+        } else {
+            u16::MAX
+        };
+        bc.steps.push(BreadStep { kind, pipe, args });
+        let step = bc.steps.len() as u32;
+        let params = [
+            D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va, Value: step },
+            D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va + 4, Value: step - 1 },
+        ];
+        let modes = [
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+        ];
+        // SAFETY: an open list; `va` lies in the persistently live READBACK
+        // buffer (permanently in `D3D12_RESOURCE_STATE_COPY_DEST`).
+        unsafe {
+            list2.WriteBufferImmediate(params.len() as u32, params.as_ptr(), Some(modes.as_ptr()));
+        }
+    }
+
+    /// Marks the end of all recorded breadcrumbs on this list so a completed
+    /// list reads `out == total`.
+    #[cfg(feature = "diagnostics")]
+    fn close_breadcrumbs(&self) {
+        if !gpu_breadcrumbs_on() {
+            return;
+        }
+        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+            return;
+        };
+        let bc = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(slot), total) = (bc.slot.as_ref(), bc.steps.len() as u32) else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        let param = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: slot.gpu_va + 4,
+            Value: total,
+        };
+        let mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        // SAFETY: an open list; `slot.gpu_va` is permanently COPY_DEST.
+        unsafe {
+            list2.WriteBufferImmediate(1, &param, Some(&mode));
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn reset_breadcrumbs(&self) {
+        if !gpu_breadcrumbs_on() {
+            return;
+        }
+        let mut bc = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        bc.names.clear();
+        bc.steps.clear();
+        if let Some(slot) = &bc.slot {
+            slot.zero();
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn breadcrumb_summary(&self) -> Option<String> {
+        if !gpu_breadcrumbs_on() {
+            return None;
+        }
+        let bc = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        let total = bc.steps.len() as u32;
+        if total == 0 {
+            return None;
+        }
+        let (marker_in, marker_out) = bc.slot.as_ref().map_or((0, 0), BreadSlot::read);
+        if marker_out >= total {
+            return Some(format!("done({marker_out}/{total})"));
+        }
+        if marker_in == 0 && marker_out == 0 {
+            return Some(format!("unstarted(0/{total})"));
+        }
+        let fmt_step = |step_1based: u32| -> String {
+            let s = &bc.steps[(step_1based - 1) as usize];
+            let pipe = bc.names.get(s.pipe as usize).map_or("", String::as_str);
+            format!(
+                "#{step_1based}:{} {} ({},{},{})",
+                s.kind, pipe, s.args[0], s.args[1], s.args[2]
+            )
+        };
+        let from = marker_out.max(1);
+        let to = (marker_out + 4).min(total);
+        let mut around: Vec<String> = (from..=to).map(fmt_step).collect();
+        if marker_in > to && marker_in <= total {
+            around.push(format!("... in={}", fmt_step(marker_in)));
+        }
+        Some(format!(
+            "STUCK(in={marker_in}, out={marker_out}/{total}, around=[{}])",
+            around.join(" | ")
+        ))
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -9936,6 +10254,33 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+/// GPU-side `WriteBufferImmediate` breadcrumb summary across `runs`
+/// (diagnostics builds with `VICTORY_GPU_BREADCRUMBS=1`).
+fn breadcrumb_report(runs: &[&HostList]) -> String {
+    #[cfg(feature = "diagnostics")]
+    {
+        if !gpu_breadcrumbs_on() {
+            return String::new();
+        }
+        let mut parts = Vec::new();
+        for (i, r) in runs.iter().enumerate() {
+            if let Some(s) = r.breadcrumb_summary() {
+                parts.push(format!("list[{i}]={s}"));
+            }
+        }
+        if parts.is_empty() {
+            "; gpu_breadcrumbs=none".to_owned()
+        } else {
+            format!("; gpu_breadcrumbs=[{}]", parts.join("; "))
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = runs;
+        String::new()
     }
 }
 
