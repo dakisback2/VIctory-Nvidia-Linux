@@ -632,6 +632,7 @@ impl Recorder {
             }
             Gone::List { ptr } => {
                 write(&self.lists).remove(&ptr);
+                hook::forget(ptr);
             }
             Gone::Heap { id, ptr } => {
                 self.ids.remove(ptr, id);
@@ -870,11 +871,70 @@ pub fn start(settings: Settings, device: &ID3D12Device) -> std::io::Result<PathB
         }
     }
     for p in all {
-        // SAFETY: a live device; the entries below are of their methods'
-        // types (the compiler checks them).
-        unsafe { hook::install(p, std::ptr::null(), device_table) };
+        let limit = device_slots(p);
+        // SAFETY: a live device implementing `limit` vtable slots; the entries
+        // below are of their methods' types (the compiler checks them).
+        unsafe { hook::install(p, std::ptr::null(), limit, device_table) };
     }
     Ok(folder)
+}
+
+/// Exact number of COM vtable slots implemented by device interface pointer `p`.
+fn device_slots(p: Ptr) -> usize {
+    let candidates: [(GUID, usize); 11] = [
+        (ID3D12Device13::IID, size_of::<ID3D12Device13_Vtbl>() / 8),
+        (ID3D12Device11::IID, size_of::<ID3D12Device11_Vtbl>() / 8),
+        (ID3D12Device10::IID, size_of::<ID3D12Device10_Vtbl>() / 8),
+        (ID3D12Device8::IID, size_of::<ID3D12Device8_Vtbl>() / 8),
+        (ID3D12Device5::IID, size_of::<ID3D12Device5_Vtbl>() / 8),
+        (ID3D12Device4::IID, size_of::<ID3D12Device4_Vtbl>() / 8),
+        (ID3D12Device3::IID, size_of::<ID3D12Device3_Vtbl>() / 8),
+        (ID3D12Device2::IID, size_of::<ID3D12Device2_Vtbl>() / 8),
+        (ID3D12Device1::IID, size_of::<ID3D12Device1_Vtbl>() / 8),
+        (ID3D12Device::IID, size_of::<ID3D12Device_Vtbl>() / 8),
+        (IUnknown::IID, 3),
+    ];
+    for (iid, slots) in candidates {
+        if query(p, &iid).is_some_and(|q| q.as_raw() == p) {
+            return slots;
+        }
+    }
+    size_of::<ID3D12Device_Vtbl>() / 8
+}
+
+/// Exact number of COM vtable slots implemented by command list pointer `p`.
+fn list_slots(p: Ptr) -> usize {
+    static SLOTS: OnceLock<usize> = OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        let candidates: [(GUID, usize); 11] = [
+            (ID3D12GraphicsCommandList10::IID, size_of::<ID3D12GraphicsCommandList10_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList9::IID, size_of::<ID3D12GraphicsCommandList9_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList8::IID, size_of::<ID3D12GraphicsCommandList8_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList7::IID, size_of::<ID3D12GraphicsCommandList7_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList6::IID, size_of::<ID3D12GraphicsCommandList6_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList5::IID, size_of::<ID3D12GraphicsCommandList5_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList4::IID, size_of::<ID3D12GraphicsCommandList4_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList3::IID, size_of::<ID3D12GraphicsCommandList3_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList2::IID, size_of::<ID3D12GraphicsCommandList2_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList1::IID, size_of::<ID3D12GraphicsCommandList1_Vtbl>() / 8),
+            (ID3D12GraphicsCommandList::IID, size_of::<ID3D12GraphicsCommandList_Vtbl>() / 8),
+        ];
+        for (iid, slots) in candidates {
+            if query(p, &iid).is_some_and(|q| q.as_raw() == p) {
+                return slots;
+            }
+        }
+        size_of::<ID3D12GraphicsCommandList_Vtbl>() / 8
+    })
+}
+
+/// Exact number of COM vtable slots implemented by pipeline library pointer `p`.
+fn library_slots(p: Ptr) -> usize {
+    if query(p, &ID3D12PipelineLibrary1::IID).is_some_and(|q| q.as_raw() == p) {
+        size_of::<ID3D12PipelineLibrary1_Vtbl>() / 8
+    } else {
+        size_of::<ID3D12PipelineLibrary_Vtbl>() / 8
+    }
 }
 
 /// Unhooks `device` (tests).
@@ -1267,7 +1327,8 @@ unsafe extern "system" fn create_queue(
         if let Some((r, p)) = made(hr, out) {
             let kind = (*desc).Type.0;
             let state = Box::leak(Box::new(QueueState { kind }));
-            hook::install(p, (&raw const *state).cast(), queue_table);
+            let limit = size_of::<ID3D12CommandQueue_Vtbl>() / 8;
+            hook::install(p, (&raw const *state).cast(), limit, queue_table);
             lock(&r.queues).push((ID3D12CommandQueue::clone(&borrow(p)), kind));
         }
         hr
@@ -1322,7 +1383,8 @@ unsafe extern "system" fn create_list(
             }
             for q in all {
                 // The state's address is kept for good, as the table is.
-                hook::install(q, Arc::into_raw(state.clone()).cast(), list_table);
+                let limit = list_slots(q);
+                hook::install(q, Arc::into_raw(state.clone()).cast(), limit, list_table);
                 write(&r.lists).insert(q as usize, state.clone());
                 r.tell_gone(
                     &*borrow::<ID3D12CommandList>(q),
@@ -1361,7 +1423,8 @@ unsafe extern "system" fn create_library(
             let newer = query(p, &ID3D12PipelineLibrary1::IID);
             all.extend(newer.as_ref().map(|q| q.as_raw()));
             for q in all {
-                hook::install(q, std::ptr::null(), library_table);
+                let limit = library_slots(q);
+                hook::install(q, std::ptr::null(), limit, library_table);
             }
         }
         hr
@@ -1917,7 +1980,10 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
         let Some(r) = recorder().filter(|_| !ours()) else {
             return go();
         };
-        let kind = hook::state::<QueueState>(this).kind;
+        let Some(state) = hook::try_state::<QueueState>(this) else {
+            return go();
+        };
+        let kind = state.kind;
         if kind != D3D12_COMMAND_LIST_TYPE_DIRECT.0 {
             snap::other_queue(r, n);
             return go();
@@ -1933,8 +1999,9 @@ unsafe fn of(this: Ptr) -> Option<(&'static Recorder, &'static ListState)> {
     if ours() {
         return None;
     }
-    // SAFETY: a list with a shim; its state is a list's.
-    Some((r, unsafe { hook::state::<ListState>(this) }))
+    // SAFETY: if `this` is hooked, its state is a `ListState`.
+    let state = unsafe { hook::try_state::<ListState>(this)? };
+    Some((r, state))
 }
 
 /// Records a command, if lists are recorded now.
@@ -1966,8 +2033,8 @@ unsafe extern "system" fn list_reset(this: Ptr, allocator: Ptr, pso: Ptr) -> HRE
     unsafe {
         let table = hook::table(this);
         let hr = own!(this, ID3D12GraphicsCommandList_Vtbl.Reset)(this, allocator, pso);
-        // A reset sets the list's table pointer anew.
-        hook::again(this, table, list_table);
+        // A reset may switch the list's vtable pointer on Windows D3D12.
+        hook::again(this, table, list_slots(this), list_table);
         if let Some((r, state)) = of(this)
             && hr.is_ok()
         {

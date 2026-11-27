@@ -1,58 +1,95 @@
-//! Methods of single COM objects replaced: an object's method table pointer
-//! is set to a copy of its table ([`Shim`]) with some entries changed. Other
-//! objects of the class keep theirs, so what is not asked for is untouched.
+//! Methods of COM objects hooked by patching their vtables in place while
+//! keeping every object's `lpVtbl` pointer untouched.
+//!
+//! Leaving `lpVtbl` intact is required for vkd3d-proton on Linux, whose
+//! `impl_from_ID3D12*` helpers validate `iface->lpVtbl == &d3d12_*_vtbl`
+//! (e.g. inside `ExecuteCommandLists` and `CreateCommittedResource`) and
+//! return `NULL` if an object's vtable pointer is swapped to a heap copy.
+//! Per-object state and hook membership live in [`OBJECTS`], keyed by object
+//! pointer, so unhooked objects of the same class pass straight through to
+//! their original methods.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
-/// Methods in a copied table: more than any D3D12 interface has (an
-/// interface's private methods may follow its public ones).
+/// Methods in a copied table: more than any D3D12 interface has.
 pub(super) const SLOTS: usize = 512;
-/// Entries copied from before the table (type information).
-const PRE: usize = 4;
 
-/// A copied method table. Objects point at `table`; what we keep for them
-/// lies before it. Never freed: an object may still use it while it dies.
-#[repr(C)]
-struct Shim {
-    state: *const c_void,
-    orig: *const usize,
-    pre: [usize; PRE],
-    table: [usize; SLOTS],
-}
+/// Maximum distinct COM vtables patched in place.
+const MAX_TABLES: usize = 32;
 
-const TO_ORIG: usize = std::mem::offset_of!(Shim, table) - std::mem::offset_of!(Shim, orig);
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_USIZE: AtomicUsize = AtomicUsize::new(0);
 
-/// The shims made, by the address objects point at.
-static MADE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+/// Lock-free map of patched vtable address -> saved original table copy.
+static TABLE_KEYS: [AtomicUsize; MAX_TABLES] = [ZERO_USIZE; MAX_TABLES];
+static TABLE_ORIG: [AtomicUsize; MAX_TABLES] = [ZERO_USIZE; MAX_TABLES];
+static TABLE_HAVE: [AtomicUsize; MAX_TABLES] = [ZERO_USIZE; MAX_TABLES];
+static TABLE_LEN: AtomicUsize = AtomicUsize::new(0);
 
-unsafe fn shim(this: *mut c_void) -> *const Shim {
-    // SAFETY: the caller's object points into a shim.
-    unsafe {
-        let table = *this.cast::<*const u8>();
-        table.sub(std::mem::offset_of!(Shim, table)).cast()
+/// Serializes in-place vtable patching / unpatching.
+static PATCH_LOCK: Mutex<()> = Mutex::new(());
+
+/// Hooked COM objects: `this as usize -> state as usize`.
+static OBJECTS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// Original method pointers for [`noted`] trampolines, indexed by `AT`.
+static ORIG_NOTED: [AtomicUsize; CLASSES * SLOTS] = [ZERO_USIZE; CLASSES * SLOTS];
+
+/// Maps each `noted::<AT>` trampoline address back to its `AT` index.
+static NOTED_INDEX: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn find_table(vtbl: usize) -> Option<usize> {
+    let n = TABLE_LEN.load(Ordering::Acquire);
+    for i in 0..n {
+        if TABLE_KEYS[i].load(Ordering::Relaxed) == vtbl {
+            return Some(i);
+        }
     }
+    None
 }
 
 /// The object's own method table, as `T` (an interface's `_Vtbl`).
 ///
 /// # Safety
-/// `this` is an object [`install`] was called for, of an interface `T` is
-/// the table of.
+/// `this` is a live COM object of an interface `T` is the table of.
 pub(super) unsafe fn orig<T>(this: *mut c_void) -> &'static T {
-    // SAFETY: the caller's.
-    unsafe { &*(*shim(this)).orig.cast::<T>() }
+    // SAFETY: a live COM object starts with its vtable pointer.
+    unsafe {
+        let vtbl = *this.cast::<usize>();
+        if let Some(i) = find_table(vtbl) {
+            return &*(TABLE_ORIG[i].load(Ordering::Relaxed) as *const T);
+        }
+        &*(vtbl as *const T)
+    }
 }
 
-/// What [`install`] was given for the object.
+/// What [`install`] was given for `this`, or `None` if `this` is not hooked.
 ///
 /// # Safety
-/// As [`orig`]; `T` is what `state` pointed at.
-pub(super) unsafe fn state<T>(this: *mut c_void) -> &'static T {
+/// If `this` was passed to [`install`], `T` is what `state` pointed at.
+pub(super) unsafe fn try_state<T>(this: *mut c_void) -> Option<&'static T> {
+    let ptr = OBJECTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(this as usize))
+        .copied()?;
+    if ptr == 0 {
+        return None;
+    }
     // SAFETY: the caller's.
-    unsafe { &*(*shim(this)).state.cast::<T>() }
+    Some(unsafe { &*(ptr as *const T) })
+}
+
+/// Removes a destroyed COM object from [`OBJECTS`] so a later allocation at
+/// the same address does not inherit stale state.
+pub(super) fn forget(ptr: usize) {
+    OBJECTS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&ptr);
 }
 
 /// Bytes readable from `at` on (up to a limit): what is copied of a table
@@ -89,46 +126,107 @@ fn readable(at: usize, most: usize) -> usize {
     end.min(at + most) - at
 }
 
-/// Gives the object a table of its own, changed by `patch`. `state` is what
-/// [`state`] answers; it must live for good. False if the object has one
-/// already (then nothing changes).
+/// Overwrites `vtbl[min..=max]` where `new[i] != cur[i]`, temporarily making
+/// those pages writable.
+unsafe fn write_vtable_slots(vtbl: usize, cur: &[usize], new: &[usize], have: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut min_i = usize::MAX;
+    let mut max_i = 0usize;
+    for i in 0..have {
+        if new[i] != cur[i] {
+            min_i = min_i.min(i);
+            max_i = max_i.max(i);
+        }
+    }
+    if min_i > max_i {
+        return;
+    }
+    let start = (vtbl + min_i * size_of::<usize>()) as *const c_void;
+    let len = (max_i - min_i + 1) * size_of::<usize>();
+    let mut old = 0u32;
+    // SAFETY: `start..start+len` lies within the object's live COM vtable.
+    let ok = unsafe { VirtualProtect(start, len, PAGE_READWRITE, &mut old) };
+    assert!(ok != 0, "VirtualProtect(PAGE_READWRITE) on COM vtable failed");
+    for i in min_i..=max_i {
+        if new[i] != cur[i] {
+            // SAFETY: slot `i` is inside the writable range just protected.
+            unsafe {
+                let slot = AtomicUsize::from_ptr((vtbl as *mut usize).add(i));
+                slot.store(new[i], Ordering::Release);
+            }
+        }
+    }
+    let mut dummy = 0u32;
+    // SAFETY: restores the page's prior protection.
+    unsafe {
+        let _ = VirtualProtect(start, len, old, &mut dummy);
+    }
+}
+
+/// Hooks `this` by patching its COM vtable in place (up to `limit` slots, the
+/// highest interface version `this` actually implements) and registering
+/// `state` in [`OBJECTS`]. Returns `false` if `this` is already registered
+/// and its current vtable is already patched.
 ///
 /// # Safety
-/// `this` is a live COM object no other thread uses yet; what `patch` puts
-/// into the table are functions of the methods' types.
+/// `this` is a live COM object implementing at least `limit` vtable slots;
+/// what `patch` puts into `0..limit` are functions of those methods' types.
 pub(super) unsafe fn install(
     this: *mut c_void,
     state: *const c_void,
+    limit: usize,
     patch: impl FnOnce(&mut [usize; SLOTS]),
 ) -> bool {
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: a live COM object starts with its table's address.
-    let at = unsafe { *this.cast::<usize>() };
-    if made.contains(&at) {
+    // SAFETY: a live COM object starts with its vtable pointer.
+    let vtbl = unsafe { *this.cast::<usize>() };
+    let already_obj = OBJECTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&(this as usize));
+    if already_obj && find_table(vtbl).is_some() {
         return false;
     }
-    let mut new = Box::new(Shim {
-        state,
-        orig: at as *const usize,
-        pre: [0; PRE],
-        table: [0; SLOTS],
-    });
-    let have = readable(at, SLOTS * 8) / 8;
-    // SAFETY: `have` entries are readable; the object's table is at least
-    // as long as its interface, and what lies behind it is only copied.
-    unsafe { std::ptr::copy_nonoverlapping(at as *const usize, new.table.as_mut_ptr(), have) };
-    if readable(at - PRE * 8, PRE * 8) == PRE * 8 {
-        // SAFETY: as above.
-        unsafe {
-            std::ptr::copy_nonoverlapping((at as *const usize).sub(PRE), new.pre.as_mut_ptr(), PRE)
-        };
+    {
+        let _guard = PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if find_table(vtbl).is_none() {
+            let have = (readable(vtbl, SLOTS * size_of::<usize>()) / size_of::<usize>())
+                .min(limit)
+                .min(SLOTS);
+            let mut orig = Box::new([0usize; SLOTS]);
+            // SAFETY: `have` entries are readable within the object's vtable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(vtbl as *const usize, orig.as_mut_ptr(), have);
+            }
+            let mut new = *orig;
+            patch(&mut new);
+            {
+                let noted = NOTED_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+                for i in 0..have {
+                    if new[i] != orig[i]
+                        && let Some(&at) = noted.get(&new[i])
+                    {
+                        ORIG_NOTED[at].store(orig[i], Ordering::Release);
+                    }
+                }
+            }
+            let orig_ref: &'static [usize; SLOTS] = Box::leak(orig);
+            let idx = TABLE_LEN.load(Ordering::Relaxed);
+            assert!(idx < MAX_TABLES, "too many distinct COM vtables patched");
+            TABLE_ORIG[idx].store(orig_ref.as_ptr() as usize, Ordering::Relaxed);
+            TABLE_HAVE[idx].store(have, Ordering::Relaxed);
+            TABLE_KEYS[idx].store(vtbl, Ordering::Relaxed);
+            // Publish original table BEFORE patching `vtbl` so concurrent
+            // callers immediately find `orig(this)`.
+            TABLE_LEN.store(idx + 1, Ordering::Release);
+            // SAFETY: `0..have` belongs to `this`'s COM interface vtable.
+            unsafe { write_vtable_slots(vtbl, orig_ref, &new, have) };
+        }
     }
-    patch(&mut new.table);
-    let new: &'static Shim = Box::leak(new);
-    made.insert(new.table.as_ptr() as usize);
-    // SAFETY: the object's first word, its table's address.
-    unsafe { this.cast::<*const usize>().write(new.table.as_ptr()) };
-    true
+    OBJECTS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(this as usize, state as usize);
+    !already_obj
 }
 
 /// The table the object points at.
@@ -140,58 +238,79 @@ pub(super) unsafe fn table(this: *mut c_void) -> usize {
     unsafe { *this.cast::<usize>() }
 }
 
-/// Whether the object points at a shim of ours.
+/// Whether `this` is a hooked object whose vtable is patched.
 ///
 /// # Safety
 /// `this` is a live COM object.
 pub(super) unsafe fn ours(this: *mut c_void) -> bool {
     // SAFETY: the caller's.
-    let at = unsafe { table(this) };
-    MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
+    let vtbl = unsafe { table(this) };
+    find_table(vtbl).is_some()
+        && OBJECTS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(this as usize))
 }
 
-/// After a method that may have set the object's table pointer anew: it
-/// points at its shim (`before`, where it pointed) again. A table it did
-/// not have before gets a shim of its own.
+/// After a method that may have switched the object's vtable pointer to
+/// another COM vtable (e.g. `ID3D12GraphicsCommandList::Reset` on Windows):
+/// patches the new vtable in place if it is not patched yet.
 ///
 /// # Safety
-/// As [`install`]; `before` is a shim's table.
+/// As [`install`].
 pub(super) unsafe fn again(
     this: *mut c_void,
     before: usize,
+    limit: usize,
     patch: impl FnOnce(&mut [usize; SLOTS]),
 ) {
     // SAFETY: the caller's.
+    let now = unsafe { table(this) };
+    if now == before || find_table(now).is_some() {
+        return;
+    }
+    let state = OBJECTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(this as usize))
+        .copied()
+        .unwrap_or(0) as *const c_void;
+    // SAFETY: the caller's.
     unsafe {
-        let now = table(this);
-        if now == before {
-            return;
-        }
-        let shim = (before as *const u8)
-            .sub(std::mem::offset_of!(Shim, table))
-            .cast::<Shim>();
-        if (*shim).orig as usize == now {
-            this.cast::<usize>().write(before);
-        } else {
-            install(this, (*shim).state, patch);
-        }
+        install(this, state, limit, patch);
     }
 }
 
-/// Gives the object its own table back, if it points at a shim of ours
-/// (tests).
+/// Unregisters `this` from [`OBJECTS`]; when no hooked objects remain,
+/// restores all patched vtables to their original entries (tests).
 ///
 /// # Safety
 /// `this` is a live object, used by no other thread now.
 pub(super) unsafe fn remove(this: *mut c_void) {
-    let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: as in `install`.
-    unsafe {
-        let at = *this.cast::<usize>();
-        if made.contains(&at) {
-            let own = (*shim(this)).orig;
-            this.cast::<*const usize>().write(own);
+    let empty = {
+        let mut objs = OBJECTS.write().unwrap_or_else(|e| e.into_inner());
+        objs.remove(&(this as usize));
+        objs.is_empty()
+    };
+    if empty {
+        let _guard = PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let n = TABLE_LEN.load(Ordering::Acquire);
+        for i in 0..n {
+            let vtbl = TABLE_KEYS[i].load(Ordering::Relaxed);
+            let orig_ptr = TABLE_ORIG[i].load(Ordering::Relaxed) as *const [usize; SLOTS];
+            let have = TABLE_HAVE[i].load(Ordering::Relaxed);
+            if vtbl != 0 && !orig_ptr.is_null() && have > 0 {
+                // SAFETY: restores the slots we patched in `install`.
+                unsafe {
+                    let cur = std::slice::from_raw_parts(vtbl as *const usize, have);
+                    write_vtable_slots(vtbl, cur, &*orig_ptr, have);
+                }
+            }
+            TABLE_KEYS[i].store(0, Ordering::Relaxed);
+            TABLE_ORIG[i].store(0, Ordering::Relaxed);
+            TABLE_HAVE[i].store(0, Ordering::Relaxed);
         }
+        TABLE_LEN.store(0, Ordering::Release);
     }
 }
 
@@ -211,25 +330,27 @@ pub(super) fn count(class: usize, slot: usize) -> u64 {
 }
 
 /// A method the recorder does not know how to record: counts the call in
-/// [`COUNTS`] and goes on to the object's own. Any arguments pass as they
-/// are: only the scratch register `rax` is used.
+/// [`COUNTS`] and tail-jumps to the saved original method in [`ORIG_NOTED`].
+/// Any arguments pass untouched.
 #[unsafe(naked)]
 unsafe extern "system" fn noted<const AT: usize>() {
     core::arch::naked_asm!(
         "lock inc qword ptr [rip + {counts} + {at} * 8]",
-        "mov rax, [rcx]",
-        "mov rax, [rax - {orig}]",
-        "jmp qword ptr [rax + ({at} % {slots}) * 8]",
+        "jmp qword ptr [rip + {orig} + {at} * 8]",
         counts = sym COUNTS,
+        orig = sym ORIG_NOTED,
         at = const AT,
-        orig = const TO_ORIG,
-        slots = const SLOTS,
     )
 }
 
 /// [`noted`] for method `SLOT` of a class, `AT` being `class * SLOTS + slot`.
 pub(super) fn noted_entry<const AT: usize>() -> usize {
-    noted::<AT> as *const () as usize
+    let addr = noted::<AT> as *const () as usize;
+    NOTED_INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(addr, AT);
+    addr
 }
 
 /// The slot of a method in its table.
@@ -277,10 +398,14 @@ mod tests {
         d: u64,
         e: f64,
     ) -> u64 {
-        // SAFETY: an object with a shim whose first method is `add`.
+        // SAFETY: an object whose vtable's first method is `add`.
         unsafe {
             let first = orig::<[Add; 1]>(this)[0];
-            first(this, a, b, c, d, e) * 2 + *state::<u64>(this)
+            let base = first(this, a, b, c, d, e);
+            match try_state::<u64>(this) {
+                Some(extra) => base * 2 + *extra,
+                None => base,
+            }
         }
     }
 
@@ -313,11 +438,13 @@ mod tests {
                 t[0] = double as *const () as usize;
                 t[2] = noted_entry::<{ QUEUE * SLOTS + 2 }>();
             };
-            assert!(install(this, (&raw const STATE).cast(), patch));
+            assert!(install(this, (&raw const STATE).cast(), 8, patch));
             assert!(
-                !install(this, (&raw const STATE).cast(), patch),
+                !install(this, (&raw const STATE).cast(), 8, patch),
                 "only once"
             );
+            // `lpVtbl` pointer itself must stay identical (vkd3d-proton invariant).
+            assert!(std::ptr::eq(a.vtbl, &vtbl));
             assert_eq!(call(&mut a, 0), 230 + 1000);
             assert_eq!(call(&mut a, 1), 115);
             assert_eq!(call(&mut b, 0), 215, "other objects are untouched");
@@ -326,24 +453,21 @@ mod tests {
             assert_eq!(call(&mut a, 2), 115);
             assert_eq!(call(&mut a, 2), 115);
             assert_eq!(count(QUEUE, 2), before + 2);
-            // A method that set the table pointer anew.
-            let shim = table(this);
+            // A method that switches the object to another vtable.
+            let before_vtbl = table(this);
             assert!(ours(this));
-            a.vtbl = &vtbl;
-            assert!(!ours(this));
-            again(this, shim, patch);
-            assert_eq!(table(this), shim);
-            // Or to another table.
             let other = Vtbl {
                 methods: [add as *const () as usize; 8],
             };
             a.vtbl = &other;
-            again(this, shim, patch);
-            assert!(ours(this) && table(this) != shim);
+            assert!(!ours(this));
+            again(this, before_vtbl, 8, patch);
+            assert!(ours(this) && std::ptr::eq(a.vtbl, &other));
             assert_eq!(call(&mut a, 0), 230 + 1000);
             remove(this);
             assert!(std::ptr::eq(a.vtbl, &other));
             assert_eq!(call(&mut a, 0), 115);
+            assert_eq!(call(&mut b, 0), 215);
         }
     }
 }
