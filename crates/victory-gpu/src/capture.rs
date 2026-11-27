@@ -47,7 +47,10 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    let trig_from = TRIGGERED_FROM.load(std::sync::atomic::Ordering::Relaxed);
+    let trig_until = TRIGGERED_UNTIL.load(std::sync::atomic::Ordering::Relaxed);
+    let triggered = trig_from != u64::MAX && n >= trig_from && n <= trig_until;
+    named || triggered || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -122,10 +125,23 @@ fn world_on() -> bool {
 
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// On-demand 2-frame capture range triggered by `<VICTORY_CAPTURE>/trigger`.
+static TRIGGERED_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static TRIGGERED_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    if let Some(folder) = folder() {
+        let trigger = folder.join("trigger");
+        if trigger.exists() && std::fs::remove_file(&trigger).is_ok() {
+            let from = frame + 1;
+            let until = frame + 2;
+            TRIGGERED_FROM.store(from, Relaxed);
+            TRIGGERED_UNTIL.store(until, Relaxed);
+            tracing::info!(from, until, "on-demand diagnostic capture triggered for 2 consecutive frames");
+        }
+    }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
     if world_on()

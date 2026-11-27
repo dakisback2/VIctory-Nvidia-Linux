@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux launcher: runs the Windows build under Proton-GE through umu-launcher,
-# with the same settings as Play-VIctory.cmd (pareto-residency, Series S).
+# with the same settings as Play-VIctory.cmd (pareto-residency, Series X 1440p by default).
 #
 #   VICTORY_GAME_DIR=~/Games/MyDump scripts/play-linux.sh [pareto-residency] [options]
 #   scripts/play-linux.sh [--diag] shaders <the shader archives>   # translate every shader ahead of time
@@ -8,6 +8,9 @@
 #   scripts/play-linux.sh [--diag] exe <args...>                   # any other victory.exe command
 #
 # Options for a game run:
+#   --console <series-x|series-s>  console profile (default: series-x; env: VICTORY_CONSOLE)
+#   --series-x      shorthand for --console series-x
+#   --series-s      shorthand for --console series-s
 #   --diag          the diagnostics build (scripts/build-linux.sh --diag)
 #   --safe          without the newest, faster ways (scripts/play.ps1 -Safe)
 #   --ray-tracing   the title's ray-traced indirect light
@@ -57,9 +60,12 @@ winpath() { local p; p="$(realpath -m -- "$1")"; printf 'Z:%s' "${p//\//\\}"; }
 usage() { sed -n '2,8p' "$0" >&2; exit 2; }
 
 # Options that apply to every command, taken out first.
-profile=release safe=0 bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 args=()
+profile=release console="${VICTORY_CONSOLE:-series-x}" safe=0 bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 args=()
 while (( $# )); do
   case "$1" in
+    --console) shift; console="${1:?--console needs series-x or series-s}" ;;
+    --series-x) console=series-x ;;
+    --series-s) console=series-s ;;
     --diag) profile=diag ;;
     --safe) safe=1 ;;
     --ray-tracing) export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-1}" ;;
@@ -148,8 +154,13 @@ done
 [[ -f "$(dirname "$exe")/dxcompiler.dll" ]] || echo "warning: no dxcompiler.dll beside $exe or in $dxc_dir;" \
   "get dxcompiler.dll and dxil.dll from Microsoft's DirectXShaderCompiler release (bin/x64)." >&2
 
-# vkd3d-proton settings from meeyao/victory-8gb-linux (tested on NVIDIA under Proton).
-export VKD3D_CONFIG="${VKD3D_CONFIG-descriptor_heap}"
+# vkd3d-proton settings for NVIDIA under Proton:
+# - no_descriptor_heap: VK_EXT_descriptor_heap on NVIDIA 620.x leaks ~10 MB/s of
+#   internal driver VRAM (shrinking VK_EXT_memory_budget heapBudget even while
+#   D3D12 CurrentUsage is flat), hitting 16 GB max VRAM within minutes.
+# - no_upload_hvv: keep D3D12_HEAP_TYPE_UPLOAD (texture staging, list scratch,
+#   send buffers) in host RAM instead of consuming Resizable BAR VRAM.
+export VKD3D_CONFIG="${VKD3D_CONFIG-no_descriptor_heap,no_upload_hvv}"
 export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS-VK_NV_raw_access_chains}"
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/victory/vkd3d}"
 mkdir -p "$VKD3D_SHADER_CACHE_PATH"
@@ -169,9 +180,11 @@ cd "$repo"   # victory.toml is looked for in the working directory
 # work as they are, since the working directory is on Wine's Z: drive.
 win_exe="$(winpath "$exe")"
 
-# Both faces: under Proton character heads and hair are culled away otherwise.
-# Set before `shaders` and `warm` too: warm makes the pipelines with it.
-[[ -n "${VICTORY_CULL_NONE:-}" ]] || export VICTORY_CULL_NONE=1
+# Keep normal backface culling by default: forcing CULL_MODE_NONE globally
+# causes thin folded cloth (e.g. blankets) to Z-fight with their own backfaces,
+# and GE-Proton11-14 renders character heads/hair properly without it.
+# Override with VICTORY_CULL_NONE=1 if an older Proton/vkd3d build needs it.
+[[ -n "${VICTORY_CULL_NONE:-}" ]] || export VICTORY_CULL_NONE=0
 
 case "${1:-}" in
   shaders|warm) exec umu-run "$win_exe" "$@" ;;
@@ -230,11 +243,16 @@ d VICTORY_LEVELS_ON_DEMAND 0
 # 20 s of the world were slow and the first car scene dark; without them the
 # start was black for about 5 s and faces popped in soon after (runs
 # 20261126-232829 against -233440).
+# Keep shader-written card buffers in VRAM (64 KiB+) so GPU compare stays fast
+# instead of spiking CPU copy-back; trim read-only BAR/card windows for ample
+# 16 GB VRAM headroom at Series X 1440p.
 d VICTORY_CARD_BUFFERS_MIN_KB 64
-# Game memory in the card's memory through Resizable BAR (Zarina35's RTX 5080
-# numbers; 0 turns either off). vkd3d-proton has the GPU upload heap this needs.
-d VICTORY_WINDOWS_BAR_MB 2048
-d VICTORY_CARD_WINDOWS_MB 1024
+# Game memory in the card's memory through Resizable BAR (0 turns either off).
+# vkd3d-proton has the GPU upload heap this needs.
+d VICTORY_WINDOWS_BAR_MB 512
+d VICTORY_CARD_WINDOWS_MB 0
+# Display mode reported to the title (DXGI mode list); 1440p by default.
+d VICTORY_DISPLAY_MODE 2560x1440
 # Remember the pipelines a run used, so `warm --used` can make them ahead.
 d VICTORY_PIPELINE_BOOK 1
 [[ -n "${VICTORY_LOG:-}${RUST_LOG:-}" ]] || export VICTORY_LOG=warn,victory_gpu=info
@@ -276,8 +294,15 @@ fi
 # they were made on demand. About 70 s for the whole set the first time
 # (and after a translator change), a few seconds when they are cached.
 # VICTORY_PREBUILD=0 skips it; the log is in the cache folder.
+vkd3d_stamp="$cache/pipelines/vkd3d-config"
+if [[ "$(cat "$vkd3d_stamp" 2>/dev/null)" != "${VKD3D_CONFIG:-}" ]]; then
+  # Pipeline library blobs are incompatible across descriptor_heap modes.
+  rm -f "$cache/pipelines/host-pipelines.bin" "$VKD3D_SHADER_CACHE_PATH"/vkd3d-proton.* 2>/dev/null || true
+  mkdir -p "$cache/pipelines"
+  printf '%s\n' "${VKD3D_CONFIG:-}" > "$vkd3d_stamp"
+fi
 if [[ "${VICTORY_PREBUILD:-1}" != 0 ]]; then
-  switches=$(env | grep -E '^VICTORY_' | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD)=' | sort)
+  switches=$(env | grep -E '^(VICTORY_|VKD3D_CONFIG=)' | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD)=' | sort)
   stamp="$(sha256sum "$exe" | cut -c1-16) $(printf '%s' "$switches" | sha256sum | cut -c1-16)"
   stamp_file="$cache/prebuilt"
   if [[ "$(cat "$stamp_file" 2>/dev/null)" != "$stamp" ]]; then
@@ -327,7 +352,7 @@ export VICTORY_FRAMES_CSV="$(winpath "$run/frames.csv")"
 if (( proton_log )); then export PROTON_LOG=1 PROTON_LOG_DIR="$run"; fi
 if (( mangohud )) && command -v mangohud >/dev/null; then
   export MANGOHUD=1
-  export MANGOHUD_CONFIG="${MANGOHUD_CONFIG:-no_display,output_folder=$run,autostart_log=1,log_interval=0,toggle_hud=Shift_L+F12,toggle_logging=Shift_L+F2}"
+  export MANGOHUD_CONFIG="${MANGOHUD_CONFIG:-fps,frametime,frame_timing=1,gpu_stats,gpu_temp,gpu_core_clock,vram,cpu_stats,cpu_temp,ram,font_size=20,position=top-left,output_folder=$run,autostart_log=1,log_interval=0,toggle_hud=Shift_L+F12,toggle_logging=Shift_L+F2}"
 fi
 # (No gamemoderun: its preload cannot load inside umu's Steam Runtime
 # container and only adds errors there.)
@@ -351,7 +376,7 @@ disown $!
 # The title in a process group of its own, so that Ctrl-C here reaches this
 # script only, which then asks the title to end.
 echo "run folder: $run"
-setsid umu-run "$win_exe" run "$(winpath "$game/game_scarlett_master.exe")" --console series-s --execute \
+setsid umu-run "$win_exe" run "$(winpath "$game/game_scarlett_master.exe")" --console "$console" --execute \
   > >(python3 -I -u -c 'import re, signal, sys, time
 # Runs until the title closes its output: Ctrl-C and a closed terminal are
 # for the script above, which stops the title.
