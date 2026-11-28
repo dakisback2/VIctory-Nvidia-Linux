@@ -1,10 +1,16 @@
-# victory-coolfox-linux
+# VIctory Nvidia Linux
 
-codec_d's cool_fox build of [VIctory](https://github.com/Marvisak/VIctory), carried on for **Linux under Proton** (tested on an NVIDIA RTX 5080), with the Wine and NVIDIA fixes of the forks credited below and tooling to measure playtests. The Windows instructions and the upstream AMD fork's notes follow unchanged.
+A Linux + NVIDIA RTX fork of `victory-coolfox-linux` (carrying on codec_d's cool_fox build of [VIctory](https://github.com/Marvisak/VIctory)) running under **Proton + vkd3d-proton** (developed and tested on an NVIDIA RTX 5080, 1440p Series X profile). It adds **hardware DXR 1.1 RT-core raytracing** (`--hw-rt`, enabled by default), exact `wave64 -> wave32` lowering for RT shader binning, and NVIDIA/vkd3d-proton stability and memory fixes, alongside the Wine and NVIDIA fixes of the forks credited below. The Windows instructions and the upstream AMD fork's notes follow unchanged.
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's developer
 or publisher.
+
+## Highlights in VIctory Nvidia Linux
+
+- **Hardware DXR 1.1 RT-core raytracing (`--hw-rt`, default on)**: Lifts all 64 `image_bvh*_intersect_ray` traversal loops (both `bvh64` and `bvh32`, including Near+Far cross-query hit attributes) to native DXR 1.1 `RayQuery`, with GPU BLAS refits, TLAS remapping, and `--no-hw-rt` opt-out.
+- **Exact `wave64 -> wave32` GI/RT lowering on NVIDIA**: Eliminates ScreenProbes/IrradianceCache/Primary/Reflections GI ghosting by lowering the `wave64` RT material shader-binning prefix-sum (`8dd8d739047fe557`) with exact cross-half wave32 exchange (guarded wave-uniform `v_readfirstlane_b32`, uniform read-only SRV loads, and scalar-only FP compares), plus active-lane `v_readlane_b32` guards and divergent loop-latch detection.
+- **NVIDIA & vkd3d-proton stability**: Fixes wide indirect compute dispatches, dynamic descriptor livelock/exhaustion, VRAM/RAM eviction hysteresis & pool fragmentation, `BakeDecorations` synchronization, glass depth-plane sync, `ForceEarlyDepthStencil`, and Series X 1440p defaults (`scripts/play-linux.sh` / `play-gta6.sh`).
 
 ## Run the codec_d Windows build
 
@@ -81,6 +87,8 @@ Options for a game run (`scripts/play-linux.sh --help` has them all):
 | `--stock-wineserver` | Proton-GE Latest as shipped, even where the view-tree copy is installed |
 | `--levels-on-demand` | texture mip levels as draws need them (off by default: it used more memory, stuttered more and left a face black) |
 | `--no-texture-waits` | the title's shorter waits for textures in the first frames and the first cutscene |
+| `--hw-rt`, `--no-hw-rt` | hardware DXR 1.1 RT-core raytracing (on by default; `--no-hw-rt` disables it and falls back to ambient lighting) |
+| `--console <series-x\|series-s>` | console profile (`--series-x` / `--series-s`; default: `series-x` at 1440p) |
 | `--safe`, `--ray-tracing` | as `scripts/play.ps1 -Safe` and `-RayTracing` |
 | `--bench <route>` | a scripted run from `scripts/bench/<route>.keys`, stopped when it ends |
 | `--mangohud` | also MangoHud's frame log (off by default: its NVIDIA thread aborted the title under umu) |
