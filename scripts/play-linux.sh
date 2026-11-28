@@ -14,7 +14,8 @@
 #   --diag          the diagnostics build (scripts/build-linux.sh --diag)
 #   --safe          without the newest, faster ways (scripts/play.ps1 -Safe)
 #   --ray-tracing   the title's ray-traced indirect light
-#   --hw-rt         hardware DXR 1.1 RT-core raytracing (VICTORY_HW_RT=1, VICTORY_AMBIENT=0)
+#   --hw-rt         hardware DXR 1.1 RT-core raytracing (default; VICTORY_HW_RT=1, VICTORY_AMBIENT=0)
+#   --no-hw-rt      disable hardware RT-core raytracing (VICTORY_HW_RT unset, default ambient fallback)
 #   --bench <route> a scripted run: keys from scripts/bench/<route>.keys, stopped when it ends
 #   --skip-intro    press through the boot screens and logos (meeyao's timings, same
 #                   game build): Enter/A at 12-50 s, so the run reaches the load sooner
@@ -61,7 +62,7 @@ winpath() { local p; p="$(realpath -m -- "$1")"; printf 'Z:%s' "${p//\//\\}"; }
 usage() { sed -n '2,8p' "$0" >&2; exit 2; }
 
 # Options that apply to every command, taken out first.
-profile=release console="${VICTORY_CONSOLE:-series-x}" safe=0 bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 args=()
+profile=release console="${VICTORY_CONSOLE:-series-x}" safe=0 bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 hw_rt="${VICTORY_HW_RT:-1}" args=()
 while (( $# )); do
   case "$1" in
     --console) shift; console="${1:?--console needs series-x or series-s}" ;;
@@ -70,9 +71,8 @@ while (( $# )); do
     --diag) profile=diag ;;
     --safe) safe=1 ;;
     --ray-tracing) export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-1}" ;;
-    --hw-rt)
-      export VICTORY_HW_RT="${VICTORY_HW_RT:-1}"
-      export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0}" ;;
+    --hw-rt) hw_rt=1 ;;
+    --no-hw-rt) hw_rt=0 ;;
     --bench) shift; bench="${1:?--bench needs a route name}" ;;
     --proton-log) proton_log=1 ;;
     --new-game) new_game=1 ;;
@@ -92,6 +92,13 @@ while (( $# )); do
   shift
 done
 set -- "${args[@]+"${args[@]}"}"
+
+if [[ "$hw_rt" == 1 ]]; then
+  export VICTORY_HW_RT=1
+  export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0}"
+else
+  unset VICTORY_HW_RT
+fi
 
 command -v umu-run >/dev/null || { echo "umu-run not found (README: install the umu-launcher zipapp)" >&2; exit 2; }
 # GE-Proton11-14 with GE PR #1016's wineserver where it is installed: the
