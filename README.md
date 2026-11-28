@@ -8,7 +8,7 @@ or publisher.
 
 ## Highlights in VIctory Nvidia Linux
 
-- **Hardware DXR 1.1 RT-core raytracing (`--hw-rt`, default on)**: Lifts all 64 `image_bvh*_intersect_ray` traversal loops (both `bvh64` and `bvh32`, including Near+Far cross-query hit attributes) to native DXR 1.1 `RayQuery`, with GPU BLAS refits, TLAS remapping, and `--no-hw-rt` opt-out.
+- **Hardware DXR 1.1 RT-core raytracing (`--hw-rt`, default on)**: Lifts all 64 `image_bvh*_intersect_ray` shaders (both `bvh64` and `bvh32` traversal loops, including Near+Far cross-query hit attributes) to native DXR 1.1 `RayQuery`, with GPU BLAS refits, TLAS remapping, and `--no-hw-rt` opt-out.
 - **Exact `wave64 -> wave32` GI/RT lowering on NVIDIA**: Eliminates ScreenProbes/IrradianceCache/Primary/Reflections GI ghosting by lowering the `wave64` RT material shader-binning prefix-sum (`8dd8d739047fe557`) with exact cross-half wave32 exchange (guarded wave-uniform `v_readfirstlane_b32`, uniform read-only SRV loads, and scalar-only FP compares), plus active-lane `v_readlane_b32` guards and divergent loop-latch detection.
 - **NVIDIA & vkd3d-proton stability**: Fixes wide indirect compute dispatches, dynamic descriptor livelock/exhaustion, VRAM/RAM eviction hysteresis & pool fragmentation, `BakeDecorations` synchronization, glass depth-plane sync, `ForceEarlyDepthStencil`, and Series X 1440p defaults (`scripts/play-linux.sh` / `play-gta6.sh`).
 
@@ -37,7 +37,7 @@ You need rustup, clang, lld and llvm (`sudo dnf install rustup clang lld llvm` o
 
 **The first launch translates the title's shaders** before the game starts (about 70 s; a few seconds after that), and makes the pipelines earlier runs drew. Without it a first run shows a black screen for minutes while they are made on demand. It runs again by itself whenever the build or a `VICTORY_*` switch changes; `VICTORY_PREBUILD=0` skips it.
 
-Cross-compile with [cargo-xwin](https://github.com/rust-cross/cargo-xwin); it downloads Microsoft's CRT and Windows SDK, whose licence you accept with `XWIN_ACCEPT_LICENSE=1`:
+Cross-compile with [cargo-xwin](https://github.com/rust-cross/cargo-xwin); it downloads Microsoft's CRT and Windows SDK, whose licence `scripts/build-linux.sh` accepts with `XWIN_ACCEPT_LICENSE=1`:
 
 ```sh
 rustup-init -y --default-toolchain none --no-modify-path
@@ -51,9 +51,10 @@ Put `dxcompiler.dll` and `dxil.dll` from the x64 folder of Microsoft's [DirectXS
 
 ```sh
 VICTORY_GAME_DIR=~/Games/MyDump scripts/play-linux.sh --skip-intro --new-game
-scripts/play-linux.sh shaders <the shader archives>   # translate every shader ahead of time
-scripts/play-linux.sh warm --used                     # pipelines earlier runs drew with
-scripts/play-linux.sh --help                          # every option
+./play-gta6.sh --skip-intro                             # wrapper defaulting VICTORY_GAME_DIR to ~/Downloads/GTA6
+scripts/play-linux.sh shaders <the shader archives>     # translate every shader ahead of time
+scripts/play-linux.sh warm --used                       # pipelines earlier runs drew with
+scripts/play-linux.sh --help                            # every option
 ```
 
 Options for a game run (`scripts/play-linux.sh --help` has them all):
@@ -64,18 +65,19 @@ Options for a game run (`scripts/play-linux.sh --help` has them all):
 | `--new-game` | starts at the opening scene: the story save and player record are moved to `~/.local/share/victory/save-backups/<time>` (nothing is deleted; settings stay), then a player record from `~/.local/share/victory/save-templates/new-game` is copied in, so the terms of service are not asked again. Runs started this way compare frame for frame |
 | `--diag` | the diagnostics build (`scripts/build-linux.sh --diag`) |
 | `--stock-wineserver` | Proton-GE Latest as shipped, even where the view-tree copy is installed |
-| `--levels-on-demand` | texture mip levels as draws need them (off by default: it used more memory, stuttered more and left a face black) |
-| `--no-texture-waits` | the title's shorter waits for textures in the first frames and the first cutscene |
-| `--hw-rt`, `--no-hw-rt` | hardware DXR 1.1 RT-core raytracing (on by default; `--no-hw-rt` disables it and falls back to ambient lighting) |
-| `--console <series-x\|series-s>` | console profile (`--series-x` / `--series-s`; default: `series-x` at 1440p) |
-| `--safe`, `--ray-tracing` | as `scripts/play.ps1 -Safe` and `-RayTracing` |
+| `--levels-on-demand` | texture mip levels as draws need them (`VICTORY_LEVELS_ON_DEMAND=1`; off by default since it used more memory, stuttered more and left a face black) |
+| `--texture-waits` | wait longer for textures in the first frames and the first cutscene (`VICTORY_EARLY_TEXTURES_MS=40`, `VICTORY_BAKE_TEXTURES_MS=10000`, the willy build's; off by default) |
+| `--hw-rt`, `--no-hw-rt` | hardware DXR 1.1 RT-core raytracing (on by default: `VICTORY_HW_RT=1`, `VICTORY_AMBIENT=0`; `--no-hw-rt` disables it and falls back to `VICTORY_AMBIENT=1.2`) |
+| `--console <series-x\|series-s>` | console profile (`--series-x` / `--series-s`; default: `series-x` at `2560x1440`) |
+| `--safe` | without the newest, faster ways (as `scripts/play.ps1 -Safe`) |
+| `--ray-tracing` | enables the title's own BVH builder (`VICTORY_BVH_BUILDER=1`, as `scripts/play.ps1 -RayTracing`; separate from `--hw-rt`) |
 | `--bench <route>` | a scripted run from `scripts/bench/<route>.keys`, stopped when it ends |
-| `--mangohud` | also MangoHud's frame log (off by default: its NVIDIA thread aborted the title under umu) |
+| `--mangohud`, `--no-mangohud` | enable or disable the MangoHud overlay and frame log (`mangohud.csv`; off by default) |
 | `--proton-log` | Wine's own log into the run folder (large) |
 
-The launcher uses its own prefix (`~/.local/share/victory/prefix`), keeps caches in `~/.cache/victory/`, and sets the same defaults as `Play-VIctory.cmd`, plus meeyao's vkd3d settings (`VKD3D_CONFIG=descriptor_heap`, `VK_NV_raw_access_chains` off), `VICTORY_CULL_NONE=1` (both faces drawn), every texture's mip levels as the title loads it (`VICTORY_LEVELS_ON_DEMAND=0`) and the willy build's longer texture waits (`VICTORY_EARLY_TEXTURES_MS=40`, `VICTORY_BAKE_TEXTURES_MS=10000`). Every variable can be overridden from the environment. Before a run it notes when less than 20 GB of RAM is free (the title wants about that much in the world, and swaps otherwise), and lists other programs holding 1 GB or more of GPU memory.
+The launcher uses its own prefix (`~/.local/share/victory/prefix`), keeps caches in `~/.cache/victory/` and saves/data in `~/.local/share/victory/data`, and sets the core residency/async defaults of `Play-VIctory.cmd` with Linux/NVIDIA overrides: Series X at 1440p (`VICTORY_CONSOLE=series-x`, `VICTORY_DISPLAY_MODE=2560x1440`), hardware DXR 1.1 raytracing enabled (`VICTORY_HW_RT=1`, `VICTORY_AMBIENT=0`), vkd3d-proton stability flags (`VKD3D_CONFIG=no_descriptor_heap,no_upload_hvv` to avoid the NVIDIA 620.x `VK_EXT_descriptor_heap` VRAM leak and keep upload heaps in host RAM, plus `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`), a 12 GB NVIDIA shader disk cache (`__GL_SHADER_DISK_CACHE_SIZE=12884901888`, `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1`), normal backface culling (`VICTORY_CULL_NONE=0`; override with `1` if an older Proton/vkd3d build needs it), and upfront texture mip loading (`VICTORY_LEVELS_ON_DEMAND=0`). Every variable can be overridden from the environment. Before a run it notes when less than 20 GB of RAM is free (the title wants at least that much in the world, and swaps otherwise), and lists other programs holding 1 GB or more of GPU memory.
 
-Game memory goes into VRAM through Resizable BAR by default (`VICTORY_WINDOWS_BAR_MB=2048`, `VICTORY_CARD_WINDOWS_MB=1024`; `0` turns either off). On an RTX 5080 under Windows it was the difference between about 8 and 18 fps (Zarina35's measurement, not this fork's); vkd3d-proton has the GPU upload heap it needs.
+Game memory can also go into VRAM through Resizable BAR (`VICTORY_WINDOWS_BAR_MB=512`, `VICTORY_CARD_WINDOWS_MB=0` by default to leave 16 GB VRAM headroom at Series X 1440p, while `VICTORY_CARD_BUFFERS_MIN_KB=64` keeps shader-written card buffers in VRAM; `0` turns either window off, and larger values can be set from the environment). vkd3d-proton provides the GPU upload heap it needs.
 
 ### Playtesting
 
@@ -86,7 +88,7 @@ Each game run leaves a folder in `~/.local/share/victory/runs/<date-time>/` (`la
 | `run.json` | build, git revision, Proton, umu, driver, GPU, CPU, RAM, every `VICTORY_*`/`VKD3D_*` setting, exit code, length, whether Resizable BAR was taken |
 | `victory.log` | the engine's output, with times |
 | `frames.csv` | one row a frame (`VICTORY_FRAMES_CSV`): frame time, the submitting thread's work, the card's idle and waits, copies, copy-back, uploads, draws and drops, pipelines queued and made, VRAM |
-| `mangohud.csv` | with `--mangohud`: MangoHud's own frame log (Shift+F2 pauses it, Shift+F12 shows its overlay) |
+| `mangohud.csv`, `mangohud-summary.csv` | with `--mangohud`: MangoHud's own frame log and summary (Shift+F2 pauses logging, Shift+F12 toggles the overlay) |
 | `system.csv` | once a second: the title's memory and swap, free RAM, swap, commit, VRAM, GPU load, clock and heat, CPU load |
 | `marks.csv`, `marks/` | moments you marked, with a screenshot each |
 
@@ -99,7 +101,7 @@ scripts/victory-report.py <run> --against <run>     # two runs side by side
 scripts/play-linux.sh --bench <route>               # a scripted run from scripts/bench/<route>.keys
 ```
 
-Press the mark shortcut at anything odd: a stutter, a glitch, a crash coming. The run is ended with SIGTERM, never SIGKILL: killing the title while its mappings are live can wedge the NVIDIA driver until a reboot. A benchmark route is a list of `VICTORY_KEYS` holds and a `duration=` line; see `scripts/bench/example.keys`. Leave enough RAM free before a run: the title wants most of 30 GB.
+Press the mark shortcut at anything odd: a stutter, a glitch, a crash coming. The run is ended with SIGTERM, never SIGKILL: killing the title while its mappings are live can wedge the NVIDIA driver until a reboot. A benchmark route is a list of `VICTORY_KEYS` holds and a `duration=` line; see `scripts/bench/example.keys`. Leave enough RAM free before a run: the title can use 20-30+ GB of RAM.
 
 ## The upstream AMD fork's notes
 
@@ -216,7 +218,7 @@ commits taken from elsewhere name the commit and its author.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
-- For Linux and NVIDIA, this fork took:
+- **`victory-coolfox-linux`**: the Linux/Proton fork this repository builds on (from `upstream-base` `baa6f75`, whose changes were made with [Claude Code](https://claude.com/claude-code)), which brought together:
   - [fxceless PR #927](https://github.com/fxceless/victory-fork/pull/927): 16-bit
     values through descriptor tables move as they are, so the face network
     computes and faces animate.
@@ -229,15 +231,13 @@ commits taken from elsewhere name the commit and its author.
   - [GE-Proton PR #1016](https://github.com/GloriousEggroll/proton-ge-custom/pull/1016):
     the wineserver that keeps memory views in a tree.
   - [meeyao/victory-8gb-linux](https://github.com/meeyao/victory-8gb-linux): the
-    Wine fixes (the DXC fallback, the null pipeline-library blob, both faces
-    drawn) and the vkd3d settings.
+    Wine fixes (the DXC fallback, the null pipeline-library blob, `VICTORY_CULL_NONE`)
+    and vkd3d configuration.
   - [Zarina35/victory-coolfox-nvidia](https://github.com/Zarina35/victory-coolfox-nvidia):
-    the NVIDIA wave32 fixes, scripted sticks and the Resizable BAR sizes for an
-    RTX 5080.
+    the NVIDIA wave32 fixes, scripted sticks and Resizable BAR window sizing.
   - [kroeeee-eeee/VIctory-Linux-Proton-Wine-7900XT-XTX](https://github.com/kroeeee-eeee/VIctory-Linux-Proton-Wine-7900XT-XTX):
     one back edge per loop header (single latches), and the idea of the
     view-tree wineserver.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
 ## License
 
