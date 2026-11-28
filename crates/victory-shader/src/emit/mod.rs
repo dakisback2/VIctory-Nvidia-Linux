@@ -626,6 +626,8 @@ pub fn emit(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
+        let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+        let mut deep_form: Option<(ir::Program, structure::Structured, io::Io, resource::Resources)> = None;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -635,9 +637,8 @@ pub fn emit(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
+                deep_form = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                if let Some((p, st, io, res)) = &deep_form {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
@@ -649,13 +650,13 @@ pub fn emit(
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop {
                     let bases = [
-                        deep.as_ref().map(|f| &f.0),
+                        deep_form.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop);
+                        let again = widen(c, native, base, why, driver_loop, false);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -736,6 +737,27 @@ pub fn emit(
                 }
             }
         }
+        // Last resort before dropping a single-wave64 compute shader completely: try exact
+        // wave-wide lowering (`widen`) gated on static barrier-uniformity verification
+        // (`lower::wide_is_uniform_safe`), unless explicitly disabled (`VICTORY_WAVE_WIDE=0`).
+        // Already-working shaders never reach this point, while programs whose mask/SCC
+        // structure fails every approximate form (e.g. `CS_TransmissionVolumetrics*`) lower
+        // to exact wave32 with verified uniform barrier convergence.
+        if !wide_on && !driver_loop && wide_option.is_none() {
+            let bases = [
+                deep_form.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, false, true);
+                report("wave-wide branches (verified fallback)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -746,7 +768,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -794,6 +816,7 @@ fn widen(
     p: &ir::Program,
     why: bool,
     active_loop_only: bool,
+    verify_safe: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -825,6 +848,15 @@ fn widen(
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
+            if verify_safe && r.is_ok() && !lower::wide_is_uniform_safe(p, &st, &res.waterfall.reads) {
+                if why {
+                    eprintln!("WAVE64-WIDE rejected by barrier-uniformity verifier ({} branches)", wide.len());
+                }
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "wave-wide branches failed barrier uniformity check",
+                });
+            }
             if why {
                 let order = ir::reverse_postorder(&p.blocks);
                 let mut rpo = vec![0usize; p.blocks.len()];

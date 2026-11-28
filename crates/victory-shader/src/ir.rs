@@ -885,6 +885,56 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
+        // Keep a skip whose skipped region contains an internal loop and no cross-lane,
+        // LDS, or barrier operations: waves with no active lanes should skip the loop
+        // rather than executing it under an all-false guard, and all lanes reconverge at
+        // `target` before any subsequent cross-lane exchange.
+        let has_sync_or_cross_lane = (0..n).filter(|&x| inside[x]).any(|x| {
+            p.blocks[x].insts.iter().any(|inst| {
+                let n = inst.name();
+                n.starts_with("ds_")
+                    || n.starts_with("v_permlane")
+                    || n.starts_with("v_mbcnt")
+                    || n.starts_with("s_bcnt")
+                    || matches!(n, "v_readlane_b32" | "v_writelane_b32" | "s_barrier")
+                    || matches!(&inst.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some())
+            })
+        });
+        if !has_sync_or_cross_lane {
+            // Detect any cycle within `inside` (3-color DFS: 0=unvisited, 1=on-stack, 2=done).
+            let mut color = vec![0u8; n];
+            let mut has_loop = false;
+            let mut dfs = vec![(first, false)];
+            while let Some((u, exit)) = dfs.pop() {
+                if exit {
+                    color[u] = 2;
+                    continue;
+                }
+                if color[u] != 0 || !inside[u] {
+                    continue;
+                }
+                color[u] = 1;
+                dfs.push((u, true));
+                for v in p.blocks[u].exit.successors() {
+                    if !inside[v] {
+                        continue;
+                    }
+                    if color[v] == 1 {
+                        has_loop = true;
+                        break;
+                    }
+                    if color[v] == 0 {
+                        dfs.push((v, false));
+                    }
+                }
+                if has_loop {
+                    break;
+                }
+            }
+            if has_loop {
+                return None;
+            }
+        }
         Some(inside)
     };
     let mut blocks = p.blocks.clone();
@@ -2144,5 +2194,46 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    #[test]
+    fn without_skips_preserves_skip_containing_internal_loop() {
+        // Skip over a pure scalar loop (no cross-lane/LDS/barrier ops): must be kept.
+        let with_loop = build_words(
+            &[
+                0x7D84_0080,        // 0: v_cmp_eq_u32 vcc, 0, v0
+                0xBE84_246A,        // 1: s_and_saveexec_b64 s[4:5], vcc
+                0xBF88_0005,        // 2: s_cbranch_execz -> word 8 (restore exec)
+                0xBE82_0380,        // 3: s_mov_b32 s2, 0
+                0x8002_8102,        // 4: s_add_u32 s2, s2, 1
+                0x7E02_0202,        // 5: v_mov_b32 v1, s2
+                0xBF0A_8402,        // 6: s_cmp_lt_u32 s2, 4
+                s_cbranch_scc1(-4), // 7: s_cbranch_scc1 -> word 4
+                0xBEFE_0404,        // 8: s_mov_b64 exec, s[4:5]
+                S_ENDPGM,
+            ],
+            true,
+        );
+        assert!(
+            without_skips(&with_loop, true).is_none(),
+            "skip wrapping an internal loop with no cross-lane/LDS/barrier ops must be preserved"
+        );
+
+        // Control: acyclic skip over straight-line code is still removed.
+        let acyclic = build_words(
+            &[
+                0x7D84_0080, // 0: v_cmp_eq_u32 vcc, 0, v0
+                0xBE84_246A, // 1: s_and_saveexec_b64 s[4:5], vcc
+                0xBF88_0001, // 2: s_cbranch_execz -> word 4
+                0x7E02_0281, // 3: v_mov_b32 v1, 1
+                0xBEFE_0404, // 4: s_mov_b64 exec, s[4:5]
+                S_ENDPGM,
+            ],
+            true,
+        );
+        assert!(
+            without_skips(&acyclic, true).is_some(),
+            "acyclic skip should still be removed by without_skips"
+        );
     }
 }

@@ -34,6 +34,13 @@ mod rayquery;
 #[path = "halves.rs"]
 mod halves;
 
+/// Wave64-to-wave32 control-flow uniformity, barrier safety, and lane-uniform analysis.
+#[path = "wave32.rs"]
+mod wave32;
+
+pub(super) use wave32::{all_lane_blocks, branches_around, wide_is_uniform_safe};
+use wave32::lane_uniform;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -382,6 +389,9 @@ struct Lower<'a> {
     /// With `exchange`: `v_readfirstlane_b32` results reading a `guarded_uniform` VGPR whose
     /// output cannot be observed when the guard is false across the whole wave.
     guarded_firstlanes: HashSet<Value>,
+    /// With `exchange`: tracked masks from `s_cselect_b64` of `EXEC`/`-1` vs `0` whose active-lane
+    /// bit equals scalar `scc_val` (or `!scc_val`) whenever their defining guard holds.
+    guarded_mask_scc: HashMap<Value, (Value, bool)>,
     /// Unguarded wave-uniform DXIL `i32` value for each lowered `guarded_uniform` VGPR
     /// (captured before `select(guard, raw, old)`).
     uniform_raw: HashMap<Value, V>,
@@ -474,217 +484,6 @@ pub(super) const DIVERGENT_MASK_EXCHANGE: Why = "a lane mask exchanged where not
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
 
-/// Instructions that read a lane mask (not EXEC implicitly, not a lane's
-/// bit) as a number.
-/// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
-/// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
-/// the branch that do not post-dominate it). None with an indirect exit (not followed).
-fn all_lane_blocks(p: &Program, st: &Structured, waterfall_reads: &[Value]) -> Option<Vec<bool>> {
-    let n = st.exits.len();
-    let mut all = vec![true; n];
-    for (_, region) in lane_regions(p, st, waterfall_reads)? {
-        for b in (0..n).filter(|&b| region[b]) {
-            all[b] = false;
-        }
-    }
-    Some(all)
-}
-
-/// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
-/// not post-dominate it, which only some lanes run. Not the branches the wave takes together
-/// ([`Structured::wide`]), nor those on scalar conditions (including scalar-only `v_cmp_*`
-/// whose inputs are proven wave-uniform). None with an indirect exit.
-fn lane_regions(
-    p: &Program,
-    st: &Structured,
-    waterfall_reads: &[Value],
-) -> Option<Vec<(usize, Vec<bool>)>> {
-    let n = st.exits.len();
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (b, e) in st.exits.iter().enumerate() {
-        match *e {
-            LaneExit::Jump(t) => succ[b].push(t),
-            LaneExit::Branch { taken, not_taken, .. } => {
-                succ[b].push(taken);
-                succ[b].push(not_taken);
-            }
-            LaneExit::End => {}
-            LaneExit::Indirect => return None,
-        }
-    }
-    // post-dominators (bitsets; a virtual exit after every End)
-    let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            if succ[b].is_empty() {
-                continue;
-            }
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
-                }
-            }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
-                changed = true;
-            }
-        }
-    }
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let rpo = crate::ir::reverse_postorder(&p.blocks);
-    let local_waves = LOCAL_WAVES.get();
-    let mut uniform_cmps: HashSet<Value> = HashSet::new();
-    loop {
-        let mut regions = Vec::new();
-        for (d, e) in st.exits.iter().enumerate() {
-            let LaneExit::Branch { when, .. } = *e else { continue };
-            let uniform_branch = st.wide.contains(&d)
-                || st.bools.support(when).iter().all(|a| match *a {
-                    Atom::Uniform(_) => true,
-                    Atom::Lane(v) => uniform_cmps.contains(&v),
-                    _ => false,
-                });
-            if uniform_branch {
-                continue; // a wave-wide or uniform branch: all lanes go the same way
-            }
-            // Blocks reachable from the lane branch before a strict post-dominator
-            // of `d`. `d` itself is excluded from the stop condition (`b != d`) so
-            // a divergent loop whose back edge returns to `d` (including a
-            // self-loop or a loop latch) marks `d` and the whole loop body as
-            // divergent rather than treating `d` as an all-lane block.
-            let mut seen = vec![false; n];
-            let mut stack: Vec<usize> = succ[d].clone();
-            while let Some(b) = stack.pop() {
-                if seen[b] || (b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1) {
-                    continue;
-                }
-                seen[b] = true;
-                stack.extend(succ[b].iter().copied());
-            }
-            regions.push((d, seen));
-        }
-        if !p.wave64 || regions.is_empty() {
-            return Some(regions);
-        }
-        let mut all = vec![true; n];
-        for (_, region) in &regions {
-            for b in (0..n).filter(|&b| region[b]) {
-                all[b] = false;
-            }
-        }
-        // Monotone discovery of scalar-only `v_cmp_*` (GFX10 has no scalar FP compare,
-        // so uniform float tests compile to `v_cmp_* s[a:b], sX, const` + `s_and_b64 vcc, exec`).
-        let mut uniform_scalars: HashSet<Value> = p
-            .inputs
-            .iter()
-            .filter(|&&(r, v)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && !is_mask(v))
-            .map(|&(_, v)| v)
-            .collect();
-        let mut next_cmps = uniform_cmps.clone();
-        for &b in &rpo {
-            let block = &p.blocks[b];
-            let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
-            if whole {
-                for phi in &block.phis {
-                    if matches!(phi.reg, Reg::S(c) if c != EXEC && c != EXEC + 1)
-                        && !is_mask(phi.value)
-                        && phi.args.iter().all(|a| uniform_scalars.contains(a))
-                    {
-                        uniform_scalars.insert(phi.value);
-                    }
-                }
-            }
-            if !all[b] {
-                continue;
-            }
-            for inst in &block.insts {
-                let name = inst.name();
-                match &inst.fields {
-                    Fields::Sop { .. } | Fields::Smem { .. } => {
-                        let ok = inst.reads.iter().all(|&(r, v)| match r {
-                            Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
-                            Reg::S(_) => uniform_scalars.contains(&v) && !is_mask(v),
-                            Reg::Scc => true,
-                            Reg::V(_) => false,
-                        });
-                        if ok {
-                            for &(r, v) in &inst.writes {
-                                if matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1)
-                                    && !is_mask(v)
-                                {
-                                    uniform_scalars.insert(v);
-                                }
-                            }
-                        }
-                    }
-                    Fields::Valu(v)
-                        if !local_waves
-                            && matches!(name, "v_readlane_b32" | "v_readfirstlane_b32") =>
-                    {
-                        if let Some(Operand::Scalar { code, .. }) = v.dst
-                            && let Some(w) = inst.write(Reg::S(code))
-                            && !waterfall_reads.contains(&w)
-                            && !is_mask(w)
-                        {
-                            uniform_scalars.insert(w);
-                        }
-                    }
-                    Fields::Valu(v)
-                        if name.starts_with("v_cmp_") && v.dpp.is_none() && v.sdwa.is_none() =>
-                    {
-                        let all_uniform = !v.src.is_empty()
-                            && v.src.iter().all(|op| match *op {
-                                Operand::Vector { .. } => false,
-                                Operand::Scalar { code, dwords: 1 } if code != NULL => inst
-                                    .read(Reg::S(code))
-                                    .is_some_and(|x| uniform_scalars.contains(&x) && !is_mask(x)),
-                                Operand::Scalar { .. } => false,
-                                _ => true,
-                            });
-                        if all_uniform
-                            && let Some(Operand::Scalar { code, .. }) = v.dst
-                            && let Some(lo) = inst.write(Reg::S(code))
-                        {
-                            next_cmps.insert(lo);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if next_cmps.len() == uniform_cmps.len() {
-            return Some(regions);
-        }
-        uniform_cmps = next_cmps;
-    }
-}
-
-/// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
-/// host waves must meet, [`take_needs`]): the ones to take wave-wide
-/// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
-/// of them is a branch whose wave-wide meaning is not known ([`Structured::wave_any`]).
-pub(super) fn branches_around(
-    p: &Program,
-    st: &Structured,
-    waterfall_reads: &[Value],
-    needs: &[usize],
-) -> Option<Vec<usize>> {
-    let mut out = Vec::new();
-    for (d, region) in lane_regions(p, st, waterfall_reads)? {
-        if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
-            st.wave_any.get(d).copied().flatten()?;
-            out.push(d);
-        }
-    }
-    Some(out)
-}
-
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
@@ -703,284 +502,6 @@ fn need(block: usize) {
             n.push(block);
         }
     });
-}
-
-/// Whether a descriptor source is wave-uniform and refers solely to a read-only SRV.
-fn is_uniform_srv_source(
-    src: &Source,
-    native: &NativeProgram,
-    scalar: &HashMap<Site, Address>,
-) -> bool {
-    match src {
-        Source::Phi { args, .. } | Source::Select { args, .. } => {
-            !args.is_empty() && args.iter().all(|a| is_uniform_srv_source(a, native, scalar))
-        }
-        Source::Lanes { .. } | Source::LanePhi { .. } | Source::Fetched { .. } => false,
-        Source::Constant(_) => false,
-        Source::Built { address, .. } => {
-            address.dynamic.is_none()
-                && native.layout.get(address.param).is_some_and(|rp| {
-                    native
-                        .used
-                        .iter()
-                        .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data)
-                        .is_some_and(|u| u.kind == ResourceType::Srv)
-                })
-        }
-        Source::Loaded { load, first } => {
-            let Some(a) = scalar.get(load) else {
-                return false;
-            };
-            if a.dynamic.is_some() {
-                return false;
-            }
-            let Some(rp) = native.layout.get(a.param) else {
-                return false;
-            };
-            if rp.root != RootType::Table {
-                return false;
-            }
-            let dword = (a.offset / 4) + u32::from(*first);
-            native
-                .used
-                .iter()
-                .filter(|u| {
-                    u.root == RootType::Table
-                        && u.user_data == rp.user_data
-                        && u.table_offset_dwords <= dword
-                })
-                .max_by_key(|u| u.table_offset_dwords)
-                .is_some_and(|u| u.kind == ResourceType::Srv)
-        }
-    }
-}
-
-/// Whether `val` (the scalar destination of a guarded `v_readfirstlane_b32` in block `b`
-/// under guard `g`) cannot be observed if `g` is false across the entire wave: every
-/// transitive reader stays in block `b` and either is a pure scalar ALU step or is a
-/// guarded vector/memory operation whose guard implies `g`.
-fn dead_when_guard_false(p: &Program, st: &Structured, b: usize, g: Bool, val: Value) -> bool {
-    let mut work = vec![val];
-    let mut seen: HashSet<Value> = HashSet::from([val]);
-    while let Some(v) = work.pop() {
-        for (rb, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                if phi.args.contains(&v) {
-                    return false;
-                }
-            }
-            for (ri, inst) in block.insts.iter().enumerate() {
-                if !inst.reads.iter().any(|r| r.1 == v) {
-                    continue;
-                }
-                if rb != b {
-                    return false;
-                }
-                let name = inst.name();
-                match &inst.fields {
-                    Fields::Sop { .. }
-                        if !matches!(name, "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
-                            && !name.starts_with("s_cbranch")
-                            && !name.starts_with("s_branch")
-                            && !name.starts_with("s_setpc")
-                            && !name.starts_with("s_swappc")
-                            && !name.starts_with("s_call")
-                            && !name.starts_with("s_rfe")
-                            && inst.write(Reg::S(EXEC)).is_none()
-                            && inst.write(Reg::S(EXEC + 1)).is_none() =>
-                    {
-                        for &(_, w) in &inst.writes {
-                            if seen.insert(w) {
-                                work.push(w);
-                            }
-                        }
-                    }
-                    Fields::Valu(_)
-                    | Fields::Buffer { .. }
-                    | Fields::Image { .. }
-                    | Fields::Ds { .. }
-                    | Fields::Flat { .. }
-                        if !name.starts_with("v_cmp")
-                            && !name.starts_with("v_cmpx")
-                            && !name.contains("lane")
-                            && st.guards[b][ri]
-                                .is_some_and(|gr| gr == g || !st.bools.meet(&[(gr, true), (g, false)])) => {}
-                    _ => return false,
-                }
-            }
-        }
-    }
-    true
-}
-
-/// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
-/// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
-/// constants and such values; or loaded from a uniform address in ordered LDS or a read-only
-/// SRV buffer. Also tracks guarded pure-VALU chains within a single block whose unguarded
-/// result is wave-uniform, and `v_readfirstlane_b32` reads of them that are unobservable when
-/// their guard is false across the whole wave (e.g. scalar integer-division reciprocals inside
-/// guarded blocks).
-/// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
-/// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-fn lane_uniform(
-    p: &Program,
-    st: &Structured,
-    res: &Resources,
-    native: &NativeProgram,
-    all: &[bool],
-    ordered_lds: bool,
-) -> (HashSet<Value>, HashSet<Value>, HashSet<Value>) {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let scalar_map: HashMap<Site, Address> = res.scalar.iter().copied().collect();
-    let desc_map: HashMap<Site, &Source> = res
-        .descriptors
-        .iter()
-        .filter(|d| d.role == Role::Resource)
-        .map(|d| (d.site, &d.source))
-        .collect();
-    let mut same: HashSet<Value> = HashSet::new();
-    let mut guarded: HashMap<Value, (usize, Bool)> = HashMap::new();
-    let mut guarded_firstlanes: HashSet<Value> = HashSet::new();
-    for b in crate::ir::reverse_postorder(&p.blocks) {
-        let block = &p.blocks[b];
-        let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
-        for phi in &block.phis {
-            if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
-                same.insert(phi.value);
-            }
-        }
-        for (i, inst) in block.insts.iter().enumerate() {
-            let name = inst.name();
-            if let Some(g) = st.guards[b][i] {
-                if name == "v_readfirstlane_b32"
-                    && let Fields::Valu(v) = &inst.fields
-                    && let Some(&Operand::Vector { reg, .. }) = v.src.first()
-                    && let Some(x) = inst.read(Reg::V(reg))
-                    && guarded
-                        .get(&x)
-                        .is_some_and(|&(gb, gx)| gb == b && (g == gx || !st.bools.meet(&[(g, true), (gx, false)])))
-                    && let Some(&(_, dst)) = inst.writes.first()
-                    && dead_when_guard_false(p, st, b, g, dst)
-                {
-                    guarded_firstlanes.insert(dst);
-                    continue;
-                }
-                let Fields::Valu(v) = &inst.fields else {
-                    continue;
-                };
-                if v.dpp.is_some()
-                    || v.sdwa.is_some()
-                    || name.starts_with("v_mbcnt")
-                    || name.starts_with("v_cmpx")
-                    || name.starts_with("v_cmp")
-                    || name.contains("lane")
-                    || !matches!(v.dst, Some(Operand::Vector { dwords: 1, .. }))
-                {
-                    continue;
-                }
-                let vwrites: Vec<Value> = inst
-                    .writes
-                    .iter()
-                    .filter(|w| matches!(w.0, Reg::V(_)))
-                    .map(|w| w.1)
-                    .collect();
-                if vwrites.len() != 1 {
-                    continue;
-                }
-                let alike = v.src.iter().all(|op| match *op {
-                    Operand::Vector { reg, dwords } => {
-                        dwords == 1
-                            && inst.read(Reg::V(reg)).is_some_and(|x| {
-                                same.contains(&x)
-                                    || guarded
-                                        .get(&x)
-                                        .is_some_and(|&(gb, gx)| gb == b && (g == gx || !st.bools.meet(&[(g, true), (gx, false)])))
-                            })
-                    }
-                    Operand::Scalar { code, .. } if code != NULL => {
-                        inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                    }
-                    _ => true,
-                });
-                if alike {
-                    guarded.insert(vwrites[0], (b, g));
-                }
-                continue;
-            }
-            let ops: Vec<Operand> = match &inst.fields {
-                Fields::Valu(v)
-                    if v.dpp.is_none()
-                        && v.sdwa.is_none()
-                        && !name.starts_with("v_mbcnt")
-                        && !name.starts_with("v_cmpx")
-                        && !name.contains("lane") =>
-                {
-                    v.src.clone()
-                }
-                Fields::Ds {
-                    addr: Some(Operand::Vector { reg, dwords: 1 }),
-                    gds: false,
-                    ..
-                } if ordered_lds && name == "ds_read_b32" => {
-                    if inst.read(Reg::V(*reg)).is_some_and(|a| same.contains(&a)) {
-                        same.extend(inst.writes.iter().map(|w| w.1));
-                    }
-                    continue;
-                }
-                Fields::Buffer {
-                    addr: Operand::Vector { reg, .. },
-                    soffset,
-                    offen,
-                    idxen,
-                    lds: false,
-                    tfe: false,
-                    ..
-                } if name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_") => {
-                    let idx_ok = !*idxen || inst.read(Reg::V(*reg)).is_some_and(|a| same.contains(&a));
-                    let off_ok = !*offen
-                        || inst
-                            .read(Reg::V(*reg + u8::from(*idxen)))
-                            .is_some_and(|a| same.contains(&a));
-                    let soff_ok = match *soffset {
-                        Operand::Scalar { code, .. } if code != NULL => {
-                            inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                        }
-                        _ => true,
-                    };
-                    let srv_ok = desc_map
-                        .get(&(b, i))
-                        .is_some_and(|src| is_uniform_srv_source(src, native, &scalar_map));
-                    if idx_ok && off_ok && soff_ok && srv_ok {
-                        same.extend(inst.writes.iter().map(|w| w.1));
-                    }
-                    continue;
-                }
-                _ => continue,
-            };
-            let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
-                _ => true,
-            });
-            if alike {
-                same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
-            }
-        }
-    }
-    let guarded_uniform = if guarded_firstlanes.is_empty() {
-        HashSet::new()
-    } else {
-        guarded.into_keys().collect()
-    };
-    (same, guarded_uniform, guarded_firstlanes)
 }
 
 /// What a register value holds, for [`wave_local`].
@@ -2115,11 +1636,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let (uniform, guarded_uniform, guarded_firstlanes) = match &exchange {
+        let (uniform, guarded_uniform, guarded_firstlanes, guarded_mask_scc) = match &exchange {
             Some((_, false, all)) if !LOCAL_WAVES.get() => {
                 lane_uniform(p, x.st, x.res, x.native, all, split_lds && super::group_sync() != 0)
             }
-            _ => (HashSet::new(), HashSet::new(), HashSet::new()),
+            _ => (HashSet::new(), HashSet::new(), HashSet::new(), HashMap::new()),
         };
         Lower {
             s,
@@ -2200,6 +1721,7 @@ impl<'a> Lower<'a> {
             uniform,
             guarded_uniform,
             guarded_firstlanes,
+            guarded_mask_scc,
             uniform_raw: HashMap::new(),
             use_uniform_raw: false,
             own_bits: match &exchange {
@@ -9319,39 +8841,54 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 const UNTRACKED: Why = "a select on an untracked mask";
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
-                    Some(m) => self.boolean(m, c)?,
-                    // A mask the code holds as a number (a constant bit
-                    // pattern: every other lane, every other pair...):
-                    // this lane's bit of it. Exact where host lanes are
-                    // the console's.
-                    None if self.mask_data == MaskData::Console => {
-                        // Each host wave taken as a wave of its own has no
-                        // console lane numbers to pick the bits by.
-                        // (approximate mode: lanes numbered by the group's flat thread
-                        // index, the console's numbering where its waves run consecutive
-                        // threads, as compute and mesh groups do)
-                        let threads = matches!(self.x.native.stage, HwStage::Cs | HwStage::Ms);
-                        if self.local && !(self.local_any && threads) {
-                            return Err("a constant lane mask in a half-wave");
-                        }
-                        let m = mask.ok_or(UNTRACKED)?;
-                        let lo = self.i32_of(m).map_err(|_| UNTRACKED)?;
-                        // wave64: the register after it holds lanes 32-63.
-                        let high = match v.src.get(2) {
-                            Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
-                                Some(inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?)
-                            }
-                            _ => None,
-                        };
-                        let hi = match high {
-                            Some(h) => Some(self.i32_of(h).map_err(|_| UNTRACKED)?),
-                            None => None,
-                        };
-                        self.cross_lane(false)?;
-                        self.lane_bit(c, lo, hi)
+                let cond = if self.use_uniform_raw
+                    && let Some(&(scc_val, negated)) = mask.and_then(|m| self.guarded_mask_scc.get(&m))
+                {
+                    let b = match self.get(scc_val) {
+                        Ok(Val::Bit(x)) => x,
+                        _ => return Err("guarded uniform mask SCC without a value"),
+                    };
+                    if negated {
+                        let t = self.s.m.bool(true);
+                        self.s.m.bin(c, Bin::Xor, b, t)
+                    } else {
+                        b
                     }
-                    None => return Err(UNTRACKED),
+                } else {
+                    match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                        Some(m) => self.boolean(m, c)?,
+                        // A mask the code holds as a number (a constant bit
+                        // pattern: every other lane, every other pair...):
+                        // this lane's bit of it. Exact where host lanes are
+                        // the console's.
+                        None if self.mask_data == MaskData::Console => {
+                            // Each host wave taken as a wave of its own has no
+                            // console lane numbers to pick the bits by.
+                            // (approximate mode: lanes numbered by the group's flat thread
+                            // index, the console's numbering where its waves run consecutive
+                            // threads, as compute and mesh groups do)
+                            let threads = matches!(self.x.native.stage, HwStage::Cs | HwStage::Ms);
+                            if self.local && !(self.local_any && threads) {
+                                return Err("a constant lane mask in a half-wave");
+                            }
+                            let m = mask.ok_or(UNTRACKED)?;
+                            let lo = self.i32_of(m).map_err(|_| UNTRACKED)?;
+                            // wave64: the register after it holds lanes 32-63.
+                            let high = match v.src.get(2) {
+                                Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
+                                    Some(inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?)
+                                }
+                                _ => None,
+                            };
+                            let hi = match high {
+                                Some(h) => Some(self.i32_of(h).map_err(|_| UNTRACKED)?),
+                                None => None,
+                            };
+                            self.cross_lane(false)?;
+                            self.lane_bit(c, lo, hi)
+                        }
+                        None => return Err(UNTRACKED),
+                    }
                 };
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
@@ -14492,5 +14029,83 @@ mod tests {
             ),
             "expected divergent first-lane read refusal, got {err:?}"
         );
+    }
+
+    #[test]
+    fn lane_uniform_vgpr_operand_range_excludes_adjacent_dest_vgpr() {
+        // v1 = s0 (uniform), v2 = v0 (divergent), then v2 = v1 + s0.
+        // The operand `v1` has dwords=1, so the old divergent value of `v2` (read as the
+        // instruction's destination VGPR) must NOT taint `v1`'s uniformity check.
+        let words = [
+            // Cross-half op so exchange mode + lane_uniform runs:
+            (0xD5u32 << 24) | (0x360u32 << 16) | 6,
+            256 | (191u32 << 9), // v_readlane_b32 s6, v0, 63
+            0x7E02_0206,         // v_mov_b32 v1, s6          (uniform)
+            0x7E04_0300,         // v_mov_b32 v2, v0          (divergent)
+            0x4A04_0206,         // v_add_nc_u32 v2, s6, v1   (uniform -> v2; old v2 is divergent)
+            0x7E0E_0502,         // v_readfirstlane_b32 s7, v2
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let all = super::all_lane_blocks(&p, &st, &res.waterfall.reads).unwrap();
+        let (same, _, _, _) = super::lane_uniform(&p, &st, &res, &native, &all, false);
+        let add_out = p.blocks[0].insts[3].write(ir::Reg::V(2)).unwrap();
+        assert!(
+            same.contains(&add_out),
+            "v_add_nc_u32 v2, s6, v1 must mark v2 uniform despite old divergent v2"
+        );
+    }
+
+    #[test]
+    fn wide_is_uniform_safe_checks_wide_and_lds_uniformity() {
+        // 1. Widened `s_cbranch_execz` inside a uniform scalar loop -> safe.
+        let safe_words = [
+            0xBE82_0380, // blk 0: s_mov_b32 s2, 0
+            // blk 1 (loop header):
+            0x7D84_0080, //        v_cmp_eq_u32 vcc, 0, v0
+            0xBE84_246A, //        s_and_saveexec_b64 s[4:5], vcc
+            0xBF88_0001, //        s_cbranch_execz -> blk 3 (widened)
+            0x7E02_0281, // blk 2: v_mov_b32 v1, 1
+            0xBEFE_0404, // blk 3: s_mov_b64 exec, s[4:5]
+            0x8002_8102, //        s_add_u32 s2, s2, 1
+            0xBF0A_8402, //        s_cmp_lt_u32 s2, 4
+            0xBF85_FFF8, //        s_cbranch_scc1 -> blk 1
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = safe_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 16).unwrap();
+        let wide = std::collections::HashSet::from([1usize]);
+        let st = structure::structure_wide(&p, &wide).unwrap();
+        assert!(super::wide_is_uniform_safe(&p, &st, &[]));
+
+        // 2. LDS write inside a non-widened divergent branch -> unsafe.
+        let unsafe_lds_words = [
+            0x7D84_0080, // blk 0: v_cmp_eq_u32 vcc, 0, v0
+            0xBE84_246A, //        s_and_saveexec_b64 s[4:5], vcc
+            0xBF88_0002, //        s_cbranch_execz -> blk 2 (NOT widened)
+            0xD834_0000,
+            0x0000_0100, // blk 1: ds_write_b32 v0, v1
+            0xBEFE_0404, // blk 2: s_mov_b64 exec, s[4:5]
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = unsafe_lds_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        assert!(!super::wide_is_uniform_safe(&p, &st, &[]));
     }
 }

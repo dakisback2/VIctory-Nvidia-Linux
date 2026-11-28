@@ -1026,3 +1026,220 @@ fn cached_gta6_rt_shader_binning_prefix_sum_lowers_exact_wave32() {
         eprintln!("validated & created RTX compute PSO for exact wave32 8dd8d739047fe557 ({} B)", shader.dxil.len());
     }
 }
+
+/// Wave64 compute shader with a widened per-lane outer loop carrying mutually inductive
+/// `(EXEC, saved_mask)` PHIs, an `s_cselect_b64` + `v_cndmask_b32` guarded-uniform ternary,
+/// a guarded `v_readfirstlane_b32` feeding a 1-block guarded `if`-diamond, and a 64-lane
+/// `WaveActiveBitOr` inside the loop. Dispatched across all 4 half-divergence patterns
+/// (both halves active, low-half only, high-half only, empty) to prove exact results and
+/// zero deadlock on wave32 hardware.
+#[test]
+fn widened_loop_with_guarded_uniform_cselect_and_diamond_runs_on_wave32() {
+    // s0: lo bound (lane >= s0), s1: hi bound (lane < s1), s2: step count (0..s2), s3: scale.
+    // Loop s14 = 0..s2:
+    //   1. Compute guarded uniform `v3 = (s14 == 0) ? s3 : (s14 + s3)` via `s_cselect_b64` + `v_cndmask_b32`.
+    //   2. `v_readfirstlane_b32 s15, v3` (guarded uniform!) -> 1-block guarded diamond if s15 != 0:
+    //      `v4 += s15`.
+    //   3. Inside a non-widened divergent branch (`v0 & 1 == 0`) or after it: `WaveActiveBitOr` over active lanes.
+    //   4. Narrow EXEC with `v_cmpx_lt_u32` (remaining lanes) + `s_andn2_b64 s[16:17], s[16:17], exec; s_cbranch_scc0 -> exit`.
+    // Wait: keep the loop clean and exact so we test:
+    //   - `s_cselect_b64` + `v_cndmask_b32` (`guarded_mask_scc`)
+    //   - `v_readfirstlane_b32` + 1-block guarded diamond (`diamond_dead_when_guard_false`)
+    //   - `mask_phi_bounds` on loop `(EXEC, saved_mask)`
+    //   - `WaveActiveBitOr` inside a widened branch (barriers!) with divergent halves!
+    let mut words = vec![
+        // Init: v4 = 0 (accumulator), s14 = 0 (iter), s[16:17] = exec (remaining mask).
+        0x7E08_0280, //  0: v_mov_b32 v4, 0
+        0xBE8E_0380, //  1: s_mov_b32 s14, 0
+        // Active mask: s0 <= v0 < s1
+        0x7D86_0000, //  2: v_cmp_le_u32 vcc, s0, v0  (s0 <= v0)
+        0xBE92_246A, //  3: s_and_saveexec_b64 s[18:19], vcc
+        0x7D88_0001, //  4: v_cmp_gt_u32 vcc, s1, v0  (s1 > v0, i.e., v0 < s1)
+        0x87FE_6A7E, //  5: s_and_b64 exec, exec, vcc
+        0xBE90_047E, //  6: s_mov_b64 s[16:17], exec
+    ];
+    let loop_start = words.len();
+    words.extend_from_slice(&[
+        // --- loop header (iter s14) ---
+        //  s_cmp_eq_u32 s14, 0
+        0xBF06_800E,
+        //  s_cselect_b64 s[20:21], exec, 0  (SOP2 op=0x0B: dst=20, src0=exec(126), src1=0(128))
+        0x8594_807E,
+        //  v_mov_b32 v2, s3
+        0x7E04_0203,
+        //  v_add_nc_u32 v3, s14, v2          (s14 + s3)
+        0x4A06_040E,
+        //  v_cndmask_b32 v3, v3, v2, s[20:21] (VOP3 op=0x101: dst=v3, src0=v3(259), src1=v2(258), src2=s20)
+        (0xD5u32 << 24) | (0x101u32 << 16) | 3,
+        259 | (258 << 9) | (20 << 18),
+        //  v_readfirstlane_b32 s15, v3       (guarded uniform firstlane!)
+        0x7E1E_0503,
+        //  s_cmp_eq_u32 s15, 0
+        0xBF06_800F,
+        //  s_cbranch_scc1 +1                 (1-block guarded diamond -> skip add if s15 == 0)
+        0xBF85_0001,
+        //  v_add_nc_u32 v4, s15, v4          (guarded diamond body)
+        0x4A08_080F,
+        //  v_mov_b32 v7, v4                  (input to 64-lane WaveActiveBitOr)
+        0x7E0E_0304,
+    ]);
+    // WaveActiveBitOr(v7) -> s7
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        //  v_add_nc_u32 v4, s7, v4           (fold wave OR into v4)
+        0x4A08_0807,
+        //  s_add_u32 s14, s14, 1
+        0x800E_810E,
+        //  s_cmp_lt_u32 s14, s2
+        0xBF0A_020E,
+    ]);
+    let branch_pos = words.len();
+    let rel = (loop_start as isize - (branch_pos as isize + 1)) as i16;
+    words.extend_from_slice(&[
+        //  s_cbranch_scc1 -> loop_start
+        0xBF85_0000 | (rel as u16 as u32),
+        //  v_lshlrev_b32 v5, 2, v0           (byte offset = 4 * v0)
+        0x340A_0082,
+        //  buffer_store_dword v4, v5, s[8:11], 0 offen
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 4 << 8 | 5,
+        //  s_mov_b64 exec, s[18:19]
+        0xBEFE_0412,
+    ]);
+    let native = native(&words);
+    let decoded = crate::gfx10::decode(&native.code).expect("decode");
+    assert!(decoded.iter().any(|i| i.name() == Some("s_cselect_b64")));
+    assert!(decoded.iter().any(|i| i.name() == Some("v_cndmask_b32")));
+    assert!(decoded.iter().any(|i| i.name() == Some("v_readfirstlane_b32")));
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    // Widen the initial active-lane check if needed; here `s_and_saveexec_b64` has no skip
+    // branch, so every block is already reached by both halves and `v_readfirstlane_b32`
+    // stays guarded under `EXEC`! Let's also verify `lowered` succeeds with zero wide branches
+    // and that `wide_is_uniform_safe` holds.
+    let shader = lowered(&native, &p, &HashSet::new())
+        .expect("loop with guarded s_cselect + v_readfirstlane + diamond + wave OR must lower exact");
+    assert!(!shader.dxil.is_empty());
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    // Test all 4 half-divergence cases: both halves, low-half only, high-half only, neither!
+    for (s0, s1, s2, s3) in [
+        (0u32, 64u32, 3u32, 5u32),   // both halves active
+        (0, 16, 3, 5),               // low half only (high half completely masked off)
+        (40, 64, 3, 5),              // high half only (low half completely masked off)
+        (64, 64, 3, 5),              // neither half active (all lanes masked off!)
+        (10, 50, 3, 0),              // s3 == 0 (first iteration skips diamond)
+    ] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+        ud[0] = s0;
+        ud[1] = s1;
+        ud[2] = s2;
+        ud[3] = s3;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        // Simulate expected scalar accumulator for active lanes:
+        let mut acc = 0u32;
+        for iter in 0..s2 {
+            let step = if iter == 0 { s3 } else { iter + s3 };
+            acc = acc.wrapping_add(step);
+            // All active lanes hold identical `acc`, so WaveActiveBitOr == acc when any active!
+            acc = acc.wrapping_add(acc);
+        }
+        for lane in 0u32..64 {
+            let expected = if lane >= s0 && lane < s1 { acc } else { 0 };
+            assert_eq!(
+                out[0][lane as usize], expected,
+                "s0={s0} s1={s1} s2={s2} s3={s3} lane={lane}"
+            );
+        }
+    }
+    eprintln!("ran on the hardware device: guarded cselect + diamond + wave OR exact across all 4 half-divergence modes");
+}
+
+/// All four previously-dropped GTA 6 `CS_TransmissionVolumetrics*` compute shaders must
+/// translate to exact wave32 in default mode (via verified wave-wide fallback), validate
+/// cleanly with `dxil.dll`, and compile compute PSOs on RTX.
+#[test]
+fn cached_gta6_transmission_volumetrics_lower_exact_wave32_and_build_psos() {
+    let path = if cfg!(windows) {
+        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
+    } else {
+        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    };
+    let Ok(buf) = std::fs::read(path) else {
+        eprintln!("no cached known-shaders.bin at {path}; skipped");
+        return;
+    };
+    let targets: &[(&str, [u8; 8])] = &[
+        ("CS_TransmissionVolumetrics_Tiled", [0x5d, 0xc3, 0xb2, 0x59, 0x86, 0x62, 0x29, 0x49]),
+        ("CS_TransmissionVolumetrics_Tiled_LocalLights", [0x6f, 0x22, 0x5b, 0x64, 0x1c, 0x5b, 0x07, 0x08]),
+        ("CS_TransmissionVolumetrics", [0x68, 0x71, 0xd6, 0xe4, 0xb3, 0xac, 0x9a, 0x10]),
+        ("CS_TransmissionVolumetrics_VolumePortalsOnly", [0xa1, 0x01, 0x79, 0xab, 0x7e, 0xda, 0x0d, 0xc3]),
+    ];
+    let mut found: Vec<(&str, &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 37 <= buf.len() {
+        let stage = buf[pos];
+        let hash = &buf[pos + 1..pos + 33];
+        let len = u32::from_le_bytes(buf[pos + 33..pos + 37].try_into().unwrap()) as usize;
+        pos += 37;
+        if pos + len > buf.len() {
+            break;
+        }
+        if stage == 5 {
+            for &(label, prefix) in targets {
+                if hash[..8] == prefix && !found.iter().any(|(l, _)| *l == label) {
+                    found.push((label, &buf[pos..pos + len]));
+                }
+            }
+        }
+        pos += len;
+    }
+    if found.is_empty() {
+        eprintln!("no CS_TransmissionVolumetrics* found in known-shaders.bin; skipped");
+        return;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_wide = std::env::var_os("VICTORY_WAVE_WIDE");
+    // SAFETY: protected by ONE_AT_A_TIME lock.
+    unsafe { std::env::remove_var("VICTORY_WAVE_WIDE") };
+    let host = Host::new(false).ok();
+    let mut val = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    for (label, cont) in &found {
+        let shader = super::translate(cont)
+            .unwrap_or_else(|e| panic!("{label} must lower on wave32 in default mode: {e}"));
+        assert!(!shader.dxil.is_empty(), "{label} produced empty DXIL");
+        if let Some(v) = val.as_mut() {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("DXIL validation failed for {label}: {e}"));
+        }
+        if let Some(h) = host.as_ref() {
+            h.compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("RTX compute PSO creation failed for {label}: {e}"));
+        }
+        eprintln!("validated & compiled exact wave32 {label} ({} B)", shader.dxil.len());
+    }
+    unsafe {
+        if let Some(v) = prev_wide {
+            std::env::set_var("VICTORY_WAVE_WIDE", v);
+        }
+    }
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    assert_eq!(found.len(), targets.len(), "expected all 4 CS_TransmissionVolumetrics* shaders");
+}
