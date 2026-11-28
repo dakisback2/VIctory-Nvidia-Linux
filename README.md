@@ -31,27 +31,6 @@ To build from this checkout, install the pinned Rust toolchain and the MSVC C++ 
 
 The Windows build runs under Proton-GE through [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher), with vkd3d-proton turning Direct3D 12 into Vulkan.
 
-### Where it stands on Linux (2026-11-26)
-
-One machine, one route: Fedora 45, NVIDIA RTX 5080 (16 GB, driver 620.70.06), Ryzen 7 9800X3D, 30 GB RAM, GE-Proton11-14 through umu, the Series S profile, the opening of the story from a new game.
-
-| | |
-|---|---|
-| Menus, videos, loading screens | 30 fps |
-| Opening cutscenes, first 305 s in the world | about 22 fps on average (25 median), with the view-tree wineserver; 7.7 on average without it |
-| The drive after the first cutscene | slower: frames drop while the title streams the city |
-| Faces | drawn and animated: mouths move, expressions show (the fxceless PR #927 port) |
-| Memory | the title holds 19-26 GB in the world; on 30 GB it swaps (the launcher notes when less than 20 GB is free) |
-| Longest run so far | about 7 minutes, no crash |
-
-What is known to be wrong:
-
-- Stutter on camera cuts, and pop-in: after a quick cut the title shows its far, plain versions of people and places until the real ones stream in.
-- Lighting at night is flat and too dark, fine shadows (hair on a neck) are missing, and eyes reflect the sky indoors. The title lights its scenes with rays through a structure its own builder makes; that builder is off (`--ray-tracing` turns it on, and other NVIDIA forks report it does not run there; untried here). What stands in for the indirect light is worked out from the frame.
-- Some z-fighting and shimmer in backgrounds, and a few textures missing (a phone screen in a cutscene).
-- NVIDIA's shader-visible view heap holds 1,000,000 views and the title asks for 1,245,184; the views past the cap read an empty slot.
-- The title fills about 15 GB of the 16 GB card: another program holding GPU memory (a dictation model with 4.9 GB, in one run) took the opening from 24 to 3 frames a second. The launcher lists such programs before a run.
-
 You need rustup, clang, lld and llvm (`sudo dnf install rustup clang lld llvm` on Fedora), `umu-run` on your PATH (on Fedora 45 use the release's zipapp, the RPMs are built for older Python), and **GE-Proton11-13 or later** in `~/.local/share/Steam/compatibilitytools.d/Proton-GE Latest` (or set `PROTONPATH`). Older vkd3d-proton (before v3.1-83, so GE-Proton11-12 and earlier) converts DXIL with dxil-spirv's legacy structurizer, which turns about 6% of the title's pipelines into invalid SPIR-V that NVIDIA's shader compiler crashes on, and the title dies as it loads; the launcher warns when it can tell.
 
 **For speed, a patched wineserver.** The title maps memory views by the hundred thousand, and Wine's wineserver keeps each process's views in a list it walks on every map. [GE-Proton PR #1016](https://github.com/GloriousEggroll/proton-ge-custom/pull/1016) keeps them in a tree instead. Built into a copy of GE-Proton11-14 at `~/.local/share/victory/proton/GE-Proton11-14-viewtree` (GE's own patch set, then that patch, then `make server/wineserver`, with the copy's `files/bin/wineserver` replaced), it took the opening cutscenes on an RTX 5080 from 7.7 to 22 frames a second on average, and the long stalls went away. The launcher uses that copy when it is there; `--stock-wineserver` runs Proton as shipped.
