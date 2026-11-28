@@ -273,26 +273,37 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// The title's tile lists are dispatches of one group per tile, and two of
 /// them are classes of the picture's 8x4 tiles, 115,200 in all at
 /// 2560x1440: in a captured frame 67,440 and 47,760 (the program
-/// 2dc364df5d3278b8 and 940c2635dc1312f4). Cut to 65,535 the first list lost
-/// its last 1,905 tiles, the lowest of the picture. The console runs what it
-/// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
-/// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
+/// 2dc364df5d3278b8 and 940c2635dc1312f4), and RT ray/probe passes exceed
+/// 65,535 groups at 1440p as well. Cut to 65,535 they lose the lowest tiles
+/// of the picture. Both AMD and NVIDIA cards run 32-bit indirect dispatch X
+/// counts (`maxComputeWorkGroupCount[0] >= 2^20`), while other adapters stay
+/// at 65,535.
+fn widest(wide_vendor: bool) -> u32 {
     let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+    if wide_vendor && on { 1 << 20 } else { 65_535 }
 }
 
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
+/// Adapter PCI vendor ID, if queryable.
+fn vendor_id(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .map(|d| d.VendorId)
     }
+}
+
+/// Whether `device` is an AMD card's.
+pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor_id(device) == Some(0x1002)
+}
+
+/// Whether `device` runs indirect compute dispatches wider than 65,535 groups in X.
+fn wide_indirect_vendor(device: &ID3D12Device) -> bool {
+    matches!(vendor_id(device), Some(0x1002 | 0x10DE))
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -308,7 +319,7 @@ fn rest() -> u32 {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     #[cfg(feature = "diagnostics")]
     let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_indirect_vendor(device)), rest());
     // The system's compiler, else DXC (Wine's compiler refuses the clamp).
     let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))
         .inspect_err(|e| tracing::warn!(error = %e, "argument clamp did not compile"))?;
@@ -2947,7 +2958,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        if !wide_indirect_vendor(&gpu.device) || widest(true) == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
