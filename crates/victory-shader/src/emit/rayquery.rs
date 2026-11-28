@@ -192,14 +192,37 @@ pub(super) enum CommitDecision {
     Mask { mask_val: Value, invert: bool },
 }
 
+/// Which `RayQuery` handle(s) back an attribute load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttrSource {
+    /// Single lifted query index in `Plan::query_list`.
+    Single(usize),
+    /// Cross-query merge index in `Plan::merged_queries` (e.g. Near + Far TLAS
+    /// queries converging at a shared post-loop attribute block).
+    Merged(usize),
+}
+
 /// A `global_load_dword*` replaced by a DXIL `RayQuery` attribute intrinsic.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AttrLoad {
-    /// Query index in `Plan::query_list`.
-    pub query_idx: usize,
+    /// Query or cross-query merge backing this attribute load.
+    pub source: AttrSource,
     /// Whether this load reads a candidate attribute (inside callback) or committed attribute.
     pub candidate: bool,
     pub kind: AttrKind,
+}
+
+/// A CFG merge block joining the committed hit outputs of 2+ lifted queries
+/// (e.g. Near TLAS hit vs Far TLAS fallback hit).
+#[derive(Debug, Clone)]
+pub(super) struct MergedQuery {
+    /// IR block where the queries' committed hit state merges.
+    pub merge_block: usize,
+    /// Sorted, deduplicated indices into `Plan::query_list`.
+    pub queries: Vec<usize>,
+    /// For each predecessor slot `n` of `p.blocks[merge_block].preds`:
+    /// `Some(qidx)` if that edge carries hits from `qidx`, or `None` for a miss/unreachable edge.
+    pub pred_query: Vec<Option<usize>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +307,11 @@ pub(super) struct Plan {
     /// `global_load_dword*` sites (in callbacks or post-loop) replaced with
     /// DXIL `RayQuery` attribute getters.
     pub attr_loads: HashMap<Site, AttrLoad>,
+    /// Cross-query post-loop merge blocks whose committed attributes are
+    /// dispatched dynamically by a merge-block selector PHI.
+    pub merged_queries: Vec<MergedQuery>,
+    /// Lookup by IR merge block -> indices into `merged_queries`.
+    pub merged_by_block: HashMap<usize, Vec<usize>>,
     /// Unique `(tlas_slot, table_root_slot, table_dword)` bindings to declare.
     pub tlas_bindings: Vec<(u8, u8, u32)>,
 }
@@ -900,6 +928,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut next_tlas_slot = SLOT_TLAS_BASE;
     let mut all_lifted_blocks: HashSet<usize> = HashSet::new();
     let mut surviving_bvh32: Vec<(usize, Option<Site>, Vec<Value>)> = Vec::new();
+    let mut surviving_meta: Vec<SurvivingMeta> = Vec::new();
 
     for (idx, cand) in candidates.into_iter().enumerate() {
         let tag = if cand.is_bvh32 { "bvh32" } else { "bvh64" };
@@ -1004,10 +1033,22 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             plan.dead_sites.insert(site, val);
         }
         for (site, mut al) in fin.attr_loads {
-            al.query_idx = qidx;
+            al.source = AttrSource::Single(qidx);
             plan.attr_loads.insert(site, al);
         }
+        surviving_meta.push(SurvivingMeta {
+            tlas_shr8_lo_vals: cand.tlas_info.tlas_shr8_lo_vals,
+            tlas_lo_vals: cand.tlas_info.tlas_lo_vals,
+            committed_inst_vals: fin.committed_inst_vals,
+            committed_tri_vals: fin.committed_tri_vals,
+        });
         plan.query_list.push(query);
+    }
+
+    // Phase 4: Cross-query merged post-loop committed attribute loads
+    // (e.g. Near + Far TLAS queries converging at a shared merge block `B_merge`).
+    if plan.query_list.len() >= 2 {
+        find_merged_attr_loads(parts, &ir, &surviving_meta, &mut plan, why);
     }
 
     // Final cross-query pre-loop cleanup for Template B (`s_load_dword [TLAS+48]` -> 1,
@@ -1025,6 +1066,13 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         .collect();
     plan.tlas_bindings.sort_unstable();
     plan
+}
+
+struct SurvivingMeta {
+    tlas_shr8_lo_vals: HashSet<Value>,
+    tlas_lo_vals: HashSet<Value>,
+    committed_inst_vals: HashSet<Value>,
+    committed_tri_vals: HashSet<Value>,
 }
 
 struct LoopCandidate {
@@ -1054,6 +1102,8 @@ struct FinalizedCandidate {
     accumulators: Vec<Accumulator>,
     attr_loads: Vec<(Site, AttrLoad)>,
     dead_sites: Vec<(Site, u32)>,
+    committed_inst_vals: HashSet<Value>,
+    committed_tri_vals: HashSet<Value>,
 }
 
 /// Steps 1..7: Structurally analyzes a single Template A (`image_bvh64_intersect_ray`)
@@ -1585,6 +1635,7 @@ fn finalize_candidate(
         let cand_tri_set: HashSet<Value> = cb.cand_tris.iter().copied().collect();
         find_attr_loads(
             ir,
+            st,
             &cb_sites,
             &cand.tlas_info,
             &cand_inst_set,
@@ -1602,6 +1653,7 @@ fn finalize_candidate(
         .collect();
     find_attr_loads(
         ir,
+        st,
         &post_sites,
         &cand.tlas_info,
         &committed_inst_vals,
@@ -1622,6 +1674,8 @@ fn finalize_candidate(
         accumulators,
         attr_loads,
         dead_sites,
+        committed_inst_vals,
+        committed_tri_vals,
     })
 }
 
@@ -1639,6 +1693,9 @@ struct TlasInfo {
     load_site: Site,
     /// Masked TLAS VA low (`s_and_b32 ..., d0, 0xffffff00`).
     tlas_lo_vals: HashSet<Value>,
+    /// Shifted TLAS base low (`s_lshr_b64 ..., [d0:d1], 8`) and its direct
+    /// non-PHI register copies (used to identify cross-query merge PHIs).
+    tlas_shr8_lo_vals: HashSet<Value>,
 }
 
 fn trace_tlas_source(
@@ -1881,10 +1938,31 @@ fn trace_tlas_from_shr(
         }
     }
 
-    // Also collect `s_lshl_b64 ..., [base_lo_copy, _], 8` from `shr_site` dst0!
+    // Also collect `s_lshl_b64 ..., [base_lo_copy, _], 8` from `shr_site` dst0,
+    // and track direct non-PHI copies of `base_lo0` (`tlas_shr8_lo_vals`) for
+    // cross-query Near+Far merge detection!
+    let mut tlas_shr8_lo_vals = HashSet::new();
     if let Some(Operand::Scalar { code: shr_dst_reg, .. }) = *dst
         && let Some(base_lo0) = shr_inst.write(Reg::S(shr_dst_reg))
     {
+        // Direct non-PHI copy closure for `tlas_shr8_lo_vals`.
+        let mut shr_work = vec![base_lo0];
+        tlas_shr8_lo_vals.insert(base_lo0);
+        while let Some(bv) = shr_work.pop() {
+            if let Some(uses) = ir.inst_uses.get(&bv) {
+                for &u in uses {
+                    let ui = ir.inst(u);
+                    if matches!(ui.name(), "s_mov_b32" | "v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32")
+                        && ui.reads.iter().any(|&(r, rv)| rv == bv && is_explicit_read(ui, r))
+                        && let Some(w) = primary_write(ui)
+                        && tlas_shr8_lo_vals.insert(w)
+                    {
+                        shr_work.push(w);
+                    }
+                }
+            }
+        }
+
         let mut base_copies = vec![base_lo0];
         let mut seen_base = HashSet::from([base_lo0]);
         let mut bi = 0;
@@ -1940,6 +2018,7 @@ fn trace_tlas_from_shr(
         kind,
         load_site,
         tlas_lo_vals,
+        tlas_shr8_lo_vals,
     })
 }
 
@@ -4835,6 +4914,7 @@ fn is_only_implicit_old_dst_outside(
 #[allow(clippy::too_many_arguments)]
 fn find_attr_loads(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     sites: &[Site],
     tlas: &TlasInfo,
     inst_ptr_roots: &HashSet<Value>,
@@ -4847,6 +4927,7 @@ fn find_attr_loads(
     let site_blocks: HashSet<usize> = sites.iter().map(|&(b, _)| b).collect();
     let inst_ptrs = expand_ptr_vals(ir, inst_ptr_roots, &site_blocks);
     let tri_ptrs = expand_ptr_vals(ir, tri_ptr_roots, &site_blocks);
+    let mut meets = crate::structure::Meets::default();
 
     // Pass 1: Find all instance-node loads (`tlas_base + ((inst_ptr >> 3) << 6) + offset`).
     //         Track `[instance + 60]` results as `blas_base_vals`!
@@ -4864,21 +4945,31 @@ fn find_attr_loads(
         };
         let Some(addr_lo) = read_op_word(inst, addr_op, 0) else { continue };
         let Some(addr_hi) = read_op_word(inst, addr_op, 1) else { continue };
+        let load_cond = make_load_cond(st, site);
 
-        if let Some(byte_off) =
-            match_instance_addr(ir, addr_lo, addr_hi, *inst_off, tlas, &inst_ptrs, &site_blocks)
-        {
+        if let Some(byte_off) = match_instance_addr(
+            ir,
+            st,
+            addr_lo,
+            addr_hi,
+            *inst_off,
+            tlas,
+            &inst_ptrs,
+            &site_blocks,
+            &load_cond,
+            &mut meets,
+        ) {
             match (inst.name(), byte_off) {
                 ("global_load_dword", 48) => {
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::InstanceId }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::InstanceId }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", 52) => {
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::InstanceContribution }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::InstanceContribution }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", 112) => {
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::InstanceIndex }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::InstanceIndex }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", 60) => {
@@ -4889,15 +4980,15 @@ fn find_attr_loads(
                     handled_loads.insert(site);
                 }
                 ("global_load_dwordx4", 0) => {
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::ObjToWorldRow(0) }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ObjToWorldRow(0) }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dwordx4", 16) => {
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::ObjToWorldRow(1) }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ObjToWorldRow(1) }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dwordx4", 32) => {
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::ObjToWorldRow(2) }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ObjToWorldRow(2) }));
                     handled_loads.insert(site);
                 }
                 (op, off) => {
@@ -4923,26 +5014,37 @@ fn find_attr_loads(
         };
         let Some(addr_lo) = read_op_word(inst, addr_op, 0) else { continue };
         let Some(addr_hi) = read_op_word(inst, addr_op, 1) else { continue };
+        let load_cond = make_load_cond(st, site);
 
-        if let Some(tri_off) = match_blas_tri_addr(ir, addr_lo, addr_hi, *inst_off, &blas_base_vals, &tri_ptrs) {
+        if let Some(tri_off) = match_blas_tri_addr(
+            ir,
+            st,
+            addr_lo,
+            addr_hi,
+            *inst_off,
+            &blas_base_vals,
+            &tri_ptrs,
+            &load_cond,
+            &mut meets,
+        ) {
             match (inst.name(), tri_off) {
                 ("global_load_dword", TriNodeOff::Fixed(48)) => {
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::GeometryIndexShl8 }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::GeometryIndexShl8 }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", TriNodeOff::Fixed(52) | TriNodeOff::PrimIdDynamic) => {
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::PrimitiveIndex }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::PrimitiveIndex }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", TriNodeOff::Fixed(60)) => {
                     // RDNA2 triangle_id word: identity rotation (I0=0, I1=1, I2=2) for all 4 sub-tris.
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::ConstU32(0x0404_0404) }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ConstU32(0x0404_0404) }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", TriNodeOff::BlasHeader(60)) => {
                     // RDNA2 BLAS vertex-quantization / OBB-rotation header word:
                     // `0x00ff_ffff` = unquantized (skip quant scale) & rotation 0 (identity).
-                    attr_loads.push((site, AttrLoad { query_idx: 0, candidate, kind: AttrKind::ConstU32(0x00ff_ffff) }));
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ConstU32(0x00ff_ffff) }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dwordx3", TriNodeOff::VertexDynamic) => {
@@ -4970,7 +5072,7 @@ fn find_attr_loads(
             attr_loads.push((
                 site,
                 AttrLoad {
-                    query_idx: 0,
+                    source: AttrSource::Single(0),
                     candidate,
                     kind: AttrKind::SynthTriVertex(role),
                 },
@@ -4987,6 +5089,611 @@ fn find_attr_loads(
     }
 
     Ok(())
+}
+
+/// Phase 4: Recognizes post-loop committed attribute loads shared across 2+
+/// lifted queries (e.g. Near TLAS hit vs Far TLAS fallback merging at `B_merge`),
+/// creating a `MergedQuery` selector PHI in `B_merge` and lifting all downstream
+/// instance/BLAS triangle attribute loads via dynamic query-handle dispatch.
+fn find_merged_attr_loads(
+    parts: &Parts<'_>,
+    ir: &IrIndex<'_>,
+    surviving: &[SurvivingMeta],
+    plan: &mut Plan,
+    why: bool,
+) {
+    let p = parts.p;
+    let st = parts.st;
+
+    // Build reverse maps from per-query committed sentinel values & TLAS shifted-base values.
+    let mut inst_owner: HashMap<Value, usize> = HashMap::new();
+    let mut inst_ambig: HashSet<Value> = HashSet::new();
+    let mut tri_owner: HashMap<Value, usize> = HashMap::new();
+    let mut tri_ambig: HashSet<Value> = HashSet::new();
+    let mut tlas_shr8_owner: HashMap<Value, Vec<usize>> = HashMap::new();
+    let mut tlas_lo_owner: HashMap<Value, Vec<usize>> = HashMap::new();
+
+    for (qidx, meta) in surviving.iter().enumerate() {
+        for &v in &meta.committed_inst_vals {
+            if let Some(&prev) = inst_owner.get(&v)
+                && prev != qidx
+            {
+                inst_ambig.insert(v);
+            } else {
+                inst_owner.insert(v, qidx);
+            }
+        }
+        for &v in &meta.committed_tri_vals {
+            if let Some(&prev) = tri_owner.get(&v)
+                && prev != qidx
+            {
+                tri_ambig.insert(v);
+            } else {
+                tri_owner.insert(v, qidx);
+            }
+        }
+        for &v in &meta.tlas_shr8_lo_vals {
+            let e = tlas_shr8_owner.entry(v).or_default();
+            if !e.contains(&qidx) {
+                e.push(qidx);
+            }
+        }
+        for &v in &meta.tlas_lo_vals {
+            let e = tlas_lo_owner.entry(v).or_default();
+            if !e.contains(&qidx) {
+                e.push(qidx);
+            }
+        }
+    }
+    for v in inst_ambig {
+        inst_owner.remove(&v);
+    }
+    for v in tri_ambig {
+        tri_owner.remove(&v);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Resolved {
+        Query(usize),
+        Zero,
+        Unknown,
+    }
+
+    let resolve_unique_query = |start: Value,
+                                owner: &HashMap<Value, usize>,
+                                merge_block: usize,
+                                max_rpo: usize|
+     -> Resolved {
+        let mut seen = HashSet::new();
+        let mut work = vec![start];
+        let mut found: Option<usize> = None;
+        let mut saw_zero = false;
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if seen.len() > 24 {
+                return Resolved::Unknown;
+            }
+            if let Some(&qidx) = owner.get(&v) {
+                if ir.rpo[plan.query_list[qidx].header] >= max_rpo {
+                    return Resolved::Unknown;
+                }
+                match found {
+                    None => found = Some(qidx),
+                    Some(prev) if prev == qidx => {}
+                    Some(_) => return Resolved::Unknown,
+                }
+                continue;
+            }
+            if let Some(&site) = ir.def_inst.get(&v) {
+                let inst = ir.inst(site);
+                let is_guarded = st.guards[site.0][site.1].is_some();
+                if is_guarded
+                    && let Some(old_v) = inst.writes.iter().find_map(|&(wr, wv)| {
+                        if wv == v && matches!(wr, Reg::V(_)) {
+                            inst.read(wr)
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    work.push(old_v);
+                }
+                match (inst.name(), &inst.fields) {
+                    ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                        if const_u32(&val.src[0]) == Some(0) {
+                            saw_zero = true;
+                        } else if let Some(s) = read_op(inst, &val.src[0]) {
+                            work.push(s);
+                        } else {
+                            return Resolved::Unknown;
+                        }
+                    }
+                    ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                        if const_u32(&src[0]) == Some(0) {
+                            saw_zero = true;
+                        } else if let Some(s) = read_op(inst, &src[0]) {
+                            work.push(s);
+                        } else {
+                            return Resolved::Unknown;
+                        }
+                    }
+                    ("v_cndmask_b32", Fields::Valu(val)) if val.src.len() >= 2 => {
+                        let mut handled = false;
+                        if const_u32(&val.src[0]) == Some(0)
+                            && let Some(s) = read_op(inst, &val.src[1])
+                        {
+                            saw_zero = true;
+                            work.push(s);
+                            handled = true;
+                        } else if const_u32(&val.src[1]) == Some(0)
+                            && let Some(s) = read_op(inst, &val.src[0])
+                        {
+                            saw_zero = true;
+                            work.push(s);
+                            handled = true;
+                        }
+                        if !handled {
+                            return Resolved::Unknown;
+                        }
+                    }
+                    _ => return Resolved::Unknown,
+                }
+            } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+                if pb == merge_block || ir.rpo[pb] >= max_rpo {
+                    return Resolved::Unknown;
+                }
+                for (&pr, &arg) in p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args) {
+                    if ir.rpo[pr] != usize::MAX {
+                        work.push(arg);
+                    }
+                }
+            } else {
+                return Resolved::Unknown;
+            }
+        }
+        match (found, saw_zero) {
+            (Some(q), _) => Resolved::Query(q),
+            (None, true) => Resolved::Zero,
+            (None, false) => Resolved::Unknown,
+        }
+    };
+
+    let val_tlas_queries = |start: Value,
+                            owner: &HashMap<Value, Vec<usize>>,
+                            merge_block: usize,
+                            max_rpo: usize|
+     -> HashSet<usize> {
+        let mut out = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut work = vec![start];
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) || seen.len() > 24 {
+                continue;
+            }
+            if let Some(qs) = owner.get(&v) {
+                for &q in qs {
+                    if ir.rpo[plan.query_list[q].header] < max_rpo {
+                        out.insert(q);
+                    }
+                }
+                continue;
+            }
+            if let Some(&site) = ir.def_inst.get(&v) {
+                let inst = ir.inst(site);
+                if st.guards[site.0][site.1].is_some()
+                    && let Some(old_v) = inst.writes.iter().find_map(|&(wr, wv)| {
+                        if wv == v && matches!(wr, Reg::V(_)) {
+                            inst.read(wr)
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    work.push(old_v);
+                }
+                match (inst.name(), &inst.fields) {
+                    ("v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32", Fields::Valu(val))
+                        if !val.src.is_empty() =>
+                    {
+                        if let Some(s) = read_op(inst, &val.src[0]) {
+                            work.push(s);
+                        }
+                    }
+                    ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                        if let Some(s) = read_op(inst, &src[0]) {
+                            work.push(s);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+                if pb != merge_block && ir.rpo[pb] < max_rpo {
+                    for (&pr, &arg) in p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args) {
+                        if ir.rpo[pr] != usize::MAX {
+                            work.push(arg);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    for b in 0..p.blocks.len() {
+        let max_rpo = ir.rpo[b];
+        if max_rpo == usize::MAX
+            || plan.skipped_blocks.contains(&b)
+            || plan.by_header.contains_key(&b)
+            || p.blocks[b].preds.len() < 2
+        {
+            continue;
+        }
+        let blk = &p.blocks[b];
+
+        // 1. Find all `hit_inst` PHIs in `b` merging >= 2 lifted queries, grouped by `pred_query`.
+        let mut inst_groups: BTreeMap<Vec<Option<usize>>, Vec<Value>> = BTreeMap::new();
+        for phi in &blk.phis {
+            if !matches!(phi.reg, Reg::V(_)) {
+                continue;
+            }
+            let mut pred_q = Vec::with_capacity(blk.preds.len());
+            let mut distinct = BTreeSet::new();
+            let mut ok = true;
+            for (&pr, &arg) in blk.preds.iter().zip(&phi.args) {
+                if ir.rpo[pr] == usize::MAX {
+                    pred_q.push(None);
+                    continue;
+                }
+                match resolve_unique_query(arg, &inst_owner, b, max_rpo) {
+                    Resolved::Query(q) => {
+                        distinct.insert(q);
+                        pred_q.push(Some(q));
+                    }
+                    Resolved::Zero => pred_q.push(None),
+                    Resolved::Unknown => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && distinct.len() >= 2 {
+                inst_groups.entry(pred_q).or_default().push(phi.value);
+            }
+        }
+        if inst_groups.is_empty() {
+            continue;
+        }
+
+        for (pred_query, inst_vals) in inst_groups {
+            let queries: Vec<usize> = pred_query
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let query_set: HashSet<usize> = queries.iter().copied().collect();
+
+            // 2. Find matching `hit_tri` PHIs in `b` agreeing with `pred_query`.
+            let mut tri_roots: HashSet<Value> = HashSet::new();
+            for phi in &blk.phis {
+                if !matches!(phi.reg, Reg::V(_)) {
+                    continue;
+                }
+                let mut distinct = BTreeSet::new();
+                let mut ok = true;
+                for ((&pr, &arg), &expected) in
+                    blk.preds.iter().zip(&phi.args).zip(&pred_query)
+                {
+                    if ir.rpo[pr] == usize::MAX {
+                        continue;
+                    }
+                    match (resolve_unique_query(arg, &tri_owner, b, max_rpo), expected) {
+                        (Resolved::Query(q), Some(eq)) if q == eq => {
+                            distinct.insert(q);
+                        }
+                        (Resolved::Zero, _) => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && distinct.len() >= 2 {
+                    tri_roots.insert(phi.value);
+                }
+            }
+
+            // 3. Find merged `tlas_shr8_lo` (or direct `tlas_lo`) PHIs in `b` covering >= 2 queries in `query_set`.
+            let mut tlas_shr8_phis: Vec<Value> = Vec::new();
+            let mut tlas_lo_phis: Vec<Value> = Vec::new();
+            for phi in &blk.phis {
+                if !matches!(phi.reg, Reg::V(_)) {
+                    continue;
+                }
+                let mut shr_matched = HashSet::new();
+                let mut lo_matched = HashSet::new();
+                for ((&pr, &arg), &expected) in
+                    blk.preds.iter().zip(&phi.args).zip(&pred_query)
+                {
+                    if ir.rpo[pr] == usize::MAX {
+                        continue;
+                    }
+                    let Some(eq) = expected else { continue };
+                    if val_tlas_queries(arg, &tlas_shr8_owner, b, max_rpo).contains(&eq) {
+                        shr_matched.insert(eq);
+                    }
+                    if val_tlas_queries(arg, &tlas_lo_owner, b, max_rpo).contains(&eq) {
+                        lo_matched.insert(eq);
+                    }
+                }
+                if shr_matched.len() >= 2 && shr_matched.is_subset(&query_set) {
+                    tlas_shr8_phis.push(phi.value);
+                }
+                if lo_matched.len() >= 2 && lo_matched.is_subset(&query_set) {
+                    tlas_lo_phis.push(phi.value);
+                }
+            }
+
+            // Expand `tlas_shr8_phis` forward to `v_lshlrev_b64(..., 8, ...)` / `s_lshl_b64(..., 8)`.
+            let mut merged_tlas_lo_vals: HashSet<Value> = tlas_lo_phis.into_iter().collect();
+            let mut shr_seen: HashSet<Value> = tlas_shr8_phis.iter().copied().collect();
+            let mut shr_work: Vec<Value> = tlas_shr8_phis;
+            while let Some(v) = shr_work.pop() {
+                if let Some(uses) = ir.inst_uses.get(&v) {
+                    for &u in uses {
+                        if !ir.dominates(b, u.0)
+                            || plan.skipped_blocks.contains(&u.0)
+                            || plan.by_header.contains_key(&u.0)
+                        {
+                            continue;
+                        }
+                        let ui = ir.inst(u);
+                        match (ui.name(), &ui.fields) {
+                            ("v_mov_b32" | "s_mov_b32", _)
+                                if ui.reads.iter().any(|&(r, rv)| rv == v && is_explicit_read(ui, r)) =>
+                            {
+                                if let Some(w) = primary_write(ui)
+                                    && shr_seen.insert(w)
+                                {
+                                    shr_work.push(w);
+                                }
+                            }
+                            (
+                                "v_lshlrev_b64",
+                                Fields::Valu(val),
+                            ) if val.src.len() >= 2
+                                && const_u32(&val.src[0]) == Some(8)
+                                && read_op_word(ui, &val.src[1], 0) == Some(v) =>
+                            {
+                                if let Some(Operand::Vector { reg, .. }) = val.dst
+                                    && let Some(w) = ui.write(Reg::V(reg))
+                                {
+                                    merged_tlas_lo_vals.insert(w);
+                                }
+                            }
+                            (
+                                "s_lshl_b64",
+                                Fields::Sop {
+                                    src,
+                                    dst: Some(Operand::Scalar { code, .. }),
+                                    ..
+                                },
+                            ) if src.len() >= 2
+                                && const_u32(&src[1]) == Some(8)
+                                && read_op_word(ui, &src[0], 0) == Some(v) =>
+                            {
+                                if let Some(w) = ui.write(Reg::S(*code)) {
+                                    merged_tlas_lo_vals.insert(w);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(puses) = ir.phi_uses.get(&v) {
+                    for &(pb, pi) in puses {
+                        if ir.dominates(b, pb)
+                            && !plan.skipped_blocks.contains(&pb)
+                            && !plan.by_header.contains_key(&pb)
+                        {
+                            let pv = p.blocks[pb].phis[pi].value;
+                            if shr_seen.insert(pv) {
+                                shr_work.push(pv);
+                            }
+                        }
+                    }
+                }
+            }
+            // Expand `merged_tlas_lo_vals` through direct copies in dominated blocks.
+            let mut lo_work: Vec<Value> = merged_tlas_lo_vals.iter().copied().collect();
+            while let Some(v) = lo_work.pop() {
+                if let Some(uses) = ir.inst_uses.get(&v) {
+                    for &u in uses {
+                        if !ir.dominates(b, u.0) {
+                            continue;
+                        }
+                        let ui = ir.inst(u);
+                        if matches!(ui.name(), "v_mov_b32" | "s_mov_b32")
+                            && ui.reads.iter().any(|&(r, rv)| rv == v && is_explicit_read(ui, r))
+                            && let Some(w) = primary_write(ui)
+                            && merged_tlas_lo_vals.insert(w)
+                        {
+                            lo_work.push(w);
+                        }
+                    }
+                }
+            }
+            if merged_tlas_lo_vals.is_empty() {
+                continue;
+            }
+
+            // 4. Match all post-merge attribute loads in blocks dominated by `b`!
+            let post_sites: Vec<Site> = (0..p.blocks.len())
+                .filter(|&sb| {
+                    ir.dominates(b, sb)
+                        && !plan.skipped_blocks.contains(&sb)
+                        && !plan.by_header.contains_key(&sb)
+                })
+                .flat_map(|sb| (0..p.blocks[sb].insts.len()).map(move |si| (sb, si)))
+                .filter(|s| !plan.dead_sites.contains_key(s) && !plan.attr_loads.contains_key(s))
+                .collect();
+
+            let inst_roots: HashSet<Value> = inst_vals.into_iter().collect();
+            let merged_tlas = TlasInfo {
+                kind: TlasKind::Table((0, 0)),
+                load_site: (b, 0),
+                tlas_lo_vals: merged_tlas_lo_vals,
+                tlas_shr8_lo_vals: HashSet::new(),
+            };
+            let mut merged_attrs = Vec::new();
+            let mut merged_dead = Vec::new();
+            match find_attr_loads(
+                ir,
+                st,
+                &post_sites,
+                &merged_tlas,
+                &inst_roots,
+                &tri_roots,
+                false,
+                &mut merged_attrs,
+                &mut merged_dead,
+            ) {
+                Ok(()) if !merged_attrs.is_empty() || !merged_dead.is_empty() => {
+                    let midx = plan.merged_queries.len();
+                    if why {
+                        eprintln!(
+                            "HWRT-MERGE M{midx}: block=B{b} queries={queries:?} attrs={} dead={}",
+                            merged_attrs.len(),
+                            merged_dead.len(),
+                        );
+                    }
+                    plan.merged_queries.push(MergedQuery {
+                        merge_block: b,
+                        queries,
+                        pred_query,
+                    });
+                    plan.merged_by_block.entry(b).or_default().push(midx);
+                    for ds in merged_dead {
+                        plan.dead_sites.insert(ds, 0);
+                    }
+                    for (site, mut al) in merged_attrs {
+                        al.source = AttrSource::Merged(midx);
+                        plan.attr_loads.insert(site, al);
+                    }
+                }
+                Ok(()) => {}
+                Err(reason) => {
+                    if why {
+                        eprintln!("HWRT-MERGE-SKIP at B{b} queries={queries:?}: {reason}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Builds the execution condition `(reach ∧ guard)` holding at `site`.
+fn make_load_cond(st: &crate::structure::Structured, site: Site) -> Vec<(Bool, bool)> {
+    let mut cond = Vec::with_capacity(2);
+    let reach = st.reach[site.0];
+    if reach != Bool::TRUE {
+        cond.push((reach, true));
+    }
+    if let Some(g) = st.guards[site.0][site.1]
+        && g != Bool::TRUE
+        && g != reach
+    {
+        cond.push((g, true));
+    }
+    cond
+}
+
+/// If `v` is defined by a guarded VGPR instruction whose guard `def_g` can be
+/// `false` when `load_cond` holds, returns `(Some(old_dst), new_can_reach)` where
+/// `old_dst` is the pre-instruction VGPR value preserved for `!def_g` lanes and
+/// `new_can_reach` is true iff `load_cond ∧ def_g` is satisfiable.
+fn guarded_vgpr_split(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    v: Value,
+    load_cond: &[(Bool, bool)],
+    meets: &mut crate::structure::Meets,
+) -> (Option<Value>, bool) {
+    let Some(&def_site) = ir.def_inst.get(&v) else {
+        return (None, true);
+    };
+    let Some(def_g) = st.guards[def_site.0][def_site.1] else {
+        return (None, true);
+    };
+    let inst = ir.inst(def_site);
+    let old = inst.writes.iter().find_map(|&(wreg, wval)| {
+        if wval == v && matches!(wreg, Reg::V(_)) {
+            inst.read(wreg)
+        } else {
+            None
+        }
+    });
+    let Some(old_v) = old else {
+        return (None, true);
+    };
+    let mut c_false = load_cond.to_vec();
+    c_false.push((def_g, false));
+    if !st.bools.meet_seen(&c_false, meets) {
+        return (None, true);
+    }
+    let mut c_true = load_cond.to_vec();
+    c_true.push((def_g, true));
+    let new_can_reach = st.bools.meet_seen(&c_true, meets);
+    (Some(old_v), new_can_reach)
+}
+
+/// Returns true if `start` matches a member of `set` directly or via `mov` /
+/// BDD-reachable guarded old-dst VGPR forwarding.
+fn in_set_guarded(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    start: Value,
+    set: &HashSet<Value>,
+    load_cond: &[(Bool, bool)],
+    meets: &mut crate::structure::Meets,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut work = vec![start];
+    while let Some(cur) = work.pop() {
+        if !seen.insert(cur) || seen.len() > 24 {
+            continue;
+        }
+        if set.contains(&cur) {
+            return true;
+        }
+        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond, meets);
+        if let Some(ov) = old_v {
+            work.push(ov);
+        }
+        if !new_ok {
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&cur) {
+            let inst = ir.inst(site);
+            match (inst.name(), &inst.fields) {
+                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                    if let Some(s) = read_op(inst, &val.src[0]) {
+                        work.push(s);
+                    }
+                }
+                ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                    if let Some(s) = read_op(inst, &src[0]) {
+                        work.push(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Classifies 3 `global_load_dwordx3` BLAS triangle-vertex loads into `(v0, v1, v2)`
@@ -5136,56 +5843,146 @@ fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &Ha
 }
 
 /// Matches `((ptr >> 3) << 6)` in either vector (`v_lshlrev_b64` + `v_lshrrev_b32`)
-/// or scalar (`s_lshl_b64` + `s_lshr_b32`) form.
-fn match_node_byte_offset(ir: &IrIndex<'_>, v: Value, ptr_set: &HashSet<Value>) -> bool {
-    let v = ir.strip_mov(v);
-    let Some(&site) = ir.def_inst.get(&v) else {
-        return false;
-    };
-    let inst = ir.inst(site);
-    match (inst.name(), &inst.fields) {
-        ("v_lshlrev_b64", Fields::Valu(val))
-            if val.src.len() >= 2 && const_u32(&val.src[0]) == Some(6) =>
-        {
-            if let Some(src_lo) = read_op_word(inst, &val.src[1], 0) {
-                let src_lo = ir.strip_mov(src_lo);
-                if let Some(&shr_site) = ir.def_inst.get(&src_lo) {
-                    let shr_inst = ir.inst(shr_site);
-                    if shr_inst.name() == "v_lshrrev_b32"
-                        && let Fields::Valu(sv) = &shr_inst.fields
-                        && sv.src.len() >= 2
-                        && const_u32(&sv.src[0]) == Some(3)
-                        && let Some(ptr) = read_op(shr_inst, &sv.src[1])
-                    {
-                        return ptr_set.contains(&ptr) || ptr_set.contains(&ir.strip_mov(ptr));
+/// or scalar (`s_lshl_b64` + `s_lshr_b32`) form, stepping through BDD-reachable
+/// guarded old-dst VGPR overwrites (e.g. disjoint `s_andn2` branches).
+fn match_node_byte_offset(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    start: Value,
+    ptr_set: &HashSet<Value>,
+    load_cond: &[(Bool, bool)],
+    meets: &mut crate::structure::Meets,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut work = vec![start];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) || seen.len() > 24 {
+            continue;
+        }
+        let (old_v, new_ok) = guarded_vgpr_split(ir, st, v, load_cond, meets);
+        if let Some(ov) = old_v {
+            work.push(ov);
+        }
+        if !new_ok {
+            continue;
+        }
+        let Some(&site) = ir.def_inst.get(&v) else {
+            continue;
+        };
+        let inst = ir.inst(site);
+        match (inst.name(), &inst.fields) {
+            ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                if let Some(s) = read_op(inst, &val.src[0]) {
+                    work.push(s);
+                }
+            }
+            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                if let Some(s) = read_op(inst, &src[0]) {
+                    work.push(s);
+                }
+            }
+            ("v_lshlrev_b64", Fields::Valu(val))
+                if val.src.len() >= 2 && const_u32(&val.src[0]) == Some(6) =>
+            {
+                if let Some(src_lo0) = read_op_word(inst, &val.src[1], 0) {
+                    let mut shr_seen = HashSet::new();
+                    let mut shr_work = vec![src_lo0];
+                    while let Some(src_lo) = shr_work.pop() {
+                        if !shr_seen.insert(src_lo) || shr_seen.len() > 16 {
+                            continue;
+                        }
+                        let (so, sn) = guarded_vgpr_split(ir, st, src_lo, load_cond, meets);
+                        if let Some(ov) = so {
+                            shr_work.push(ov);
+                        }
+                        if !sn {
+                            continue;
+                        }
+                        if let Some(&shr_site) = ir.def_inst.get(&src_lo) {
+                            let shr_inst = ir.inst(shr_site);
+                            if shr_inst.name() == "v_mov_b32"
+                                && let Fields::Valu(mv) = &shr_inst.fields
+                                && mv.src.len() == 1
+                                && let Some(ms) = read_op(shr_inst, &mv.src[0])
+                            {
+                                shr_work.push(ms);
+                            } else if shr_inst.name() == "v_lshrrev_b32"
+                                && let Fields::Valu(sv) = &shr_inst.fields
+                                && sv.src.len() >= 2
+                                && const_u32(&sv.src[0]) == Some(3)
+                                && let Some(ptr) = read_op(shr_inst, &sv.src[1])
+                                && in_set_guarded(ir, st, ptr, ptr_set, load_cond, meets)
+                            {
+                                return true;
+                            }
+                        }
                     }
                 }
             }
-        }
-        ("s_lshl_b64", Fields::Sop { src, .. })
-            if src.len() >= 2 && const_u32(&src[1]) == Some(6) =>
-        {
-            if let Some(src_lo) = read_op_word(inst, &src[0], 0) {
-                let src_lo = ir.strip_mov(src_lo);
-                if let Some(&shr_site) = ir.def_inst.get(&src_lo) {
-                    let shr_inst = ir.inst(shr_site);
-                    if shr_inst.name() == "s_lshr_b32"
-                        && let Fields::Sop { src: sv, .. } = &shr_inst.fields
-                        && sv.len() >= 2
-                        && const_u32(&sv[1]) == Some(3)
-                        && let Some(ptr) = read_op(shr_inst, &sv[0])
-                    {
-                        return ptr_set.contains(&ptr) || ptr_set.contains(&ir.strip_mov(ptr));
+            ("s_lshl_b64", Fields::Sop { src, .. })
+                if src.len() >= 2 && const_u32(&src[1]) == Some(6) =>
+            {
+                if let Some(src_lo) = read_op_word(inst, &src[0], 0) {
+                    let src_lo = ir.strip_mov(src_lo);
+                    if let Some(&shr_site) = ir.def_inst.get(&src_lo) {
+                        let shr_inst = ir.inst(shr_site);
+                        if shr_inst.name() == "s_lshr_b32"
+                            && let Fields::Sop { src: sv, .. } = &shr_inst.fields
+                            && sv.len() >= 2
+                            && const_u32(&sv[1]) == Some(3)
+                            && let Some(ptr) = read_op(shr_inst, &sv[0])
+                            && in_set_guarded(ir, st, ptr, ptr_set, load_cond, meets)
+                        {
+                            return true;
+                        }
                     }
                 }
             }
+            _ => {}
         }
-        _ => {}
     }
     false
 }
 
-/// Strips a small constant byte offset added via `v_or_b32`, `s_or_b32`, or `v_add_co_u32`/`v_add_nc_u32`.
+/// One step of stripping a small constant byte offset (`< 256`) added via
+/// `v_or_b32`, `s_or_b32`, `v_add_co_u32`, `v_add_nc_u32`, or `s_add_u32`.
+fn peel_const_byte_offset_step(inst: &Inst) -> Option<(Value, u32)> {
+    match (inst.name(), &inst.fields) {
+        ("v_or_b32" | "v_add_co_u32" | "v_add_nc_u32", Fields::Valu(val)) if val.src.len() >= 2 => {
+            if let Some(k) = const_u32(&val.src[0])
+                && k < 256
+                && let Some(r) = read_op(inst, &val.src[1])
+            {
+                return Some((r, k));
+            }
+            if let Some(k) = const_u32(&val.src[1])
+                && k < 256
+                && let Some(r) = read_op(inst, &val.src[0])
+            {
+                return Some((r, k));
+            }
+        }
+        ("s_or_b32" | "s_add_u32", Fields::Sop { src, .. }) if src.len() >= 2 => {
+            if let Some(k) = const_u32(&src[0])
+                && k < 256
+                && let Some(r) = read_op(inst, &src[1])
+            {
+                return Some((r, k));
+            }
+            if let Some(k) = const_u32(&src[1])
+                && k < 256
+                && let Some(r) = read_op(inst, &src[0])
+            {
+                return Some((r, k));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Strips small constant byte offsets (`< 256`) added via `v_or_b32`, `s_or_b32`,
+/// or `v_add_co_u32`/`v_add_nc_u32`/`s_add_u32`.
 fn strip_const_byte_offset(ir: &IrIndex<'_>, mut v: Value, initial_off: i16) -> (Value, u32) {
     let mut off = initial_off.max(0) as u32;
     for _ in 0..4 {
@@ -5193,73 +5990,114 @@ fn strip_const_byte_offset(ir: &IrIndex<'_>, mut v: Value, initial_off: i16) -> 
         let Some(&site) = ir.def_inst.get(&v) else {
             break;
         };
-        let inst = ir.inst(site);
-        match (inst.name(), &inst.fields) {
-            ("v_or_b32", Fields::Valu(val)) if val.src.len() >= 2 => {
-                if let Some(k) = const_u32(&val.src[0])
-                    && k < 256
-                    && let Some(r) = read_op(inst, &val.src[1])
-                {
-                    off += k;
-                    v = r;
-                    continue;
-                }
-                if let Some(k) = const_u32(&val.src[1])
-                    && k < 256
-                    && let Some(r) = read_op(inst, &val.src[0])
-                {
-                    off += k;
-                    v = r;
-                    continue;
-                }
-            }
-            ("s_or_b32", Fields::Sop { src, .. }) if src.len() >= 2 => {
-                if let Some(k) = const_u32(&src[0])
-                    && k < 256
-                    && let Some(r) = read_op(inst, &src[1])
-                {
-                    off += k;
-                    v = r;
-                    continue;
-                }
-                if let Some(k) = const_u32(&src[1])
-                    && k < 256
-                    && let Some(r) = read_op(inst, &src[0])
-                {
-                    off += k;
-                    v = r;
-                    continue;
-                }
-            }
-            _ => {}
+        if let Some((next, k)) = peel_const_byte_offset_step(ir.inst(site)) {
+            off += k;
+            v = next;
+            continue;
         }
         break;
     }
     (v, off)
 }
 
+/// Matches a TLAS base value (possibly plus a small constant byte offset `< 256`),
+/// stepping through `mov` and BDD-reachable guarded old-dst VGPR overwrites.
+fn match_tlas_base_with_off(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    start: Value,
+    tlas_lo_vals: &HashSet<Value>,
+    load_cond: &[(Bool, bool)],
+    meets: &mut crate::structure::Meets,
+) -> Option<u32> {
+    let mut seen = HashSet::new();
+    let mut work = vec![(start, 0u32)];
+    while let Some((cur, off)) = work.pop() {
+        if !seen.insert((cur, off)) || seen.len() > 24 {
+            continue;
+        }
+        if tlas_lo_vals.contains(&cur) {
+            return Some(off);
+        }
+        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond, meets);
+        if let Some(ov) = old_v {
+            work.push((ov, off));
+        }
+        if !new_ok {
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&cur) {
+            let inst = ir.inst(site);
+            if let Some((next, k)) = peel_const_byte_offset_step(inst) {
+                work.push((next, off + k));
+            } else if inst.name() == "v_mov_b32"
+                && let Fields::Valu(val) = &inst.fields
+                && val.src.len() == 1
+                && let Some(s) = read_op(inst, &val.src[0])
+            {
+                work.push((s, off));
+            } else if inst.name() == "s_mov_b32"
+                && let Fields::Sop { src, .. } = &inst.fields
+                && src.len() == 1
+                && let Some(s) = read_op(inst, &src[0])
+            {
+                work.push((s, off));
+            }
+        }
+    }
+    None
+}
+
 /// Matches `addr = tlas_base + ((inst_ptr >> 3) << 6) + byte_off` (vector OR scalar),
-/// also tracing through PHI nodes inside `site_blocks` when a disjoint `s_andn2` branch
-/// preserves the instance-node address across a skipped sibling block.
+/// tracing through PHI nodes inside `site_blocks` AND BDD-reachable guarded old-dst
+/// VGPR overwrites (e.g. disjoint `s_andn2` branches).
+#[allow(clippy::too_many_arguments)]
 fn match_instance_addr(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     addr_lo: Value,
     _addr_hi: Value,
     inst_off: i16,
     tlas: &TlasInfo,
     inst_ptrs: &HashSet<Value>,
     site_blocks: &HashSet<usize>,
+    load_cond: &[(Bool, bool)],
+    meets: &mut crate::structure::Meets,
 ) -> Option<u32> {
-    let (base_lo, off0) = strip_const_byte_offset(ir, addr_lo, inst_off);
+    let off0 = inst_off.max(0) as u32;
     let mut seen = HashSet::new();
-    let mut work = vec![(base_lo, off0)];
+    let mut work = vec![(addr_lo, off0)];
     while let Some((cur, off)) = work.pop() {
-        let cur = ir.strip_mov(cur);
-        if !seen.insert(cur) || seen.len() > 16 {
+        if !seen.insert((cur, off)) || seen.len() > 32 {
+            continue;
+        }
+        let (old_v, new_ok) = guarded_vgpr_split(ir, st, cur, load_cond, meets);
+        if let Some(ov) = old_v {
+            work.push((ov, off));
+        }
+        if !new_ok {
             continue;
         }
         if let Some(&site) = ir.def_inst.get(&cur) {
             let inst = ir.inst(site);
+            if let Some((next, k)) = peel_const_byte_offset_step(inst) {
+                work.push((next, off + k));
+            }
+            match (inst.name(), &inst.fields) {
+                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                    if let Some(s) = read_op(inst, &val.src[0]) {
+                        work.push((s, off));
+                    }
+                    continue;
+                }
+                ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                    if let Some(s) = read_op(inst, &src[0]) {
+                        work.push((s, off));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let pair = match (inst.name(), &inst.fields) {
                 ("v_add_co_u32" | "v_add_nc_u32", Fields::Valu(v)) if v.src.len() >= 2 => {
                     read_op(inst, &v.src[0]).zip(read_op(inst, &v.src[1]))
@@ -5271,11 +6109,17 @@ fn match_instance_addr(
             };
             if let Some((a, b)) = pair {
                 for (x, y) in [(a, b), (b, a)] {
-                    if match_node_byte_offset(ir, x, inst_ptrs) {
-                        let (tlas_cand, extra) = strip_const_byte_offset(ir, y, 0);
-                        if tlas.tlas_lo_vals.contains(&tlas_cand) {
-                            return Some(off + extra);
-                        }
+                    if match_node_byte_offset(ir, st, x, inst_ptrs, load_cond, meets)
+                        && let Some(extra) = match_tlas_base_with_off(
+                            ir,
+                            st,
+                            y,
+                            &tlas.tlas_lo_vals,
+                            load_cond,
+                            meets,
+                        )
+                    {
+                        return Some(off + extra);
                     }
                 }
             }
@@ -5283,8 +6127,7 @@ fn match_instance_addr(
             && site_blocks.contains(&pb)
         {
             for &arg in &ir.p.blocks[pb].phis[pi].args {
-                let (next, extra) = strip_const_byte_offset(ir, arg, 0);
-                work.push((next, off + extra));
+                work.push((arg, off));
             }
         }
     }
@@ -5303,28 +6146,59 @@ enum TriNodeOff {
 }
 
 /// Matches `addr = (blas_base << 8) + ((tri_ptr >> 3) << 6) + off` (or `(blas_base << 8) + off`).
+#[allow(clippy::too_many_arguments)]
 fn match_blas_tri_addr(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
     addr_lo: Value,
     _addr_hi: Value,
     inst_off: i16,
     blas_bases: &HashSet<Value>,
     tri_ptrs: &HashSet<Value>,
+    load_cond: &[(Bool, bool)],
+    meets: &mut crate::structure::Meets,
 ) -> Option<TriNodeOff> {
     if blas_bases.is_empty() {
         return None;
     }
-    let is_blas_shl8 = |x: Value| -> bool {
-        let x = ir.strip_mov(x);
-        let Some(&s) = ir.def_inst.get(&x) else { return false };
-        let si = ir.inst(s);
-        si.name() == "v_lshlrev_b64"
-            && matches!(&si.fields, Fields::Valu(sv) if sv.src.len() >= 2 && const_u32(&sv.src[0]) == Some(8))
-            && read_op_word(si, match &si.fields { Fields::Valu(sv) => &sv.src[1], _ => unreachable!() }, 0)
-                .is_some_and(|bv| blas_bases.contains(&bv) || blas_bases.contains(&ir.strip_mov(bv)))
+    let is_blas_shl8 = |start: Value, meets: &mut crate::structure::Meets| -> bool {
+        let mut seen = HashSet::new();
+        let mut work = vec![start];
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) || seen.len() > 16 {
+                continue;
+            }
+            let (ov, new_ok) = guarded_vgpr_split(ir, st, x, load_cond, meets);
+            if let Some(o) = ov {
+                work.push(o);
+            }
+            if !new_ok {
+                continue;
+            }
+            let Some(&s) = ir.def_inst.get(&x) else { continue };
+            let si = ir.inst(s);
+            if si.name() == "v_mov_b32"
+                && let Fields::Valu(mv) = &si.fields
+                && mv.src.len() == 1
+                && let Some(ms) = read_op(si, &mv.src[0])
+            {
+                work.push(ms);
+                continue;
+            }
+            if si.name() == "v_lshlrev_b64"
+                && let Fields::Valu(sv) = &si.fields
+                && sv.src.len() >= 2
+                && const_u32(&sv.src[0]) == Some(8)
+                && read_op_word(si, &sv.src[1], 0)
+                    .is_some_and(|bv| in_set_guarded(ir, st, bv, blas_bases, load_cond, meets))
+            {
+                return true;
+            }
+        }
+        false
     };
 
-    let is_tri_node_base = |v: Value| -> bool {
+    let is_tri_node_base = |v: Value, meets: &mut crate::structure::Meets| -> bool {
         let v = ir.strip_mov(v);
         let Some(&s) = ir.def_inst.get(&v) else { return false };
         let si = ir.inst(s);
@@ -5338,8 +6212,8 @@ fn match_blas_tri_addr(
         let (Some(sa), Some(sb)) = (read_op(si, &sv.src[0]), read_op(si, &sv.src[1])) else {
             return false;
         };
-        (is_blas_shl8(sa) && match_node_byte_offset(ir, sb, tri_ptrs))
-            || (is_blas_shl8(sb) && match_node_byte_offset(ir, sa, tri_ptrs))
+        (is_blas_shl8(sa, meets) && match_node_byte_offset(ir, st, sb, tri_ptrs, load_cond, meets))
+            || (is_blas_shl8(sb, meets) && match_node_byte_offset(ir, st, sa, tri_ptrs, load_cond, meets))
     };
 
     let is_mul12 = |v: Value| -> bool {
@@ -5350,56 +6224,80 @@ fn match_blas_tri_addr(
             && matches!(&si.fields, Fields::Valu(sv) if sv.src.len() >= 2 && (const_u32(&sv.src[0]) == Some(12) || const_u32(&sv.src[1]) == Some(12)))
     };
 
-    let (base_lo, off) = strip_const_byte_offset(ir, addr_lo, inst_off);
-    // Case 0: Direct BLAS header load `(blas_base << 8) + off` (e.g. offset 60).
-    if is_blas_shl8(base_lo) {
-        return Some(TriNodeOff::BlasHeader(off));
-    }
-
-    let site = *ir.def_inst.get(&base_lo)?;
-    let inst = ir.inst(site);
-    if !matches!(inst.name(), "v_add_co_u32" | "v_add_nc_u32") {
-        return None;
-    }
-    let Fields::Valu(v) = &inst.fields else {
-        return None;
-    };
-    if v.src.len() < 2 {
-        return None;
-    }
-    let a = read_op(inst, &v.src[0])?;
-    let b = read_op(inst, &v.src[1])?;
-
-    // Case C: `v_add_co_u32(v_mul_u32_u24(12, vtx_idx), tri_node_base)` (triangle vertex fetch).
-    if off == 0
-        && ((is_mul12(a) && is_tri_node_base(b)) || (is_mul12(b) && is_tri_node_base(a)))
-    {
-        return Some(TriNodeOff::VertexDynamic);
-    }
-
-    for (x, y) in [(a, b), (b, a)] {
-        if !is_blas_shl8(x) {
+    let mut seen = HashSet::new();
+    let mut work = vec![(addr_lo, inst_off.max(0) as u32)];
+    while let Some((base_lo, off)) = work.pop() {
+        if !seen.insert((base_lo, off)) || seen.len() > 24 {
             continue;
         }
-        // Case A: `y` is directly `((tri_ptr >> 3) << 6)` -> fixed byte offset `off`!
-        if match_node_byte_offset(ir, y, tri_ptrs) {
-            return Some(TriNodeOff::Fixed(off));
+        let (ov, new_ok) = guarded_vgpr_split(ir, st, base_lo, load_cond, meets);
+        if let Some(o) = ov {
+            work.push((o, off));
         }
-        // Case B: `y` is `v_add_co_u32(subtri_off, (tri_ptr >> 3) << 6)` where
-        //         `subtri_off` is `v_cndmask(52, v_lshl_add_u32(subtri, 2, 52), ...)` or `v_lshl_add_u32(subtri, 2, 52)`!
-        let y = ir.strip_mov(y);
-        if let Some(&ys) = ir.def_inst.get(&y) {
-            let yi = ir.inst(ys);
-            if matches!(yi.name(), "v_add_co_u32" | "v_add_nc_u32")
-                && let Fields::Valu(yv) = &yi.fields
-                && yv.src.len() >= 2
-                && let (Some(ya), Some(yb)) = (read_op(yi, &yv.src[0]), read_op(yi, &yv.src[1]))
-            {
-                for (p1, p2) in [(ya, yb), (yb, ya)] {
-                    if match_node_byte_offset(ir, p1, tri_ptrs)
-                        && is_prim_id_subtri_offset(ir, p2)
-                    {
-                        return Some(TriNodeOff::PrimIdDynamic);
+        if !new_ok {
+            continue;
+        }
+        // Case 0: Direct BLAS header load `(blas_base << 8) + off` (e.g. offset 60).
+        if is_blas_shl8(base_lo, meets) {
+            return Some(TriNodeOff::BlasHeader(off));
+        }
+
+        let Some(&site) = ir.def_inst.get(&base_lo) else { continue };
+        let inst = ir.inst(site);
+        if let Some((next, k)) = peel_const_byte_offset_step(inst) {
+            work.push((next, off + k));
+        }
+        if inst.name() == "v_mov_b32"
+            && let Fields::Valu(val) = &inst.fields
+            && val.src.len() == 1
+            && let Some(s) = read_op(inst, &val.src[0])
+        {
+            work.push((s, off));
+            continue;
+        }
+        if !matches!(inst.name(), "v_add_co_u32" | "v_add_nc_u32") {
+            continue;
+        }
+        let Fields::Valu(v) = &inst.fields else { continue };
+        if v.src.len() < 2 {
+            continue;
+        }
+        let (Some(a), Some(b)) = (read_op(inst, &v.src[0]), read_op(inst, &v.src[1])) else {
+            continue;
+        };
+
+        // Case C: `v_add_co_u32(v_mul_u32_u24(12, vtx_idx), tri_node_base)` (triangle vertex fetch).
+        if off == 0
+            && ((is_mul12(a) && is_tri_node_base(b, meets))
+                || (is_mul12(b) && is_tri_node_base(a, meets)))
+        {
+            return Some(TriNodeOff::VertexDynamic);
+        }
+
+        for (x, y) in [(a, b), (b, a)] {
+            if !is_blas_shl8(x, meets) {
+                continue;
+            }
+            // Case A: `y` is directly `((tri_ptr >> 3) << 6)` -> fixed byte offset `off`!
+            if match_node_byte_offset(ir, st, y, tri_ptrs, load_cond, meets) {
+                return Some(TriNodeOff::Fixed(off));
+            }
+            // Case B: `y` is `v_add_co_u32(subtri_off, (tri_ptr >> 3) << 6)` where
+            //         `subtri_off` is `v_cndmask(52, v_lshl_add_u32(subtri, 2, 52), ...)` or `v_lshl_add_u32(subtri, 2, 52)`!
+            let y = ir.strip_mov(y);
+            if let Some(&ys) = ir.def_inst.get(&y) {
+                let yi = ir.inst(ys);
+                if matches!(yi.name(), "v_add_co_u32" | "v_add_nc_u32")
+                    && let Fields::Valu(yv) = &yi.fields
+                    && yv.src.len() >= 2
+                    && let (Some(ya), Some(yb)) = (read_op(yi, &yv.src[0]), read_op(yi, &yv.src[1]))
+                {
+                    for (p1, p2) in [(ya, yb), (yb, ya)] {
+                        if match_node_byte_offset(ir, st, p1, tri_ptrs, load_cond, meets)
+                            && is_prim_id_subtri_offset(ir, p2)
+                        {
+                            return Some(TriNodeOff::PrimIdDynamic);
+                        }
                     }
                 }
             }
@@ -6375,95 +7273,76 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Emits a DXIL `RayQuery` attribute state getter in place of a
-    /// `global_load_dword*` reading an instance or BLAS triangle node.
-    pub(super) fn emit_rq_attr_load(&mut self, b: usize, i: usize) -> Result<(), Why> {
-        let al = self.rq.attr_loads[&(b, i)];
-        let inst = &self.x.p.blocks[b].insts[i];
-        let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } = inst.fields else {
-            return Err("attr load without vector dst");
-        };
-        let guard = self.guard(b, i)?;
-        let rq = *self
-            .rq_handles
-            .get(&al.query_idx)
-            .ok_or("RayQuery handle not yet allocated for attribute load")?;
+    /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` in `self.cur`,
+    /// returning the 1, 3, or 4 `i32` words to store into `dst..dst+N`.
+    fn emit_rq_attr_words(&mut self, rq: V, candidate: bool, kind: AttrKind) -> Vec<V> {
         let c = self.cur;
-        match al.kind {
+        match kind {
             AttrKind::InstanceId => {
-                let op = if al.candidate {
+                let op = if candidate {
                     rq_op::CANDIDATE_INSTANCE_ID
                 } else {
                     rq_op::COMMITTED_INSTANCE_ID
                 };
-                let v = self.s.ray_query_state_i32(c, rq, op);
-                self.write(inst, Reg::V(reg), v, guard);
+                vec![self.s.ray_query_state_i32(c, rq, op)]
             }
             AttrKind::InstanceContribution => {
-                let op = if al.candidate {
+                let op = if candidate {
                     rq_op::CANDIDATE_INSTANCE_CONTRIBUTION
                 } else {
                     rq_op::COMMITTED_INSTANCE_CONTRIBUTION
                 };
-                let v = self.s.ray_query_state_i32(c, rq, op);
-                self.write(inst, Reg::V(reg), v, guard);
+                vec![self.s.ray_query_state_i32(c, rq, op)]
             }
             AttrKind::InstanceIndex => {
-                let op = if al.candidate {
+                let op = if candidate {
                     rq_op::CANDIDATE_INSTANCE_INDEX
                 } else {
                     rq_op::COMMITTED_INSTANCE_INDEX
                 };
-                let v = self.s.ray_query_state_i32(c, rq, op);
-                self.write(inst, Reg::V(reg), v, guard);
+                vec![self.s.ray_query_state_i32(c, rq, op)]
             }
             AttrKind::GeometryIndexShl8 => {
-                let op = if al.candidate {
+                let op = if candidate {
                     rq_op::CANDIDATE_GEOMETRY_INDEX
                 } else {
                     rq_op::COMMITTED_GEOMETRY_INDEX
                 };
                 let g = self.s.ray_query_state_i32(c, rq, op);
                 let k8 = self.s.m.i32(8);
-                let shifted = self.s.m.bin(c, Bin::Shl, g, k8);
-                self.write(inst, Reg::V(reg), shifted, guard);
+                vec![self.s.m.bin(c, Bin::Shl, g, k8)]
             }
             AttrKind::PrimitiveIndex => {
-                let op = if al.candidate {
+                let op = if candidate {
                     rq_op::CANDIDATE_PRIMITIVE_INDEX
                 } else {
                     rq_op::COMMITTED_PRIMITIVE_INDEX
                 };
-                let v = self.s.ray_query_state_i32(c, rq, op);
-                self.write(inst, Reg::V(reg), v, guard);
+                vec![self.s.ray_query_state_i32(c, rq, op)]
             }
             AttrKind::ObjToWorldRow(row) => {
-                let op = if al.candidate {
+                let op = if candidate {
                     rq_op::CANDIDATE_OBJ_TO_WORLD_3X4
                 } else {
                     rq_op::COMMITTED_OBJ_TO_WORLD_3X4
                 };
-                for col in 0..4u8 {
-                    let f = self.s.ray_query_state_matrix_f32(c, rq, op, row, col);
-                    let bits = self.as_int(f);
-                    self.write(inst, Reg::V(reg + col), bits, guard);
-                }
+                (0..4u8)
+                    .map(|col| {
+                        let f = self.s.ray_query_state_matrix_f32(c, rq, op, row, col);
+                        self.as_int(f)
+                    })
+                    .collect()
             }
-            AttrKind::ConstU32(k) => {
-                let v = self.s.m.i32(k);
-                self.write(inst, Reg::V(reg), v, guard);
-            }
+            AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
             AttrKind::SynthTriVertex(0) => {
                 let z = self.s.m.i32(0);
-                for comp in 0..3u8 {
-                    self.write(inst, Reg::V(reg + comp), z, guard);
-                }
+                vec![z, z, z]
             }
             AttrKind::SynthTriVertex(idx) => {
                 // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
                 // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
                 // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
-                let (dir_op, ff_op) = if al.candidate {
+                let (dir_op, ff_op) = if candidate {
                     (rq_op::CANDIDATE_OBJECT_RAY_DIR, rq_op::CANDIDATE_TRIANGLE_FRONT_FACE)
                 } else {
                     (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
@@ -6514,9 +7393,132 @@ impl<'a> Lower<'a> {
                     let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
                     (b, y, z)
                 };
-                for (comp, f) in [(0u8, vx), (1u8, vy), (2u8, vz)] {
-                    let bits = self.as_int(f);
-                    self.write(inst, Reg::V(reg + comp), bits, guard);
+                vec![self.as_int(vx), self.as_int(vy), self.as_int(vz)]
+            }
+        }
+    }
+
+    /// Emits a DXIL `RayQuery` attribute state getter in place of a
+    /// `global_load_dword*` reading an instance or BLAS triangle node.
+    pub(super) fn emit_rq_attr_load(&mut self, b: usize, i: usize) -> Result<(), Why> {
+        let al = self.rq.attr_loads[&(b, i)];
+        let inst = &self.x.p.blocks[b].insts[i];
+        let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } = inst.fields else {
+            return Err("attr load without vector dst");
+        };
+        let guard = self.guard(b, i)?;
+
+        // Handle query-independent constant attributes directly without branching.
+        match al.kind {
+            AttrKind::ConstU32(k) => {
+                let v = self.s.m.i32(k);
+                self.write(inst, Reg::V(reg), v, guard);
+                return Ok(());
+            }
+            AttrKind::SynthTriVertex(0) => {
+                let z = self.s.m.i32(0);
+                for comp in 0..3u8 {
+                    self.write(inst, Reg::V(reg + comp), z, guard);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        match al.source {
+            AttrSource::Single(qidx) => {
+                let rq = *self
+                    .rq_handles
+                    .get(&qidx)
+                    .ok_or("RayQuery handle not yet allocated for attribute load")?;
+                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                for (comp, w) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + comp as u8), w, guard);
+                }
+            }
+            AttrSource::Merged(midx) => {
+                let sel_phi = *self
+                    .rq_merge_phis
+                    .get(&midx)
+                    .ok_or("RayQuery merge selector PHI not yet created")?;
+                let queries = self.rq.merged_queries[midx].queries.clone();
+                let has_none = self.rq.merged_queries[midx]
+                    .pred_query
+                    .iter()
+                    .any(|x| x.is_none());
+                let word_count = match al.kind {
+                    AttrKind::ObjToWorldRow(_) => 4,
+                    AttrKind::SynthTriVertex(_) => 3,
+                    _ => 1,
+                };
+                let zero = self.s.m.i32(0);
+                let join_blk = self.s.m.new_block();
+                let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::new(); word_count];
+
+                // Guard the query-handle dispatch so inactive lanes never call
+                // `Committed*()` on a `RayQuery` handle that wasn't traced.
+                if let Some(g) = guard {
+                    let pre_blk = self.cur;
+                    let dispatch_blk = self.s.m.new_block();
+                    self.s
+                        .m
+                        .terminate(pre_blk, Term::CondBr(g, dispatch_blk, join_blk));
+                    for inc in &mut incoming {
+                        inc.push((zero, pre_blk));
+                    }
+                    self.cur = dispatch_blk;
+                }
+
+                for (pos, &qidx) in queries.iter().enumerate() {
+                    let rq = *self
+                        .rq_handles
+                        .get(&qidx)
+                        .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
+                    let is_last = pos + 1 == queries.len() && !has_none;
+                    if is_last {
+                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let end_blk = self.cur;
+                        self.s.m.terminate(end_blk, Term::Br(join_blk));
+                        for (c, w) in words.into_iter().enumerate() {
+                            incoming[c].push((w, end_blk));
+                        }
+                    } else {
+                        let cur_blk = self.cur;
+                        let hit_blk = self.s.m.new_block();
+                        let next_blk = self.s.m.new_block();
+                        let tag = self.s.m.i32(qidx as u32);
+                        let eq = self.s.m.cmp(cur_blk, pred::EQ, sel_phi, tag);
+                        self.s
+                            .m
+                            .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
+                        self.cur = hit_blk;
+                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let end_blk = self.cur;
+                        self.s.m.terminate(end_blk, Term::Br(join_blk));
+                        for (c, w) in words.into_iter().enumerate() {
+                            incoming[c].push((w, end_blk));
+                        }
+                        self.cur = next_blk;
+                    }
+                }
+                if has_none {
+                    let end_blk = self.cur;
+                    self.s.m.terminate(end_blk, Term::Br(join_blk));
+                    for inc in &mut incoming {
+                        inc.push((zero, end_blk));
+                    }
+                }
+
+                self.cur = join_blk;
+                // Emit ALL PHIs at the top of `join_blk` before any `select` from `self.write`.
+                let mut phis = Vec::with_capacity(word_count);
+                for inc in incoming {
+                    let phi = self.s.m.phi(join_blk, self.s.t.i32);
+                    self.s.m.set_phi(phi, inc);
+                    phis.push(phi);
+                }
+                for (comp, phi) in phis.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + comp as u8), phi, guard);
                 }
             }
         }
@@ -6628,6 +7630,18 @@ mod tests {
                     let lifted = !hs.tlas_srvs.is_empty();
                     if lifted {
                         lifted_shaders += 1;
+                        let expect_zero_mem = name.starts_with("CS_ScreenProbes_TraceRays")
+                            || name.starts_with("CS_Primary_GatherVBuffer")
+                            || name.starts_with("CS_IrradianceCache_GatherVBuffer")
+                            || name.starts_with("CS_IrradianceCache_ShadowTrace")
+                            || name.starts_with("CS_GatherAlphaVBuffer")
+                            || name.starts_with("CS_PPR_Raytrace")
+                            || name.starts_with("CS_RaytraceVBuffer")
+                            || name.starts_with("CS_RaytraceShadows");
+                        assert!(
+                            !expect_zero_mem || !has_mem,
+                            "lifted shader {hex} {name} still references SLOT_MEMORY (un-lifted BVH attr load)"
+                        );
                     }
                     eprintln!(
                         "OK   {hex} {name:64} wave64={} bvh64={n64} bvh32={n32} lifted={lifted} tlas={:?} slot_mem={has_mem} dxil={}B",

@@ -532,7 +532,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     // ... and the lowering names the block, around which that branch is the one to widen
     let needs = lower::take_needs();
     let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::branches_around(&st, &needs), Some(vec![branch]));
+    assert_eq!(lower::branches_around(&p, &st, &[], &needs), Some(vec![branch]));
     // (taken, past the body, when every lane's bit is clear)
     assert_eq!(st.wave_any[branch], Some(false));
     // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
@@ -686,7 +686,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
         per_lane.err()
     );
     let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::branches_around(&st, &lower::take_needs()), Some(vec![branch]));
+    assert_eq!(lower::branches_around(&p, &st, &[], &lower::take_needs()), Some(vec![branch]));
     let shader = lowered(&native, &p, &HashSet::from([branch])).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -816,4 +816,213 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
         eprintln!("the old rounding on this device: {written} of 64 dwords written");
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
+}
+
+/// Guarded pure-VALU chain from wave-uniform inputs fed into `v_readfirstlane_b32` inside
+/// a divergent region (as in GTA 6's RT material shader-binning prefix-sum `8dd8d739047fe557`):
+/// lowers with exact wave64->wave32 half-wave exchange (zero `APPROXIMATE` fallback) and
+/// produces bit-exact lane-63 cross-half broadcast + uniform scalar result on RTX.
+#[test]
+fn guarded_uniform_firstlane_in_divergent_branch_lowers_exact_and_runs_on_wave32() {
+    // 1. Cross-half `v_readlane_b32 s6, v0, 63` (enables exact half-wave LDS exchange).
+    // 2. Divergent branch on `v0 < s0` via `s_cbranch_vccnz` (`all_lanes == false` in body),
+    //    with `v_cmpx_ge_u32 exec, v0, s2` guarding a uniform VALU chain `v3 = s1 + s1`
+    //    -> `v_readfirstlane_b32 s7, v3` -> `s7 += s6` -> guarded `uav[v0] = s7 + v0`.
+    let words = [
+        // v_readlane_b32 s6, v0, 63 (VOP3: op=0x360, dst=s6, src0=v0(256), src1=63(191))
+        (0xD5u32 << 24) | (0x360u32 << 16) | 6,
+        256 | (191u32 << 9),
+        // v_cmp_gt_u32 vcc, s0, v0 (VOPC: op=0xCC, src0=s0(0), vsrc1=v0(0))
+        0x7D98_0000, // v_cmp_lt_u32 vcc, s0, v0? Check: op=0xCC => (0x7D<<24)|(0xCC<<17) = 0x7D98_0000 (v_cmp_gt_u32 vcc, s0, v0: s0 > v0)
+        // Wait: 0x7D88_0000 is used at line 27 for `v_cmp_gt_u32 vcc, s0, v0`!
+        // Use 0x7D88_0000 (`s0 > v0`, i.e., `v0 < s0`), then `s_cbranch_vccnz` skips when `v0 < s0`!
+        // Actually let's check: if `s0 == 0`, NO lane has `v0 < 0` so all 64 lanes run body.
+        // If `s0 == 40`, lanes 0..39 skip and lanes 40..63 run body!
+        0xBF87_000B, // s_cbranch_vccnz +11 dwords (to s_endpgm)
+        // Guarded region inside divergent branch (`v0 >= s2`):
+        0x7DB6_0002, // v_cmpx_le_u32 exec, s2, v0 (op=0xDB? Let's use s_and_saveexec after v_cmp_le_u32)
+    ];
+    let _ = words;
+    // Build with verified encodings (same VOPC/VOP2/VOP1/SOP2 encodings used above):
+    let body = [
+        // 0: v_readlane_b32 s6, v0, 63
+        (0xD5u32 << 24) | (0x360u32 << 16) | 6,
+        256 | (191u32 << 9),
+        // 2: v_cmp_gt_u32 vcc, s0, v0 (true for lanes with v0 < s0)
+        0x7D88_0000,
+        // 3: s_cbranch_vccnz +11 dwords -> jumps to s_endpgm (15 dwords total in body, 3+1+11=15)
+        0xBF87_000B,
+        // 4: v_cmp_le_u32 vcc, s2, v0 (true for lanes with v0 >= s2; VOPC op=0xC3 -> 0x7D86_0002)
+        0x7D86_0002,
+        // 5: s_and_saveexec_b64 s[12:13], vcc
+        0xBE8C_246A,
+        // 6: v_mov_b32 v3, s1 (guarded uniform VALU #1)
+        0x7E06_0201,
+        // 7: v_add_nc_u32 v3, s1, v3 (guarded uniform VALU #2 -> 2 * s1)
+        0x4A06_0601,
+        // 8: v_readfirstlane_b32 s7, v3 (guarded uniform firstlane!)
+        0x7E0E_0503,
+        // 9: s_add_u32 s7, s7, s6 (pure SOP: 2*s1 + lane63)
+        0x8007_0607,
+        // 10: v_add_nc_u32 v4, s7, v0 (guarded VALU consumer: 2*s1 + lane63 + v0)
+        0x4A08_0007,
+        // 11: v_lshlrev_b32 v5, 2, v0 (byte offset = 4 * v0)
+        0x340A_0082,
+        // 12..13: buffer_store_dword v4, v5, s[8:11], 0 offen
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 4 << 8 | 5,
+        // 14: s_mov_b64 exec, s[12:13]
+        0xBEFE_040C,
+    ];
+    let native = native(&body);
+    let decoded = crate::gfx10::decode(&native.code).expect("decode");
+    assert!(
+        decoded.iter().any(|i| i.name() == Some("v_readfirstlane_b32")),
+        "expected v_readfirstlane_b32 in synthetic test"
+    );
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new())
+        .expect("guarded uniform v_readfirstlane_b32 inside divergent branch must lower exact");
+    assert!(!shader.dxil.is_empty());
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    for (s0, s1, s2) in [(0u32, 17u32, 0u32), (0, 17, 40), (20, 13, 35)] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+        ud[0] = s0;
+        ud[1] = s1;
+        ud[2] = s2;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        for lane in 0u32..64 {
+            let expected = if lane >= s0 && lane >= s2 {
+                2 * s1 + 63 + lane
+            } else {
+                0
+            };
+            assert_eq!(
+                out[0][lane as usize], expected,
+                "s0={s0} s1={s1} s2={s2} lane={lane}"
+            );
+        }
+    }
+    eprintln!("ran on the hardware device: guarded uniform firstlane + lane-63 broadcast exact on wave32");
+}
+
+/// Scalar-only floating-point compare (`v_cmp_le_f32 s[2:3], s0, 0`) followed by
+/// `s_and_b64 vcc, exec, s[2:3]; s_cbranch_vccnz` is wave-uniform: blocks behind it stay
+/// all-lane so wave64->wave32 half-wave exchange succeeds without `APPROXIMATE` fallback.
+#[test]
+fn scalar_only_fp_compare_keeps_all_lanes_for_wave64_exchange() {
+    let body = [
+        // 0..1: v_cmp_le_f32 s[2:3], s0, 0 (VOP3 VOPC: op=0x003, dst=s2, src0=s0(0), src1=0(128))
+        (0xD4u32 << 24) | (0x003u32 << 16) | 2,
+        0 | (128u32 << 9),
+        // 2: s_and_b64 vcc, exec, s[2:3] (SOP2 op=0x0F: sdst=vcc(106), ssrc0=exec(126), ssrc1=s2(2))
+        0x87EA_027E,
+        // 3: s_cbranch_vccnz +6 dwords -> jumps to s_endpgm
+        0xBF87_0006,
+        // 4: v_mov_b32 v2, v0 (keeps v0 live as thread id rather than unspill scratch)
+        0x7E04_0300,
+        // 5..6: v_readlane_b32 s6, v2, 63 (requires all-lane half-wave exchange!)
+        (0xD5u32 << 24) | (0x360u32 << 16) | 6,
+        258 | (191u32 << 9),
+        // 7: v_mov_b32 v1, s6
+        0x7E02_0206,
+        // 8..9: buffer_store_dword v1, off, s[8:11], 0
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 1 << 8,
+    ];
+    let native = native(&body);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new())
+        .expect("scalar-only v_cmp_le_f32 branch must keep all-lane wave64 exchange");
+    assert!(!shader.dxil.is_empty());
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (s0, expected) in [(1.0f32.to_bits(), 63u32), ((-1.0f32).to_bits(), 0u32)] {
+        let Some(got) = on_the_card(&shader, [s0, 0]) else { return };
+        assert_eq!(got, expected, "s0={s0:#x}");
+    }
+    eprintln!("ran on the hardware device: scalar-only v_cmp_le_f32 preserves all-lane exchange");
+}
+
+/// Real GTA 6 RT material shader-binning prefix-sum & indirect-arg builder (`8dd8d739047fe557`):
+/// must translate on a 32-lane host WITHOUT `APPROXIMATE` fallback (`VICTORY_WAVE_LOCAL=idiom`),
+/// validate with `dxil.dll`, and compile a compute PSO on RTX.
+#[test]
+fn cached_gta6_rt_shader_binning_prefix_sum_lowers_exact_wave32() {
+    let path = if cfg!(windows) {
+        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
+    } else {
+        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    };
+    let Ok(buf) = std::fs::read(path) else {
+        eprintln!("no cached known-shaders.bin at {path}; skipped");
+        return;
+    };
+    let target: [u8; 8] = [0x8d, 0xd8, 0xd7, 0x39, 0x04, 0x7f, 0xe5, 0x57];
+    let mut pos = 0usize;
+    let mut found = None;
+    while pos + 37 <= buf.len() {
+        let stage = buf[pos];
+        let hash = &buf[pos + 1..pos + 33];
+        let len = u32::from_le_bytes(buf[pos + 33..pos + 37].try_into().unwrap()) as usize;
+        pos += 37;
+        if pos + len > buf.len() {
+            break;
+        }
+        if stage == 5 && hash[..8] == target {
+            found = Some(&buf[pos..pos + len]);
+            break;
+        }
+        pos += len;
+    }
+    let Some(cont) = found else {
+        eprintln!("8dd8d739047fe557 not in known-shaders.bin; skipped");
+        return;
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_local = std::env::var_os("VICTORY_WAVE_LOCAL");
+    // SAFETY: protected by ONE_AT_A_TIME lock.
+    unsafe { std::env::set_var("VICTORY_WAVE_LOCAL", "idiom") };
+    let translated = super::translate(cont);
+    unsafe {
+        match prev_local {
+            Some(v) => std::env::set_var("VICTORY_WAVE_LOCAL", v),
+            None => std::env::remove_var("VICTORY_WAVE_LOCAL"),
+        }
+    }
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    let shader = translated.expect(
+        "8dd8d739047fe557 must lower exact on wave32 without APPROXIMATE fallback",
+    );
+    assert!(!shader.dxil.is_empty());
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed for 8dd8d739047fe557");
+    }
+    if let Ok(host) = Host::new(false) {
+        host.compute_pipeline(&shader)
+            .expect("RTX compute PSO creation failed for 8dd8d739047fe557");
+        eprintln!("validated & created RTX compute PSO for exact wave32 8dd8d739047fe557 ({} B)", shader.dxil.len());
+    }
 }
