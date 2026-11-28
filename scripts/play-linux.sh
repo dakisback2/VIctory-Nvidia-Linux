@@ -14,6 +14,7 @@
 #   --diag          the diagnostics build (scripts/build-linux.sh --diag)
 #   --safe          without the newest, faster ways (scripts/play.ps1 -Safe)
 #   --ray-tracing   the title's ray-traced indirect light
+#   --hw-rt         hardware DXR 1.1 RT-core raytracing (VICTORY_HW_RT=1, VICTORY_AMBIENT=0)
 #   --bench <route> a scripted run: keys from scripts/bench/<route>.keys, stopped when it ends
 #   --skip-intro    press through the boot screens and logos (meeyao's timings, same
 #                   game build): Enter/A at 12-50 s, so the run reaches the load sooner
@@ -69,6 +70,9 @@ while (( $# )); do
     --diag) profile=diag ;;
     --safe) safe=1 ;;
     --ray-tracing) export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-1}" ;;
+    --hw-rt)
+      export VICTORY_HW_RT="${VICTORY_HW_RT:-1}"
+      export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0}" ;;
     --bench) shift; bench="${1:?--bench needs a route name}" ;;
     --proton-log) proton_log=1 ;;
     --new-game) new_game=1 ;;

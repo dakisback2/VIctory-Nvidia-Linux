@@ -124,7 +124,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -214,6 +214,19 @@ pub fn group_sync() -> u8 {
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+}
+
+/// Whether hardware RT-core raytracing is enabled (`VICTORY_HW_RT=1`): lifts
+/// GFX10 BVH traversal loops into SM 6.6 DXIL `RayQuery` instructions backed
+/// by native host DXR 1.1 acceleration structures. Part of the translation,
+/// so the shader cache keys on it (`switch_values`).
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -403,6 +416,13 @@ pub struct HostShader {
     /// descriptor picked at run time keeps the float path (its slot, and so
     /// its format, is known only then).
     pub half_views: Vec<(u8, u32)>,
+    /// Root `RaytracingAccelerationStructure` SRVs bound by hardware-RT
+    /// `RayQuery` lifting: `(tlas_root_slot, table_root_slot, table_dword)`.
+    /// Each `tlas_root_slot` is in `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also
+    /// listed in [`HostShader::root_srvs`]) and the host binds the native DXR
+    /// TLAS GPU VA corresponding to the console TLAS address stored in the
+    /// descriptor table entry `(table_root_slot, table_dword)`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
 }
 
 impl HostShader {
@@ -970,6 +990,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        tlas_srvs: l.tlas_srvs,
     };
     Ok((shader, wave_size))
 }
@@ -1753,6 +1774,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            tlas_srvs: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1766,6 +1788,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                tlas_srvs: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2376,6 +2399,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: l.half_views,
+            tlas_srvs: l.tlas_srvs,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2530,6 +2554,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                tlas_srvs: l.tlas_srvs,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -2938,6 +2963,7 @@ mod barycentric_tests {
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
             half_views: Vec::new(),
+            tlas_srvs: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

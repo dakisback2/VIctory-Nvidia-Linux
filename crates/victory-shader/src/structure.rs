@@ -788,7 +788,7 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
-        let guards = blocks
+        let guards: Vec<Vec<Option<Bool>>> = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| {
@@ -818,7 +818,7 @@ impl<'a> Lanes<'a> {
                     .collect()
             })
             .collect();
-        let exits = blocks
+        let exits: Vec<LaneExit> = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| match block.exit {
@@ -849,6 +849,7 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        self.prune_data_masks(&guards, &exits, cond, &mut phi_masks);
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
@@ -873,6 +874,272 @@ impl<'a> Lanes<'a> {
             guards,
             reach: cond.to_vec(),
         })
+    }
+
+    /// Drops entries from `self.masks` that are never consumed as lane masks
+    /// and are tainted by ordinary runtime scalar data (e.g. a recycled SGPR
+    /// phi joining a buffer load on one path with a dead lane mask on a skipped
+    /// path, followed by scalar bitfield packing `s_and_b32` / `s_or_b32`).
+    /// Leaving those in `self.masks` prevents lowering them as ordinary scalar
+    /// arithmetic and would fail (or corrupt data) if read as integers.
+    fn prune_data_masks(
+        &mut self,
+        guards: &[Vec<Option<Bool>>],
+        exits: &[LaneExit],
+        cond: &[Bool],
+        phi_masks: &mut HashMap<Value, Vec<Bool>>,
+    ) {
+        let mask_by_lo: Map<Value, Key> = self.masks.keys().map(|&k| (k.0, k)).collect();
+        if mask_by_lo.is_empty() {
+            return;
+        }
+        // Values in `self.other` that are lane-mask constants (0, -1, or a literal
+        // bitmask `Atom::Constant`): these are not treated as runtime scalar data.
+        let mut const_other: HashSet<Value> = HashSet::new();
+        for (&(lo, _), &m) in &self.other {
+            let is_const = m == Bool::FALSE
+                || m == Bool::TRUE
+                || matches!(self.b.node(m), Some((Atom::Constant(_), _, _)));
+            if is_const {
+                const_other.insert(lo);
+            }
+        }
+        let is_pure_data = |v: Value| !mask_by_lo.contains_key(&v) && !const_other.contains(&v);
+
+        // Collect all SCC values that are actually read anywhere in the program.
+        let mut read_sccs: HashSet<Value> = HashSet::new();
+        for block in &self.p.blocks {
+            for phi in &block.phis {
+                if phi.reg == Reg::Scc {
+                    read_sccs.extend(phi.args.iter().copied());
+                }
+            }
+            for inst in &block.insts {
+                if let Some(scc) = inst.read(Reg::Scc) {
+                    read_sccs.insert(scc);
+                }
+            }
+        }
+
+        // Seed `mask_roots` with every mask value directly consumed as a lane mask
+        // or referenced by any structured control-flow / guard / SCC BDD.
+        let mut mask_roots: HashSet<Value> = HashSet::new();
+        let seed_bdd = |b: Bool, roots: &mut HashSet<Value>| {
+            for atom in self.b.support(b) {
+                let id = match atom {
+                    Atom::Phi(id) | Atom::Lane(id) | Atom::Opaque(id) | Atom::Quad(id) => id,
+                    Atom::Uniform(_) | Atom::Constant(_) => continue,
+                };
+                if mask_by_lo.contains_key(&id) {
+                    roots.insert(id);
+                }
+            }
+        };
+        for g in guards.iter().flatten().flatten() {
+            seed_bdd(*g, &mut mask_roots);
+        }
+        for ex in exits {
+            if let LaneExit::Branch { when, .. } = *ex {
+                seed_bdd(when, &mut mask_roots);
+            }
+        }
+        for &c in cond {
+            seed_bdd(c, &mut mask_roots);
+        }
+        for (&scc, &m) in &self.scc_lane {
+            if read_sccs.contains(&scc) {
+                seed_bdd(m, &mut mask_roots);
+            }
+        }
+        for block in &self.p.blocks {
+            for inst in &block.insts {
+                let name = inst.name();
+                match &inst.fields {
+                    Fields::Sop { dst, src, .. } => {
+                        let touches_exec = inst.write(Reg::S(EXEC)).is_some()
+                            || inst.read(Reg::S(EXEC)).is_some();
+                        if touches_exec {
+                            for &(_, rv) in &inst.reads {
+                                if mask_by_lo.contains_key(&rv) {
+                                    mask_roots.insert(rv);
+                                }
+                            }
+                        }
+                        let scc_used = inst
+                            .write(Reg::Scc)
+                            .is_some_and(|s| self.scc_lane.contains_key(&s) && read_sccs.contains(&s));
+                        if scc_used {
+                            if let Some(Operand::Scalar { code, .. }) = dst
+                                && let Some(v) = inst.write(Reg::S(*code))
+                                && mask_by_lo.contains_key(&v)
+                            {
+                                mask_roots.insert(v);
+                            }
+                            for s in src {
+                                if let Operand::Scalar { code, .. } = *s
+                                    && code != NULL
+                                    && let Some(rv) = inst.read(Reg::S(code))
+                                    && mask_by_lo.contains_key(&rv)
+                                {
+                                    mask_roots.insert(rv);
+                                }
+                            }
+                        }
+                        if name.starts_with("s_bcnt1_i32_b")
+                            || name.starts_with("s_ff1_i32_b")
+                            || name.starts_with("s_flbit_i32_b")
+                        {
+                            for s in src {
+                                if let Operand::Scalar { code, .. } = *s
+                                    && code != NULL
+                                    && let Some(rv) = inst.read(Reg::S(code))
+                                    && mask_by_lo.contains_key(&rv)
+                                {
+                                    mask_roots.insert(rv);
+                                }
+                            }
+                        }
+                    }
+                    Fields::Sopp { .. } => {
+                        if matches!(name, "s_cbranch_vccz" | "s_cbranch_vccnz")
+                            && let Some(rv) = inst.read(Reg::S(VCC))
+                            && mask_by_lo.contains_key(&rv)
+                        {
+                            mask_roots.insert(rv);
+                        }
+                    }
+                    Fields::Valu(v) => {
+                        if (name == "v_cndmask_b32" || name.contains("_co_ci_"))
+                            && let Some(&Operand::Scalar { code, .. }) = v.src.get(2)
+                            && code != NULL
+                            && let Some(rv) = inst.read(Reg::S(code))
+                            && mask_by_lo.contains_key(&rv)
+                        {
+                            mask_roots.insert(rv);
+                        }
+                        if matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64")
+                            && let Some(rv) = inst.read(Reg::S(VCC))
+                            && mask_by_lo.contains_key(&rv)
+                        {
+                            mask_roots.insert(rv);
+                        }
+                        if matches!(name, "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32")
+                            && let Some(&Operand::Scalar { code, .. }) = v.src.first()
+                            && code != NULL
+                            && let Some(rv) = inst.read(Reg::S(code))
+                            && mask_by_lo.contains_key(&rv)
+                        {
+                            mask_roots.insert(rv);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Backward-close `mask_roots` through `self.masks` producers.
+        let mut work: Vec<Value> = mask_roots.iter().copied().collect();
+        while let Some(v) = work.pop() {
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                for &a in &self.p.blocks[b].phis[i].args {
+                    if mask_by_lo.contains_key(&a) && mask_roots.insert(a) {
+                        work.push(a);
+                    }
+                }
+                if let Some(ms) = phi_masks.get(&v) {
+                    for &m in ms {
+                        for atom in self.b.support(m) {
+                            let id = match atom {
+                                Atom::Phi(id)
+                                | Atom::Lane(id)
+                                | Atom::Opaque(id)
+                                | Atom::Quad(id) => id,
+                                Atom::Uniform(_) | Atom::Constant(_) => continue,
+                            };
+                            if mask_by_lo.contains_key(&id) && mask_roots.insert(id) {
+                                work.push(id);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(&(b, i)) = self.defs.get(&v)
+                && matches!(self.p.blocks[b].insts[i].fields, Fields::Sop { .. })
+            {
+                for &(_, rv) in &self.p.blocks[b].insts[i].reads {
+                    if mask_by_lo.contains_key(&rv) && mask_roots.insert(rv) {
+                        work.push(rv);
+                    }
+                }
+            }
+        }
+
+        // Forward-propagate runtime scalar data taint through unused mask PHIs and
+        // non-EXEC SOPs.
+        let mut data_tainted: HashSet<Value> = HashSet::new();
+        loop {
+            let mut changed = false;
+            for &lo in mask_by_lo.keys() {
+                if mask_roots.contains(&lo) || data_tainted.contains(&lo) {
+                    continue;
+                }
+                if let Some(&(b, i)) = self.phis.get(&lo) {
+                    let phi = &self.p.blocks[b].phis[i];
+                    if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                        continue;
+                    }
+                    if phi
+                        .args
+                        .iter()
+                        .any(|&a| is_pure_data(a) || data_tainted.contains(&a))
+                    {
+                        data_tainted.insert(lo);
+                        changed = true;
+                    }
+                } else if let Some(&(b, i)) = self.defs.get(&lo) {
+                    let inst = &self.p.blocks[b].insts[i];
+                    if inst.write(Reg::S(EXEC)).is_some() || inst.read(Reg::S(EXEC)).is_some() {
+                        continue;
+                    }
+                    let Fields::Sop { src, .. } = &inst.fields else {
+                        continue;
+                    };
+                    let mut has_tainted = false;
+                    let mut has_real_mask = false;
+                    for s in src {
+                        if let Operand::Scalar { code, .. } = *s
+                            && code != NULL
+                            && let Some(rv) = inst.read(Reg::S(code))
+                        {
+                            if data_tainted.contains(&rv) {
+                                has_tainted = true;
+                            } else if mask_by_lo.contains_key(&rv) {
+                                has_real_mask = true;
+                            }
+                        }
+                    }
+                    if has_tainted && !has_real_mask {
+                        data_tainted.insert(lo);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        if !data_tainted.is_empty() {
+            self.masks.retain(|k, _| !data_tainted.contains(&k.0));
+            self.active.retain(|lo| !data_tainted.contains(lo));
+            phi_masks.retain(|id, _| !data_tainted.contains(id));
+            for &lo in &data_tainted {
+                if let Some(&(b, i)) = self.defs.get(&lo)
+                    && let Some(scc) = self.p.blocks[b].insts[i].write(Reg::Scc)
+                {
+                    self.scc_lane.remove(&scc);
+                }
+            }
+        }
     }
 
     fn key(&self, value: impl Fn(Reg) -> Option<Value>, code: u8) -> Option<Key> {
@@ -1885,6 +2152,59 @@ mod tests {
                 .iter()
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
+        );
+    }
+
+    #[test]
+    fn data_tainted_unused_mask_phi_is_pruned() {
+        // One arm writes a lane mask into s4 (`s_and_b32 s4, s2, exec_lo`), the
+        // other arm loads/computes ordinary scalar integer data into s4 (`s_add_u32`).
+        // After the join, s4 is only masked as a 21-bit integer bitfield and ORed with
+        // ordinary data (`s_and_b32 s5, s4, 0x001fffff`; `s_or_b32 s6, s7, s5`) and
+        // compared as data in `v_cmp_ne_u32` — never consumed as a lane mask.
+        // `prune_data_masks` must drop s4_phi, s5, and s6 from `s.masks` while keeping
+        // the genuine mask produced inside the arm and the `v_cmp_ne_u32` result.
+        let p = build(
+            &[
+                0xBF06_8000, // 0:  s_cmp_eq_u32 s0, 0
+                0xBF85_0002, // 4:  s_cbranch_scc1 -> 16
+                0x8704_7E02, // 8:  s_and_b32 s4, s2, exec_lo   (mask arm)
+                0xBF82_0001, // 12: s_branch -> 20
+                0x8004_0301, // 16: s_add_u32 s4, s1, s3        (data arm)
+                0x8705_FF04, // 20: s_and_b32 s5, s4, lit(0x001fffff)
+                0x001F_FFFF,
+                0x8806_0507, // 28: s_or_b32 s6, s7, s5
+                0x7D8A_0006, // 32: v_cmp_ne_u32 vcc_lo, s6, v0
+                0xBF87_0000, // 36: s_cbranch_vccnz -> 40
+                S_ENDPGM,    // 40: s_endpgm
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        let and_mask = p.blocks[1].insts[0].write(Reg::S(4)).unwrap();
+        let join_phi = p.blocks[3]
+            .phis
+            .iter()
+            .find(|phi| phi.reg == Reg::S(4))
+            .expect("join phi for s4")
+            .value;
+        let bitfield_and = p.blocks[3].insts[0].write(Reg::S(5)).unwrap();
+        let bitfield_or = p.blocks[3].insts[1].write(Reg::S(6)).unwrap();
+        let cmp_vcc = p.blocks[3].insts[2].write(Reg::S(VCC)).unwrap();
+
+        assert!(s.masks.contains_key(&and_mask), "genuine EXEC mask stays");
+        assert!(s.masks.contains_key(&cmp_vcc), "genuine v_cmp mask stays");
+        assert!(
+            !s.masks.contains_key(&join_phi),
+            "data-tainted unused phi must be pruned from masks"
+        );
+        assert!(
+            !s.masks.contains_key(&bitfield_and),
+            "bitfield s_and_b32 must be pruned from masks"
+        );
+        assert!(
+            !s.masks.contains_key(&bitfield_or),
+            "bitfield s_or_b32 must be pruned from masks"
         );
     }
 }

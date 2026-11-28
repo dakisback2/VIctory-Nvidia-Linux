@@ -85,6 +85,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
         half_views: lowered.half_views,
+        tlas_srvs: lowered.tlas_srvs,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -379,6 +380,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             .collect();
         let shader = HostShader {
             half_views: lowered.half_views,
+            tlas_srvs: lowered.tlas_srvs,
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,

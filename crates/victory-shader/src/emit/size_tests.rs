@@ -65,6 +65,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
     })?;
     let shader = HostShader {
         half_views: lowered.half_views,
+        tlas_srvs: lowered.tlas_srvs,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

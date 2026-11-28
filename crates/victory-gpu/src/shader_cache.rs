@@ -75,6 +75,7 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_HW_RT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -276,6 +277,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    word(&mut out, s.tlas_srvs.len() as u32);
+    for &(tlas_slot, table_slot, dword) in &s.tlas_srvs {
+        word(&mut out, u32::from(tlas_slot));
+        word(&mut out, u32::from(table_slot));
+        word(&mut out, dword);
+    }
     out
 }
 
@@ -349,6 +356,15 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut tlas_srvs = Vec::with_capacity(n.min(16));
+    for _ in 0..n {
+        tlas_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+        ));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -360,6 +376,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         half_views,
+        tlas_srvs,
     })
 }
 
@@ -395,6 +412,7 @@ mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            tlas_srvs: vec![(240, 1, 16)],
         }
     }
 

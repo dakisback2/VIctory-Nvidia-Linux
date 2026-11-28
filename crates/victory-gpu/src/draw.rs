@@ -1455,6 +1455,13 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// Called after a mid-list internal compute pass (such as hardware RT
+    /// instance remapping) overwrote the host compute root signature and PSO.
+    pub(crate) fn clobber_compute(&mut self) {
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -1781,6 +1788,39 @@ impl State {
                                 }
                             },
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE
+                            ..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // Ours: a hardware-RT RayQuery TLAS SRV mapped from the
+                        // title's descriptor table entry holding the console
+                        // TLAS GPU VA.
+                        let console_va = t
+                            .host
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map(|&(_, table_slot, table_dword)| {
+                                self.view_address(compute, table_slot, table_dword)
+                            })
+                            .unwrap_or(0);
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu != 0 {
+                            // SAFETY: an open list; `tlas_gpu_va` keeps the
+                            // host acceleration structure resource alive on `list`.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            }
+                        } else {
+                            once!(slot, "a hardware-RT shader requested a TLAS without an active DXR manager");
                         }
                         continue;
                     }

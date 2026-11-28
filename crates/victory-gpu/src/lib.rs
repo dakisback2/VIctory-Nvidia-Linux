@@ -40,6 +40,8 @@ mod book;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+pub mod hwrt;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

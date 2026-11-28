@@ -173,6 +173,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 
     let shader = HostShader {
         half_views: lowered.half_views,
+        tlas_srvs: lowered.tlas_srvs,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1959,6 +1960,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 
     let shader = HostShader {
         half_views: lowered.half_views,
+        tlas_srvs: lowered.tlas_srvs,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2170,6 +2172,7 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
     .expect("lower");
     let shader = HostShader {
         half_views: lowered.half_views,
+        tlas_srvs: lowered.tlas_srvs,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2549,6 +2552,7 @@ fn halves_go_through_a_table_as_they_are_and_name_their_views() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         half_views: lowered.half_views,
+        tlas_srvs: lowered.tlas_srvs,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut dxil = shader.dxil.clone();
@@ -2827,6 +2831,7 @@ fn a_format_load_read_as_halves_loads_the_integer() {
             root_uavs: l.root_uavs,
             root_indexed_views: res.root_indexed_views,
             half_views: l.half_views,
+            tlas_srvs: l.tlas_srvs,
         }
     };
     // v1 = first[v0] (one channel).
