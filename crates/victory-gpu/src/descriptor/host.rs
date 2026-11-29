@@ -710,11 +710,17 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start => {
+                // Only spans whose own head (`min(HEAD, len)`) actually overlaps
+                // this span's head clash: small linear textures (e.g. 256-byte 1D
+                // tint palettes) are packed 256 bytes apart with zero overlap.
+                let head_end = end.min(start.saturating_add(HEAD));
+                self.by_start
+                    .range(start.saturating_sub(HEAD - 1)..head_end)
+                    .filter(|&(&at, &(old_end, _))| old_end.min(at.saturating_add(HEAD)) > start)
+                    .map(|(&at, _)| at)
+                    .collect()
+            }
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -771,7 +777,10 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+        let from = start.saturating_add(HEAD);
+        (from < end)
+            .then(|| self.by_start.range(from..end).next().map(|(&at, _)| at))
+            .flatten()
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -6272,6 +6281,40 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         // A draw makes a slot of the second texture: it is one of them.
         assert!(spans.note(9, b, b + 0x2c000, false).is_empty());
         assert_eq!(spans.by_slot.get(&9), Some(&b));
+    }
+
+    /// Small linear placed textures (such as 256-byte 1D tint palettes) are
+    /// packed closer than `HEAD` (4 KiB) with zero overlap: writing adjacent
+    /// ones must not mark their disjoint neighbours stale, while an overlapping
+    /// write at the same bytes still replaces the older span.
+    #[test]
+    fn packed_small_linear_textures_stay() {
+        let mut spans = Spans::default();
+        assert_eq!(spans.rule, Rule::Start);
+        let base = 0xd_1c75_f800u64;
+        for i in 0..16u64 {
+            let at = base + i * 256;
+            assert!(
+                spans.note(52_860 + i as u32, at, at + 256, true).is_empty(),
+                "adjacent 256-byte 1D texture {i} must not mark earlier neighbours stale"
+            );
+            assert_eq!(spans.next_start(at, at + 256), None);
+        }
+        // Writing in reverse order also leaves all 16 intact.
+        for i in (0..16u64).rev() {
+            let at = base + i * 256;
+            assert!(spans.note(60_000 + i as u32, at, at + 256, true).is_empty());
+        }
+        assert_eq!(spans.slots_in(base, base + 16 * 256).len(), 32);
+        // Replacing one 256-byte texture with a different length at the same
+        // start marks only that span's slots stale, leaving all neighbours.
+        let target = base + 2 * 256;
+        let mut stale = spans.note(70_000, target, target + 512, true);
+        stale.sort_unstable();
+        assert_eq!(stale, [52_862, 52_863, 60_002, 60_003]);
+        // Neighbours before and after remain live.
+        assert_eq!(spans.slots_at(base + 256).len(), 2);
+        assert_eq!(spans.slots_at(base + 4 * 256).len(), 2);
     }
 
     /// A texture written where another starts replaces it: at the same
