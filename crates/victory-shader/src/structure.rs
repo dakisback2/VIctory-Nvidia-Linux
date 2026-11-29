@@ -247,6 +247,117 @@ impl Bools {
         self.meet_within(all, MAX_MEET, seen)
     }
 
+    /// Exact O(|BDD|) ROBDD satisfiability check: returns `true` iff
+    /// `(root == want)` is satisfiable when every `(atom, val)` in `fixed` is
+    /// held to `val`.
+    ///
+    /// Unlike [`Self::meet_seen`] (which emulates an un-memoized tree search
+    /// and can exhaust `MAX_MEET` on deep BDDs with many upstream diamonds),
+    /// memoizing per BDD node visits each node at most once.
+    pub fn sat_under_atoms(
+        &self,
+        root: Bool,
+        want: bool,
+        fixed: &HashMap<Atom, bool>,
+    ) -> bool {
+        if root == Bool::FALSE {
+            return !want;
+        }
+        if root == Bool::TRUE {
+            return want;
+        }
+        let mut fixed_vars: Map<u32, bool> = Map::default();
+        let mut max_v = 0u32;
+        for (&atom, &val) in fixed {
+            if let Some(&v) = self.ids.get(&atom) {
+                fixed_vars.insert(v, val);
+                max_v = max_v.max(v);
+            }
+        }
+        if fixed_vars.is_empty() {
+            // Canonical ROBDD: every non-terminal node is both satisfiable and falsifiable.
+            return true;
+        }
+        fn go(
+            bools: &Bools,
+            b: Bool,
+            want: bool,
+            fixed_vars: &Map<u32, bool>,
+            max_v: u32,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return !want;
+            }
+            if b == Bool::TRUE {
+                return want;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > max_v {
+                // No remaining fixed variable appears below `b`; non-terminal ROBDD
+                // nodes reach both `FALSE` and `TRUE`.
+                return true;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = if let Some(&val) = fixed_vars.get(&v) {
+                go(bools, if val { hi } else { lo }, want, fixed_vars, max_v, memo)
+            } else {
+                go(bools, lo, want, fixed_vars, max_v, memo)
+                    || go(bools, hi, want, fixed_vars, max_v, memo)
+            };
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        go(self, root, want, &fixed_vars, max_v, &mut memo)
+    }
+
+    /// Exact O(|BDD|) ROBDD check: returns `true` iff every lane satisfying `b`
+    /// must also have `atom == expected` (vacuously `true` when `b == Bool::FALSE`).
+    pub fn implies_atom(&self, b: Bool, atom: Atom, expected: bool) -> bool {
+        if b == Bool::FALSE {
+            return true;
+        }
+        if b == Bool::TRUE {
+            return false;
+        }
+        let Some(&target_v) = self.ids.get(&atom) else {
+            return false;
+        };
+        fn sat_forbidden(
+            bools: &Bools,
+            b: Bool,
+            target_v: u32,
+            forbid_val: bool,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return false;
+            }
+            if b == Bool::TRUE {
+                return true;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > target_v {
+                return true;
+            }
+            if v == target_v {
+                return (if forbid_val { hi } else { lo }) != Bool::FALSE;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = sat_forbidden(bools, lo, target_v, forbid_val, memo)
+                || sat_forbidden(bools, hi, target_v, forbid_val, memo);
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        !sat_forbidden(self, b, target_v, !expected, &mut memo)
+    }
+
     /// [`Self::meet_seen`] with `budget` case splits.
     fn meet_within(&self, all: &[(Bool, bool)], mut budget: usize, seen: &mut Meets) -> bool {
         let mut work = all
@@ -2206,5 +2317,39 @@ mod tests {
             !s.masks.contains_key(&bitfield_or),
             "bitfield s_or_b32 must be pruned from masks"
         );
+    }
+
+    #[test]
+    fn sat_under_atoms_and_implies_atom_handle_deep_diamonds() {
+        // Build a 22-layer parity diamond BDD whose un-memoized tree has 2^22 > MAX_MEET
+        // paths while its ROBDD DAG has ~60 nodes, conjoined with `!phi` at the bottom.
+        let mut b = Bools::new();
+        let mut parity = Bool::TRUE;
+        for i in 0..22u32 {
+            let x = b.atom(Atom::Lane(Value(i + 1)), i as usize);
+            let y = b.atom(Atom::Lane(Value(i + 100)), i as usize);
+            let eq = b.xor(x, y);
+            parity = b.and(parity, eq);
+        }
+        let phi_atom = Atom::Phi(Value(999));
+        let phi = b.atom(phi_atom, 50);
+        let not_phi = b.not(phi);
+        let deep = b.and(parity, not_phi);
+
+        // `meet` exhausts `MAX_MEET` on the 2^22 tree paths and conservatively returns `true`,
+        // while `sat_under_atoms` and `implies_atom` decide the ROBDD DAG exactly in O(|BDD|).
+        assert!(b.meet(&[(deep, true), (phi, true)]));
+        let fix_true = HashMap::from([(phi_atom, true)]);
+        let fix_false = HashMap::from([(phi_atom, false)]);
+        assert!(!b.sat_under_atoms(deep, true, &fix_true));
+        assert!(b.sat_under_atoms(deep, true, &fix_false));
+        assert!(b.implies_atom(deep, phi_atom, false));
+        assert!(!b.implies_atom(deep, phi_atom, true));
+
+        // Unrelated atoms and terminal constants.
+        let other = Atom::Lane(Value(777));
+        assert!(!b.implies_atom(deep, other, true));
+        assert!(b.implies_atom(Bool::FALSE, phi_atom, true));
+        assert!(!b.implies_atom(Bool::TRUE, phi_atom, true));
     }
 }

@@ -518,6 +518,7 @@ pub fn emit(
         && *wave != Some(64)
         && native.stage == HwStage::Cs
     {
+        let orig_needs = lower::take_needs();
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         for (label, candidate) in [
             ("without early-outs", ir::without_early_outs(p)),
@@ -535,6 +536,94 @@ pub fn emit(
                     eprintln!("SINGLE-WAVE-LDS resolved exact via {label}");
                 }
                 return Ok(shader);
+            }
+        }
+        // Still loose on a native single-wave compute shader: widen only the
+        // enclosing lane branches around mixed LDS regions via `structure_wide`
+        // (each widened branch is a single `waveAnyTrue`/`waveAllTrue` with zero
+        // LDS exchange overhead) and verify deadlock-freedom via `wide_is_uniform_safe`.
+        if !native.wave64 && !orig_needs.is_empty() {
+            const MAX_SINGLE_WAVE_WIDE: usize = 16;
+            let mut wide = std::collections::HashSet::new();
+            let mut cur_needs = orig_needs;
+            let mut cur_state: Option<(structure::Structured, resource::Resources)> = None;
+            loop {
+                let (st_ref, res_ref) = cur_state
+                    .as_ref()
+                    .map_or((st, res), |(s, r)| (s, r));
+                let all_now = lower::all_lane_blocks(p, st_ref, &res_ref.waterfall.reads);
+                let more_all: Vec<usize> =
+                    lower::branches_around(p, st_ref, &res_ref.waterfall.reads, &cur_needs)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|b| !wide.contains(b))
+                        .collect();
+                // Widen one nesting level at a time (currently all-lane branches first)
+                // so pure read-only / write-only sub-branches separate cleanly once their
+                // enclosing branch is widened instead of widening every nested branch.
+                let outer: Vec<usize> = match &all_now {
+                    Some(all) => more_all
+                        .iter()
+                        .copied()
+                        .filter(|&b| all.get(b).copied().unwrap_or(false))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let more = if !outer.is_empty() { outer } else { more_all };
+                if more.is_empty() {
+                    break;
+                }
+                wide.extend(more);
+                if wide.len() > MAX_SINGLE_WAVE_WIDE {
+                    break;
+                }
+                let Ok(st2) = structure::structure_wide(p, &wide) else {
+                    break;
+                };
+                let Ok(io2) = io::raise(p, native) else {
+                    break;
+                };
+                let Ok(res2) = resource::track(p, &native.layout, native.stage, Some(&st2)) else {
+                    break;
+                };
+                lower::take_needs();
+                match emit_program_ex(c, native, p, &st2, &io2, &res2) {
+                    Ok((shader, w, false)) if w != Some(64) => {
+                        let bad_latch = wide.iter().any(|&b| {
+                            let nm = p.blocks[b].insts.last().map_or("", |i| i.name());
+                            !matches!(nm, "s_cbranch_scc0" | "s_cbranch_scc1")
+                                && is_loop_latch(p, b)
+                        });
+                        if !bad_latch && lower::wide_is_uniform_safe(p, &st2, &res2.waterfall.reads)
+                        {
+                            if why {
+                                eprintln!(
+                                    "SINGLE-WAVE-LDS resolved exact via wave-wide branches ({} branches)",
+                                    wide.len()
+                                );
+                            }
+                            return Ok(shader);
+                        }
+                        break;
+                    }
+                    Ok((_, _, true)) => {
+                        cur_needs = lower::take_needs();
+                        if cur_needs.is_empty() {
+                            break;
+                        }
+                        cur_state = Some((st2, res2));
+                    }
+                    Err(ShaderError::Unsupported { what, .. })
+                        if lower::needs_every_lane(what) || what == lower::LANE_MASK =>
+                    {
+                        cur_needs = lower::take_needs();
+                        if cur_needs.is_empty() {
+                            break;
+                        }
+                        cur_state = Some((st2, res2));
+                    }
+                    _ => break,
+                }
             }
         }
         if why {

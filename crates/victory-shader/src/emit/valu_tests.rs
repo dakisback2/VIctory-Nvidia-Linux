@@ -2938,3 +2938,149 @@ fn a_format_load_read_as_halves_loads_the_integer() {
     }
     assert!(ran > 0, "no SM 6.6 device available");
 }
+
+#[test]
+fn mirror_haze_sdwa_xad_brev_omod_dpp_match_rdna2() {
+    // 1. v_xor_b32 v0, v1, v1 sdwa src_sel=[5,6]: (v1 >> 16) ^ v1
+    let xor_sdwa = build_valu_cs(&[0x3a00_02f9, 0x0605_0601]);
+    run_cases(
+        &xor_sdwa,
+        &[
+            [0x1234_5678, 0, 0, 0],
+            [0xdead_beef, 0, 0, 0],
+            [0xffff_0000, 0, 0, 0],
+            [0x0000_ffff, 0, 0, 0],
+        ],
+        |dev, i, inp, got| {
+            let exp = (inp[0] >> 16) ^ inp[0];
+            assert_eq!(got, exp, "{dev} xor_sdwa[{i}] inp={:#x}", inp[0]);
+        },
+    );
+
+    // 2. v_cvt_f32_u32 v0, v1 sdwa src_sel=[4,0]: ((v1 & 0xFFFF) as f32)
+    let cvt_u32_sdwa = build_valu_cs(&[0x7e00_0cf9, 0x0004_0601]);
+    run_cases(
+        &cvt_u32_sdwa,
+        &[
+            [0xdead_1234, 0, 0, 0],
+            [0xffff_ffff, 0, 0, 0],
+            [0x1234_0000, 0, 0, 0],
+        ],
+        |dev, i, inp, got| {
+            let exp = ((inp[0] & 0xFFFF) as f32).to_bits();
+            assert_eq!(got, exp, "{dev} cvt_u32_sdwa[{i}] inp={:#x}", inp[0]);
+        },
+    );
+
+    // 3. v_cvt_f32_f16 v0, s0 sdwa src_sel=[5,0]: f16_to_f32(s0 >> 16)
+    let cvt_f16_sdwa = build_valu_cs(&[0x7e00_16f9, 0x0085_0600]);
+    run_cases(
+        &cvt_f16_sdwa,
+        &[
+            [0x3c00_0000, 0, 0, 0],
+            [0xbc00_3c00, 0, 0, 0],
+            [0x4200_3800, 0, 0, 0],
+        ],
+        |dev, i, inp, got| {
+            let exp = f16_to_f32((inp[0] >> 16) as u16).to_bits();
+            assert_eq!(got, exp, "{dev} cvt_f16_sdwa[{i}] inp={:#x}", inp[0]);
+        },
+    );
+
+    // 4. v_and_b32 v0, s0, v2 sdwa src_sel=[6,4]: s0 & (v2 & 0xFFFF)
+    let and_sdwa = build_valu_cs(&[0x3600_04f9, 0x0486_0600]);
+    run_cases(
+        &and_sdwa,
+        &[
+            [0xffff_ffff, 0xdead_beef, 0, 0],
+            [0x0000_0ffc, 0xabcd_1234, 0, 0],
+        ],
+        |dev, i, inp, got| {
+            let exp = inp[0] & (inp[1] & 0xFFFF);
+            assert_eq!(got, exp, "{dev} and_sdwa[{i}] inp={inp:#x?}");
+        },
+    );
+
+    // 5. v_xad_u32 v0, v1, v2, v3: (v1 ^ v2) + v3
+    let xad = build_valu_cs(&vop3(0x345, 0, vgpr(1), vgpr(2), vgpr(3)));
+    run_cases(
+        &xad,
+        &[
+            [0x1234_5678, 0x9abc_def0, 0x3c6e_f35f, 0],
+            [0xffff_ffff, 0x8000_0001, 0x7fff_ffff, 0],
+        ],
+        |dev, i, inp, got| {
+            let exp = (inp[0] ^ inp[1]).wrapping_add(inp[2]);
+            assert_eq!(got, exp, "{dev} xad[{i}] inp={inp:#x?}");
+        },
+    );
+
+    // 6. v_add3_u32 v0, v1, v2, v3: v1 + v2 + v3
+    let add3 = build_valu_cs(&vop3(0x36d, 0, vgpr(1), vgpr(2), vgpr(3)));
+    run_cases(
+        &add3,
+        &[
+            [0x1234_5678, 0x9abc_def0, 0x3c6e_f35f, 0],
+            [0xffff_ffff, 0xffff_ffff, 0x0000_0005, 0],
+        ],
+        |dev, i, inp, got| {
+            let exp = inp[0].wrapping_add(inp[1]).wrapping_add(inp[2]);
+            assert_eq!(got, exp, "{dev} add3[{i}] inp={inp:#x?}");
+        },
+    );
+
+    // 7. s_brev_b32 s6, s0; v_mov_b32 v0, s6
+    let brev = build_valu_cs(&[0xbe86_0b00, vop1(0x001, 0, sgpr(6))]);
+    run_cases(
+        &brev,
+        &[[0, 0, 0, 0], [1, 0, 0, 0], [40, 0, 0, 0], [0xdead_beef, 0, 0, 0]],
+        |dev, i, inp, got| {
+            let exp = inp[0].reverse_bits();
+            assert_eq!(got, exp, "{dev} brev[{i}] inp={:#x}", inp[0]);
+        },
+    );
+
+    // 8. v_fmac_f32 v0, v1, v2 omod:1 (acc = v3 -> v0): (v1 * v2 + v3) * 2.0
+    let mut fmac_body = vec![vop1(0x001, 0, vgpr(3))];
+    fmac_body.extend_from_slice(&vop3_mod(0x12b, 0, vgpr(1), vgpr(2), 0, 0, 0, 1, false));
+    let fmac_omod = build_valu_cs(&fmac_body);
+    run_cases(
+        &fmac_omod,
+        &[
+            [1.5f32.to_bits(), 2.0f32.to_bits(), 0.25f32.to_bits(), 0],
+            [(-0.75f32).to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits(), 0],
+        ],
+        |dev, i, inp, got| {
+            let a = f32::from_bits(inp[0]);
+            let b = f32::from_bits(inp[1]);
+            let c = f32::from_bits(inp[2]);
+            let exp = a.mul_add(b, c) * 2.0;
+            let got_f = f32::from_bits(got);
+            assert!(
+                (got_f - exp).abs() <= 1e-6,
+                "{dev} fmac_omod[{i}] got={got_f} exp={exp}"
+            );
+        },
+    );
+
+    // 9. DPP8 Lanes + Row mirror + v_permlanex16 wave32 min-reduction (exact B054 sequence)
+    let mut dpp_body = vec![
+        vop2(0x1d, 0, sgpr(0), 0), // v_xor_b32 v0, s0, v0
+        vop2(0x25, 0, vgpr(2), 0), // v_add_nc_u32 v0, v2 (s1), v0
+        0x2600_00e9, 0xde54_c100, // v_min_u32 v0, v0, v0 dpp8:14570689
+        0x2600_00e9, 0x9360_1200, // v_min_u32 v0, v0, v0 dpp8:9658386
+        0x2600_00e9, 0x0009_2400, // v_min_u32 v0, v0, v0 dpp8:2340
+        0x2600_00fa, 0xff09_4000, // v_min_u32 v0, v0, v0 dpp:row_mirror
+    ];
+    dpp_body.extend_from_slice(&vop3(0x378, 5, vgpr(0), 128, 128)); // v_permlanex16_b32 v5, v0, 0, 0
+    dpp_body.push(vop2(0x13, 0, vgpr(5), 0)); // v_min_u32 v0, v5, v0
+    let dpp_min = build_cs(&dpp_body, 32, 0);
+    run_cases(
+        &dpp_min,
+        &[[17, 100, 0, 0], [31, 42, 0, 0]],
+        |dev, i, inp, got| {
+            let exp = (0..32u32).map(|l| (l ^ inp[0]) + inp[1]).min().unwrap();
+            assert_eq!(got, exp, "{dev} dpp_min[{i}] inp={inp:?}");
+        },
+    );
+}

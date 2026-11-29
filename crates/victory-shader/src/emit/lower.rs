@@ -865,11 +865,162 @@ fn meeting_mode() -> u32 {
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
+/// Returns `(atom, expected)` lane-compare predicates proven true for at most
+/// one thread in the entire threadgroup (e.g. `ThreadIdInGroup.x == const` in
+/// a 1D group, `(tid.x | tid.y) == 0` in a 2D group, or bijective flat thread
+/// ID `== const`). Any non-all-lane LDS region whose every live LDS access
+/// requires the exact same single-thread predicate has strictly single-thread
+/// program-ordered intra-region accesses and needs barriers only at region
+/// entry/exit (`lds_meetings`).
+fn single_thread_preds(p: &Program, io: &Io, threads: [u32; 3]) -> Vec<(Atom, bool)> {
+    let mut tid = [None::<Value>; 3];
+    for &(v, ref inp) in &io.inputs {
+        if let Input::ThreadIdInGroup(c) = *inp
+            && (c as usize) < 3
+        {
+            tid[c as usize] = Some(v);
+        }
+    }
+    let mut unique_vals: HashSet<Value> = HashSet::new();
+    let mut zero_only_vals: HashSet<Value> = HashSet::new();
+    if threads[1] == 1 && threads[2] == 1 {
+        if let Some(t0) = tid[0] {
+            unique_vals.insert(t0);
+        }
+    } else if threads[2] == 1
+        && let (Some(t0), Some(t1)) = (tid[0], tid[1])
+    {
+        for block in &p.blocks {
+            for inst in &block.insts {
+                let Fields::Valu(v) = &inst.fields else { continue };
+                if v.dpp.is_some() || v.sdwa.is_some() {
+                    continue;
+                }
+                let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst else { continue };
+                let Some(wv) = inst.write(Reg::V(dr)) else { continue };
+                let read_v = |op: &Operand| match *op {
+                    Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)),
+                    _ => None,
+                };
+                let const_u32 = |op: &Operand| match *op {
+                    Operand::Const(c @ 128..=192) => Some(u32::from(c - 128)),
+                    Operand::Literal(l) => Some(l),
+                    _ => None,
+                };
+                match inst.name() {
+                    "v_or_b32" if v.src.len() == 2 => {
+                        let a = read_v(&v.src[0]);
+                        let b = read_v(&v.src[1]);
+                        if (a == Some(t0) && b == Some(t1)) || (a == Some(t1) && b == Some(t0)) {
+                            zero_only_vals.insert(wv);
+                        }
+                    }
+                    "v_lshl_or_b32" | "v_lshl_add_u32" if v.src.len() == 3 => {
+                        if read_v(&v.src[0]) == Some(t1)
+                            && let Some(sh) = const_u32(&v.src[1])
+                            && sh < 32
+                            && (1u32 << sh) >= threads[0]
+                            && read_v(&v.src[2]) == Some(t0)
+                        {
+                            unique_vals.insert(wv);
+                        }
+                    }
+                    "v_mad_u32_u24" if v.src.len() == 3 => {
+                        let (a, b, c) = (&v.src[0], &v.src[1], &v.src[2]);
+                        let mul_ok = (read_v(a) == Some(t1) && const_u32(b) == Some(threads[0]))
+                            || (read_v(b) == Some(t1) && const_u32(a) == Some(threads[0]));
+                        if mul_ok && threads[0] > 0 && read_v(c) == Some(t0) {
+                            unique_vals.insert(wv);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if unique_vals.is_empty() && zero_only_vals.is_empty() {
+        return Vec::new();
+    }
+    // Follow simple `v_mov_b32` copies of unique/zero-only thread-ID values.
+    for block in &p.blocks {
+        for inst in &block.insts {
+            if inst.name() == "v_mov_b32"
+                && let Fields::Valu(v) = &inst.fields
+                && v.dpp.is_none()
+                && v.sdwa.is_none()
+                && v.src.len() == 1
+                && let Operand::Vector { reg: sr, dwords: 1 } = v.src[0]
+                && let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                && let (Some(rv), Some(wv)) = (inst.read(Reg::V(sr)), inst.write(Reg::V(dr)))
+            {
+                if unique_vals.contains(&rv) {
+                    unique_vals.insert(wv);
+                }
+                if zero_only_vals.contains(&rv) {
+                    zero_only_vals.insert(wv);
+                }
+            }
+        }
+    }
+    let mut preds = Vec::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            let is_eq = matches!(
+                name,
+                "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32"
+            );
+            let is_ne = matches!(
+                name,
+                "v_cmp_ne_u32" | "v_cmp_ne_i32" | "v_cmpx_ne_u32" | "v_cmpx_ne_i32"
+            );
+            if !is_eq && !is_ne {
+                continue;
+            }
+            let Fields::Valu(v) = &inst.fields else { continue };
+            if v.dpp.is_some() || v.sdwa.is_some() || v.src.len() != 2 {
+                continue;
+            }
+            let int_const = |op: &Operand| match *op {
+                Operand::Const(c @ 128..=208) => Some(if c <= 192 {
+                    u32::from(c - 128)
+                } else {
+                    (192i32 - i32::from(c)) as u32
+                }),
+                Operand::Literal(l) => Some(l),
+                _ => None,
+            };
+            let matches_pair = |a: &Operand, b: &Operand| -> bool {
+                let Operand::Vector { reg, dwords: 1 } = *a else { return false };
+                let Some(rv) = inst.read(Reg::V(reg)) else { return false };
+                let Some(c) = int_const(b) else { return false };
+                unique_vals.contains(&rv) || (c == 0 && zero_only_vals.contains(&rv))
+            };
+            if !matches_pair(&v.src[0], &v.src[1]) && !matches_pair(&v.src[1], &v.src[0]) {
+                continue;
+            }
+            let dst_val = if name.starts_with("v_cmpx") {
+                inst.write(Reg::S(EXEC))
+            } else if let Some(Operand::Scalar { code, .. }) = v.dst {
+                inst.write(Reg::S(code))
+            } else {
+                None
+            };
+            if let Some(dv) = dst_val {
+                preds.push((Atom::Lane(dv), is_eq));
+            }
+        }
+    }
+    preds
+}
+
 fn lds_meetings(
     p: &crate::ir::Program,
     st: &Structured,
     all: &[bool],
     rq: &rayquery::Plan,
+    single_preds: &[(Atom, bool)],
+    mut offending_reads: Option<&mut Vec<usize>>,
 ) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -896,9 +1047,10 @@ fn lds_meetings(
             }
         }
     }
-    // per region: LDS reads, LDS writes
+    // per region: LDS reads, LDS writes, and live LDS instruction sites
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
+    let mut region_sites: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); n];
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
@@ -912,15 +1064,47 @@ fn lds_meetings(
             if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
                 continue;
             }
-            if name.starts_with("ds_read") {
+            let is_read = name.starts_with("ds_read");
+            if is_read {
                 reads[r] = true;
             } else {
                 writes[r] = true;
             }
+            region_sites[r].push((b, idx, is_read));
         }
     }
-    if (0..n).any(|r| reads[r] && writes[r]) && !LDS_LOOSE.get() {
-        return None;
+    if !LDS_LOOSE.get() {
+        let mut bad = false;
+        for r in 0..n {
+            if !(reads[r] && writes[r]) {
+                continue;
+            }
+            // A region where EVERY live LDS access is gated by the exact same
+            // single-thread predicate (`<= 1` thread in the entire group) has
+            // strictly single-thread program-ordered intra-region accesses and
+            // requires barriers only at region entry and exit.
+            let single_thread = !single_preds.is_empty()
+                && single_preds.iter().any(|&(atom, expected)| {
+                    region_sites[r].iter().all(|&(b, idx, _)| {
+                        st.bools.implies_atom(st.reach[b], atom, expected)
+                            || st.guards[b][idx]
+                                .is_some_and(|g| st.bools.implies_atom(g, atom, expected))
+                    })
+                });
+            if !single_thread {
+                bad = true;
+                if let Some(out) = offending_reads.as_deref_mut() {
+                    for &(b, _, is_read) in &region_sites[r] {
+                        if is_read && !out.contains(&b) {
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        if bad {
+            return None;
+        }
     }
     let mut meet = vec![(false, false); n];
     for b in 0..n {
@@ -1519,7 +1703,15 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, rq_ref) {
+                        let single_preds = if !lds_ok {
+                            single_thread_preds(p, x.io, cs.threads)
+                        } else {
+                            Vec::new()
+                        };
+                        if !lds_ok
+                            && let Some(meet) =
+                                lds_meetings(p, x.st, &all, rq_ref, &single_preds, None)
+                        {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }
@@ -1577,9 +1769,13 @@ impl<'a> Lower<'a> {
                     }
                     if s.lds_dwords > 0 && group > 32 {
                         why.push("LDS in a group over 32");
+                        let single_preds = single_thread_preds(p, x.io, cs.threads);
                         match all_lane_blocks(p, x.st, &x.res.waterfall.reads) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all, rq_ref).is_none() => {
+                            Some(all)
+                                if lds_meetings(p, x.st, &all, rq_ref, &single_preds, None)
+                                    .is_none() =>
+                            {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -1631,13 +1827,27 @@ impl<'a> Lower<'a> {
                         });
                         split_lds = true;
                         if !ok {
-                            if let Some(meet) = lds_meetings(p, x.st, &all, rq_ref) {
+                            let single_preds = single_thread_preds(p, x.io, cs.threads);
+                            let mut offending_reads = Vec::new();
+                            if let Some(meet) = lds_meetings(
+                                p,
+                                x.st,
+                                &all,
+                                rq_ref,
+                                &single_preds,
+                                Some(&mut offending_reads),
+                            ) {
                                 lds_meet = Some((all, meet));
                             } else {
+                                for b in offending_reads {
+                                    need(b);
+                                }
                                 lds_loose_single_wave = true;
                                 lds_div_fence = true;
-                                lds_meet = with_loose_lds(|| lds_meetings(p, x.st, &all, rq_ref))
-                                    .map(|meet| (all, meet));
+                                lds_meet = with_loose_lds(|| {
+                                    lds_meetings(p, x.st, &all, rq_ref, &single_preds, None)
+                                })
+                                .map(|meet| (all, meet));
                             }
                         }
                     } else {
@@ -14444,5 +14654,180 @@ mod tests {
         let ordered = super::all_lane_blocks_ordered_lds(&p, &st, &[]).unwrap();
         assert_eq!(plain, vec![true, false, true]);
         assert_eq!(ordered, vec![true, true, true]);
+    }
+
+    #[test]
+    fn single_wave_lds_single_thread_read_write_region_is_exact() {
+        // Single-wave [32,1,1] compute shader matching `CS_ScreenProbes_ActivateRays`:
+        // `if (tid == 0) { v1 = ds_read(0); ds_write(0, v1); }` followed by all-lane `ds_read(0)`.
+        // Because ONLY `tid == 0` can enter B1, intra-region reads and writes are program-ordered
+        // on a single thread and exact `BAR.SYNC` entry/exit meetings suffice.
+        let words: &[u32] = &[
+            // B0: v2 = 0; s0 = (0 == v0); s1 = exec; exec &= s0; if (exec == 0) goto B2
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xD4C2_0000,
+            0x0002_0080, // v_cmp_eq_u32 s0, 0, v0
+            0xBE81_3C00, // s_and_saveexec_b32 s1, s0
+            0xBF88_0004, // s_cbranch_execz +4 -> B2 (skip 4 dwords of B1)
+            // B1 (tid == 0 only): ds_read_b32 v1, v2; ds_write_b32 v2, v1
+            0xD8D8_0000,
+            0x0100_0002, // ds_read_b32 v1, v2
+            0xD834_0000,
+            0x0000_0102, // ds_write_b32 v2, v1
+            // B2 (all lanes): exec = s1; ds_read_b32 v3, v2; s_endpgm
+            0xBEFE_0301, // s_mov_b32 exec_lo, s1
+            0xD8D8_0000,
+            0x0300_0002, // ds_read_b32 v3, v2
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (2 << 1),
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let prev_rdna = super::TEST_RDNA.replace(Some(0));
+        let non_rdna = lower(&parts).unwrap();
+        super::TEST_RDNA.set(prev_rdna);
+        super::TEST_HOST_WAVE.set(prev_wave);
+
+        assert!(
+            !non_rdna.lds_loose_single_wave,
+            "single-thread tid==0 read+write LDS region must resolve exact (not loose)"
+        );
+        assert!(
+            non_rdna.barriers >= 2,
+            "single-thread LDS region must still emit entry/exit BAR.SYNC meetings (got {})",
+            non_rdna.barriers
+        );
+    }
+
+    #[test]
+    fn single_wave_lds_two_distinct_single_threads_in_one_region_stays_loose() {
+        // Negative test: `if (v0 < 2) { if (v0 == 0) ds_write; else ds_read; }` has TWO
+        // distinct single-thread blocks (`tid == 0` and `tid == 1`) in one non-all-lane region.
+        // Because two different threads execute concurrently inside the region, `lds_meetings`
+        // MUST reject it (marking `lds_loose_single_wave = true`) so it cannot race on ITS!
+        let words: &[u32] = &[
+            // B0: v2 = 0; v_cmp_gt_u32 vcc, 2, v0; s_and_saveexec s2, vcc; s_cbranch_execz B4
+            0x7E04_0280, // 0: v_mov_b32 v2, 0
+            0x7D88_0082, // 1: v_cmp_gt_u32 vcc_lo, 2, v0
+            0xBE82_3C6A, // 2: s_and_saveexec_b32 s2, vcc_lo
+            0xBF88_000B, // 3: s_cbranch_execz +11 -> word 15 (B4)
+            // B1: s3 = exec; v_cmpx_eq_u32 0, v0; s_cbranch_execz B3
+            0xBE83_037E, // 4: s_mov_b32 s3, exec_lo
+            0x7DA4_0080, // 5: v_cmpx_eq_u32 0, v0
+            0xBF88_0002, // 6: s_cbranch_execz +2 -> word 9 (B3)
+            // B2 (tid == 0): ds_write_b32 v2, v0
+            0xD834_0000, // 7
+            0x0000_0002, // 8
+            // B3: s_andn2_b32 exec, s3, exec; ds_read_b32 v1, v2; s_mov_b32 exec, s3
+            0x8A7E_7E03, // 9: s_andn2_b32 exec_lo, s3, exec_lo (tid == 1)
+            0xD8D8_0000, // 10
+            0x0100_0002, // 11: ds_read_b32 v1, v2
+            0xBEFE_0303, // 12: s_mov_b32 exec_lo, s3
+            0x7E06_0281, // 13: v_mov_b32 v3, 1 (padding to match offset)
+            0xBF80_0000, // 14: s_nop 0
+            // B4 (all lanes): exec = s2; s_endpgm
+            0xBEFE_0302, // 15: s_mov_b32 exec_lo, s2
+            S_ENDPGM,    // 16: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (2 << 1),
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let prev_rdna = super::TEST_RDNA.replace(Some(0));
+        super::take_needs();
+        let non_rdna = lower(&parts).unwrap();
+        let needs = super::take_needs();
+        super::TEST_RDNA.set(prev_rdna);
+        super::TEST_HOST_WAVE.set(prev_wave);
+
+        assert!(
+            non_rdna.lds_loose_single_wave,
+            "two distinct threads (tid==0 write + tid==1 read) in one region must NOT pass single-thread check"
+        );
+        assert!(
+            !needs.is_empty(),
+            "offending mixed-LDS read block must be reported via take_needs for single-wave widening"
+        );
+        // Widening the enclosing branch B0 resolves the region cleanly and passes `wide_is_uniform_safe`.
+        let wide = std::collections::HashSet::from([0usize]);
+        let st_w = structure::structure_wide(&p, &wide).unwrap();
+        let res_w = resource::track(&p, &native.layout, native.stage, Some(&st_w)).unwrap();
+        let parts_w = Parts {
+            native: &native,
+            p: &p,
+            st: &st_w,
+            io: &io,
+            res: &res_w,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let prev_rdna = super::TEST_RDNA.replace(Some(0));
+        let widened = lower(&parts_w).unwrap();
+        super::TEST_RDNA.set(prev_rdna);
+        super::TEST_HOST_WAVE.set(prev_wave);
+
+        assert!(
+            !widened.lds_loose_single_wave,
+            "widening the enclosing branch must resolve single-wave LDS exact"
+        );
+        assert!(
+            super::wide_is_uniform_safe(&p, &st_w, &res_w.waterfall.reads),
+            "widened single-wave LDS shader must pass wide_is_uniform_safe"
+        );
+        assert!(widened.barriers >= 2);
     }
 }

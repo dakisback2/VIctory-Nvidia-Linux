@@ -1996,3 +1996,81 @@ fn cached_gta6_mirror_gi_and_temporal_shaders_lower_exact_wave32_and_build_psos(
     lower::TEST_HW_RT.set(prev_hw);
     assert_eq!(found.len(), targets.len(), "expected all 8 mirror/GI/temporal GTA 6 shaders");
 }
+
+/// Real GTA 6 single-wave LDS compute shaders (`CS_ScreenProbes_ActivateRays`,
+/// `CS_GenerateShadowMasksCheckerboard_SampleHairScreenSpace`, and
+/// `CS_ClassifyTilesOptimised*_v2`) must lower with exact ITS `BAR.SYNC`
+/// synchronization (via single-thread region recognition or verified wave-wide
+/// branches), validate cleanly with `dxil.dll`, and compile RTX compute PSOs.
+#[test]
+fn cached_gta6_single_wave_lds_shaders_validate_and_build_psos() {
+    let path = if cfg!(windows) {
+        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
+    } else {
+        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    };
+    let Ok(buf) = std::fs::read(path) else {
+        eprintln!("no cached known-shaders.bin at {path}; skipped");
+        return;
+    };
+    let targets: &[(&str, [u8; 8])] = &[
+        ("CS_ScreenProbes_ActivateRays", [0x39, 0xf0, 0xe9, 0xae, 0xb1, 0x56, 0xa6, 0x1c]),
+        (
+            "CS_GenerateShadowMasksCheckerboard_SampleHairScreenSpace",
+            [0x47, 0x60, 0x8b, 0x6c, 0x13, 0x15, 0x2c, 0xd1],
+        ),
+        ("CS_ClassifyTilesOptimised_v2", [0xd3, 0xc3, 0x30, 0x84, 0x7c, 0x59, 0x7f, 0x3c]),
+        (
+            "CS_ClassifyTilesOptimised_BoundsCheck_v2",
+            [0xec, 0xbd, 0xc6, 0x8c, 0x0c, 0x21, 0xdb, 0x6f],
+        ),
+    ];
+    let mut found: Vec<(&str, &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 37 <= buf.len() {
+        let stage = buf[pos];
+        let hash = &buf[pos + 1..pos + 33];
+        let len = u32::from_le_bytes(buf[pos + 33..pos + 37].try_into().unwrap()) as usize;
+        pos += 37;
+        if pos + len > buf.len() {
+            break;
+        }
+        if stage == 5 {
+            for &(label, prefix) in targets {
+                if hash[..8] == prefix && !found.iter().any(|(l, _)| *l == label) {
+                    found.push((label, &buf[pos..pos + len]));
+                }
+            }
+        }
+        pos += len;
+    }
+    if found.is_empty() {
+        eprintln!("no single-wave LDS targets found in known-shaders.bin; skipped");
+        return;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_hw = lower::TEST_HW_RT.replace(Some(true));
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
+    let host = Host::new(false).ok();
+    let mut val = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    for &(label, cont) in &found {
+        let shader = super::translate(cont)
+            .unwrap_or_else(|e| panic!("{label} failed single-wave LDS translation: {e}"));
+        assert!(!shader.dxil.is_empty(), "{label} produced empty DXIL");
+        if let Some(v) = val.as_mut() {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("DXIL validation failed for {label}: {e}"));
+        }
+        if let Some(h) = host.as_ref() {
+            h.compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("RTX compute PSO creation failed for {label}: {e}"));
+        }
+        eprintln!("validated & compiled exact single-wave LDS {label} ({} B)", shader.dxil.len());
+    }
+    lower::TEST_RDNA.set(prev_rdna);
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    lower::TEST_HW_RT.set(prev_hw);
+    assert_eq!(found.len(), targets.len(), "expected all 4 single-wave LDS GTA 6 shaders");
+}

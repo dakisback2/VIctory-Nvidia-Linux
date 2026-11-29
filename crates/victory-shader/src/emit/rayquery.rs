@@ -4581,9 +4581,14 @@ fn classify_live_outs(
                 continue;
             }
             if tri.flags_phi == Some(hp)
-                && is_only_implicit_old_dst_outside(ir, v, loop_blocks, other_skipped)
+                && is_only_implicit_or_disjoint_outside(ir, st, header, v, loop_blocks, other_skipped)
             {
-                live_outs.push((v, LiveOutKind::DeadZero, None));
+                let vgpr_hp = ir
+                    .def_phi
+                    .get(&hp)
+                    .is_some_and(|&(pb, pi)| matches!(p.blocks[pb].phis[pi].reg, Reg::V(_)))
+                    .then_some(hp);
+                live_outs.push((v, LiveOutKind::DeadZero, vgpr_hp));
                 continue;
             }
             // Otherwise, if there is a non-opaque callback, check if `hp` is a
@@ -4625,11 +4630,21 @@ fn classify_live_outs(
         // wave-stack `v_writelane_b32` or box-sort scratch VGPRs that only appear
         // live outside because a post-loop register-allocated array slot like
         // `for (i=0..4) v_cndmask(arr[1], arr[1], x, i==1)` leaves its initial
-        // register value uninitialized on iteration 0!).
+        // register value uninitialized on iteration 0!), or every explicit outside
+        // use lies on lanes SAT-disjoint from `st.reach[header]` (e.g. a register
+        // holding an `else`-branch value reused as BVH scratch inside the `if`-branch).
         if is_pure_bvh_internal_scratch(ir, v, loop_blocks, &tri.hit_and_cb_blocks)
-            || is_only_implicit_old_dst_outside(ir, v, loop_blocks, other_skipped)
+            || is_only_implicit_or_disjoint_outside(ir, st, header, v, loop_blocks, other_skipped)
         {
-            live_outs.push((v, LiveOutKind::DeadZero, None));
+            // Preserve the pre-loop VGPR value on inactive lanes when `active_guard`
+            // skips `TraceRayInline` (Template B wave-shared loops), matching RDNA2
+            // hardware where masked-off lanes retain their pre-loop register state.
+            let vgpr_hp = header_phi.filter(|hp| {
+                ir.def_phi
+                    .get(hp)
+                    .is_some_and(|&(pb, pi)| matches!(p.blocks[pb].phis[pi].reg, Reg::V(_)))
+            });
+            live_outs.push((v, LiveOutKind::DeadZero, vgpr_hp));
             continue;
         }
 
@@ -4864,22 +4879,46 @@ fn find_callback_accumulator_next(
     found
 }
 
-/// Returns true if every reachable use of `start` outside `loop_blocks ∪ other_skipped`
-/// (following PHIs outside those blocks) is an implicit old-destination VGPR read
-/// (`!is_explicit_read`), meaning the register is overwritten unconditionally before any
-/// real read outside the loop.
-fn is_only_implicit_old_dst_outside(
+/// Returns true if every reachable explicit use of `start` outside
+/// `loop_blocks ∪ other_skipped` (following PHIs outside those blocks) executes
+/// only on lanes proven mutually exclusive with the flow from `start` — either
+/// via `st.reach[header]` or via `Atom::Phi` lane-mask joins along acyclic merge
+/// blocks (such as `s_andn2_b32 exec, saved_exec, exec` `else`-branches where
+/// `start` enters on the `then`-branch edge with `Atom::Phi(exec) == true` and
+/// the `else`-branch runs only when `Atom::Phi(exec) == false`).
+fn is_only_implicit_or_disjoint_outside(
     ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    header: usize,
     start: Value,
     loop_blocks: &HashSet<usize>,
     other_skipped: &HashSet<usize>,
 ) -> bool {
-    let mut seen = HashSet::new();
+    // 1. Collect all SSA values reachable from `start` via PHIs outside
+    //    `loop_blocks ∪ other_skipped`.
+    let mut tainted = HashSet::new();
+    let mut tainted_phis: Vec<(usize, usize, Value)> = Vec::new();
     let mut work = vec![start];
+    tainted.insert(start);
     while let Some(v) = work.pop() {
-        if !seen.insert(v) {
-            continue;
+        if let Some(ps) = ir.phi_uses.get(&v) {
+            for &(pb, pi) in ps {
+                if loop_blocks.contains(&pb) || other_skipped.contains(&pb) {
+                    continue;
+                }
+                let pv = ir.p.blocks[pb].phis[pi].value;
+                if tainted.insert(pv) {
+                    tainted_phis.push((pb, pi, pv));
+                    work.push(pv);
+                }
+            }
         }
+    }
+
+    // Fast path: if no explicit outside use exists anywhere in `tainted`, we
+    // can accept immediately without touching the BDD solver.
+    let mut explicit_uses: Vec<(Value, Site)> = Vec::new();
+    for &v in &tainted {
         if let Some(us) = ir.inst_uses.get(&v) {
             for &u in us {
                 if loop_blocks.contains(&u.0) || other_skipped.contains(&u.0) {
@@ -4891,18 +4930,134 @@ fn is_only_implicit_old_dst_outside(
                     .iter()
                     .any(|&(reg, rv)| rv == v && is_explicit_read(ui, reg))
                 {
-                    return false;
+                    explicit_uses.push((v, u));
                 }
             }
         }
-        if let Some(ps) = ir.phi_uses.get(&v) {
-            for &(pb, pi) in ps {
-                if loop_blocks.contains(&pb) || other_skipped.contains(&pb) {
-                    continue;
-                }
-                work.push(ir.p.blocks[pb].phis[pi].value);
+    }
+    if explicit_uses.is_empty() {
+        return true;
+    }
+
+    // 2. Propagate provable lane constraints forward over acyclic merge blocks
+    //    in RPO order. At any loop header (pred RPO >= block RPO), drop all
+    //    constraints conservatively so back-edges can never alias different
+    //    dynamic executions of an `Atom::Phi` or `header`.
+    tainted_phis.sort_by_key(|&(pb, pi, _)| (ir.rpo[pb], pi));
+    let header_reach = st.reach[header];
+    let mut valid_phi_conds: HashMap<Value, Vec<(crate::structure::Atom, Bool, bool)>> =
+        HashMap::new();
+    let mut has_header_reach: HashMap<Value, bool> = HashMap::new();
+    valid_phi_conds.insert(start, Vec::new());
+    has_header_reach.insert(start, header_reach != Bool::TRUE);
+
+    for &(pb, pi, pv) in &tainted_phis {
+        let blk = &ir.p.blocks[pb];
+        if ir.rpo[pb] == usize::MAX || blk.preds.iter().any(|&q| ir.rpo[q] >= ir.rpo[pb]) {
+            valid_phi_conds.insert(pv, Vec::new());
+            has_header_reach.insert(pv, false);
+            continue;
+        }
+        let phi = &blk.phis[pi];
+        let mut tainted_edges: Vec<(usize, Value)> = Vec::new();
+        for (edge_idx, &arg) in phi.args.iter().enumerate() {
+            if tainted.contains(&arg) {
+                tainted_edges.push((edge_idx, arg));
             }
         }
+        if tainted_edges.is_empty() {
+            valid_phi_conds.insert(pv, Vec::new());
+            has_header_reach.insert(pv, false);
+            continue;
+        }
+        let hr = tainted_edges
+            .iter()
+            .all(|&(_, arg)| has_header_reach.get(&arg).copied().unwrap_or(false));
+        has_header_reach.insert(pv, hr);
+
+        let mut conds: Vec<(crate::structure::Atom, Bool, bool)> = valid_phi_conds
+            .get(&tainted_edges[0].1)
+            .cloned()
+            .unwrap_or_default();
+        for &(_, arg) in &tainted_edges[1..] {
+            let other = valid_phi_conds.get(&arg);
+            conds.retain(|c| other.is_some_and(|o| o.contains(c)));
+        }
+
+        for mphi in &blk.phis {
+            let Some(edge_masks) = st.phi_masks.get(&mphi.value) else {
+                continue;
+            };
+            let Some(&mb) = st.masks.get(&mphi.value) else {
+                continue;
+            };
+            let atom = crate::structure::Atom::Phi(mphi.value);
+            if st.bools.node(mb) != Some((atom, Bool::FALSE, Bool::TRUE)) {
+                continue;
+            }
+            let expected = match edge_masks.get(tainted_edges[0].0).copied() {
+                Some(Bool::TRUE) => true,
+                Some(Bool::FALSE) => false,
+                _ => continue,
+            };
+            let want = if expected { Bool::TRUE } else { Bool::FALSE };
+            if tainted_edges
+                .iter()
+                .all(|&(ei, _)| edge_masks.get(ei).copied() == Some(want))
+            {
+                let item = (atom, mb, expected);
+                if !conds.contains(&item) {
+                    conds.push(item);
+                }
+            }
+        }
+
+        valid_phi_conds.insert(pv, conds);
+    }
+
+    // 3. Verify every explicit outside use is SAT-disjoint from the lane
+    //    constraints on `v`. First run exact linear-time O(|BDD|) restriction
+    //    by `Atom::Phi` constraints, then fall back to `meet_seen` with
+    //    `header_reach` if needed.
+    let mut meets = crate::structure::Meets::default();
+    for (v, u) in explicit_uses {
+        let load_cond = make_load_cond(st, u);
+        if load_cond.is_empty() {
+            return false;
+        }
+        let phi_conds = valid_phi_conds.get(&v).map(Vec::as_slice).unwrap_or(&[]);
+        if !phi_conds.is_empty() {
+            let mut fixed: HashMap<crate::structure::Atom, bool> =
+                HashMap::with_capacity(phi_conds.len());
+            let mut contradiction = false;
+            for &(atom, _, expected) in phi_conds {
+                if let Some(&prev) = fixed.get(&atom)
+                    && prev != expected
+                {
+                    contradiction = true;
+                    break;
+                }
+                fixed.insert(atom, expected);
+            }
+            if contradiction
+                || load_cond
+                    .iter()
+                    .any(|&(b, want)| !st.bools.sat_under_atoms(b, want, &fixed))
+            {
+                continue;
+            }
+        }
+        if has_header_reach.get(&v).copied().unwrap_or(false) {
+            let mut cond = load_cond;
+            for &(_, mb, expected) in phi_conds {
+                cond.push((mb, expected));
+            }
+            cond.push((header_reach, true));
+            if !st.bools.meet_seen(&cond, &mut meets) {
+                continue;
+            }
+        }
+        return false;
     }
     true
 }
@@ -5820,7 +5975,14 @@ fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &Ha
                     continue;
                 }
                 let ui = ir.inst(u);
+                // Only follow `v_mov_b32` / `s_mov_b32` copies where `v` is the explicit
+                // source operand — never an implicit old-destination VGPR overwrite
+                // (e.g. `v_mov_b32 v_inst, v_zero` resetting the register for a later query!).
                 if matches!(ui.name(), "v_mov_b32" | "s_mov_b32")
+                    && ui
+                        .reads
+                        .iter()
+                        .any(|&(reg, rv)| rv == v && is_explicit_read(ui, reg))
                     && let Some(w) = primary_write(ui)
                     && set.insert(w)
                 {
@@ -6816,7 +6978,10 @@ impl<'a> Lower<'a> {
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
             for &(_, kind, init_phi) in &q.live_outs {
                 let iv = match kind {
-                    LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
+                    LiveOutKind::IterOverflowZero => zero,
+                    LiveOutKind::DeadZero => init_phi
+                        .and_then(|hp| self.i32_of(hp).ok())
+                        .unwrap_or(zero),
                     LiveOutKind::Accumulator(ai) => acc_inits[ai],
                     LiveOutKind::CommittedRayT => tmax_i32,
                     _ => init_phi
@@ -7241,10 +7406,12 @@ impl<'a> Lower<'a> {
         let final_blk = if let Some((_, merge_blk, live_inits)) = active_guard {
             self.s.m.terminate(done_blk, Term::Br(merge_blk));
             self.cur = merge_blk;
-            for ((&(val, kind, _), &rq_v), &init_v) in
+            for ((&(val, kind, init_phi), &rq_v), &init_v) in
                 q.live_outs.iter().zip(&rq_live_vals).zip(&live_inits)
             {
-                let merged = if matches!(kind, LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero) {
+                let merged = if matches!(kind, LiveOutKind::IterOverflowZero)
+                    || (matches!(kind, LiveOutKind::DeadZero) && init_phi.is_none())
+                {
                     zero
                 } else {
                     let phi = self.s.m.phi(merge_blk, i32t);
@@ -7553,6 +7720,70 @@ mod tests {
     }
 
     #[test]
+    fn expand_ptr_vals_ignores_implicit_old_dst_on_v_mov_overwrite() {
+        // v1 = 1 (instance ptr root); v2 = 2 (unrelated zero/init);
+        // v3 = v_mov_b32 v1 (explicit copy -> MUST expand);
+        // v1 = v_mov_b32 v2 (overwrites v1; old v1 is only an implicit old-dst read -> MUST NOT expand!).
+        let words: &[u32] = &[
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7E04_0282, // v_mov_b32 v2, 2
+            0x7E06_0301, // v_mov_b32 v3, v1
+            0x7E02_0302, // v_mov_b32 v1, v2
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).unwrap();
+        let ir = IrIndex::build(&p);
+        let root_v1 = p.blocks[0].insts[0].write(Reg::V(1)).unwrap();
+        let copy_v3 = p.blocks[0].insts[2].write(Reg::V(3)).unwrap();
+        let overwritten_v1 = p.blocks[0].insts[3].write(Reg::V(1)).unwrap();
+        let roots = HashSet::from([root_v1]);
+        let allowed = HashSet::from([0usize]);
+        let expanded = expand_ptr_vals(&ir, &roots, &allowed);
+        assert!(expanded.contains(&root_v1));
+        assert!(expanded.contains(&copy_v3), "explicit v_mov_b32 copy must propagate");
+        assert!(
+            !expanded.contains(&overwritten_v1),
+            "v_mov_b32 overwrite must not propagate taint through implicit old-dst read"
+        );
+    }
+
+    #[test]
+    fn disjoint_outside_recognizes_atom_phi_else_branch() {
+        // Models the `if (v0 == 0) { v1 = 5; } else { v2 = v1 + v3; }` RDNA2 pattern
+        // where `s_andn2_b32 exec, s3, exec` at the `else` merge block creates an
+        // `Atom::Phi(exec)` that is `true` on the `then` edge and `false` on the `else` path.
+        let words: &[u32] = &[
+            // B0: v1 = 1; s3 = exec; v_cmpx_eq_u32 0, v0; s_cbranch_execz -> B2
+            0x7E02_0281, // 0: v_mov_b32 v1, 1
+            0xBE83_037E, // 4: s_mov_b32 s3, exec_lo
+            0x7DA4_0080, // 8: v_cmpx_eq_u32 0, v0
+            0xBF88_0002, // 12: s_cbranch_execz +2 -> word 6 (B2)
+            // B1 (simulated BVH loop block): v1 = 5; s_mov_b32 exec, s4 (saved active = true)
+            0x7E02_0285, // 16: v_mov_b32 v1, 5
+            0xBEFE_037E, // 20: s_mov_b32 exec_lo, exec_lo
+            // B2 (`else` merge): s_andn2_b32 exec, s3, exec; s_cbranch_execz -> B4
+            0x8A7E_7E03, // 24: s_andn2_b32 exec_lo, s3, exec_lo
+            0xBF88_0001, // 28: s_cbranch_execz +1 -> word 9 (B4)
+            // B3 (`else` body): v2 = v1 + v3
+            0x4A04_0701, // 32: v_add_nc_u32 v2, v1, v3
+            // B4: s_endpgm
+            0xBF81_0000, // 36: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let ir = IrIndex::build(&p);
+        let loop_v1 = p.blocks[1].insts[0].write(Reg::V(1)).unwrap();
+        let loop_blocks = HashSet::from([1usize]);
+        let other_skipped = HashSet::new();
+        assert!(
+            is_only_implicit_or_disjoint_outside(&ir, &st, 1, loop_v1, &loop_blocks, &other_skipped),
+            "else-branch read of v1 must be proven disjoint from then-branch def via Atom::Phi"
+        );
+    }
+
+    #[test]
     fn lift_cached_gta6_rt_shaders() {
         let path = std::env::var("VICTORY_KNOWN_SHADERS").unwrap_or_else(|_| {
             if cfg!(windows) {
@@ -7637,7 +7868,9 @@ mod tests {
                             || name.starts_with("CS_GatherAlphaVBuffer")
                             || name.starts_with("CS_PPR_Raytrace")
                             || name.starts_with("CS_RaytraceVBuffer")
-                            || name.starts_with("CS_RaytraceShadows");
+                            || name.starts_with("CS_RaytraceShadows")
+                            || (name.starts_with("CS_RTShadowTrace32")
+                                && name.contains("FarOnly"));
                         assert!(
                             !expect_zero_mem || !has_mem,
                             "lifted shader {hex} {name} still references SLOT_MEMORY (un-lifted BVH attr load)"
