@@ -38,7 +38,9 @@ mod halves;
 #[path = "wave32.rs"]
 mod wave32;
 
-pub(super) use wave32::{all_lane_blocks, branches_around, wide_is_uniform_safe};
+pub(super) use wave32::{
+    all_lane_blocks, all_lane_blocks_ordered_lds, branches_around, wide_is_uniform_safe,
+};
 use wave32::lane_uniform;
 
 type Why = &'static str;
@@ -79,12 +81,21 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// Single-wave LDS shader on a non-RDNA host that needed a non-all-lane fence fallback
+    /// (caller should retry `without_early_outs` / `without_skips` to get exact `BAR.SYNC`).
+    pub lds_loose_single_wave: bool,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Number of `dx.op.barrier` calls emitted during lowering.
+    #[cfg(test)]
+    pub barriers: u32,
+    /// Number of `dx.op.waveActiveBallot` calls emitted by `safe_read_lane`.
+    #[cfg(test)]
+    pub safe_lane_guards: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -133,7 +144,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, counted).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -362,11 +373,26 @@ struct Lower<'a> {
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
     fence_only: HashSet<usize>,
-    /// A group barrier before every LDS access (a console wave run as two host waves).
+    /// A group barrier before every LDS access (a console wave run as two host waves,
+    /// or a single-wave compute shader with LDS on a non-RDNA ITS host).
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// Fallback for single-wave LDS on non-RDNA when a non-all-lane region still mixes LDS
+    /// reads and writes: emit a fence-only shared-memory barrier (`mode = 8`, no group wait)
+    /// before non-all-lane LDS accesses so they stay ordered without deadlock risk.
+    lds_div_fence: bool,
+    /// True when single-wave LDS on non-RDNA fell back to `lds_div_fence` so `emit()`
+    /// can retry `without_early_outs` / `without_skips` to obtain exact `BAR.SYNC` ordering.
+    lds_loose_single_wave: bool,
+    /// Whether the most recent `split_lds` access in the current block was a read with no
+    /// intervening LDS write, atomic, or barrier (avoids redundant read-after-read barriers).
+    last_lds_was_read: bool,
+    #[cfg(test)]
+    barriers: u32,
+    #[cfg(test)]
+    safe_lane_guards: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -839,7 +865,12 @@ fn meeting_mode() -> u32 {
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
-fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option<Vec<(bool, bool)>> {
+fn lds_meetings(
+    p: &crate::ir::Program,
+    st: &Structured,
+    all: &[bool],
+    rq: &rayquery::Plan,
+) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -873,7 +904,10 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
             continue;
         }
         let r = find(&mut region, b);
-        for i in &block.insts {
+        for (idx, i) in block.insts.iter().enumerate() {
+            if rq.is_eliminated(b, idx) {
+                continue;
+            }
             let name = i.name();
             if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
                 continue;
@@ -1109,6 +1143,14 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     let result = translate();
     FIRST_HALF_PAIRS.set(before);
     result
+}
+
+/// Whether single-wave compute shaders (`group <= wave`) with live LDS emit barriers
+/// on non-RDNA hosts (NVIDIA Volta+/Blackwell ITS does not execute a warp in lockstep
+/// across divergent branches or order shared-memory stores/loads without a barrier).
+/// `VICTORY_SINGLE_WAVE_LDS_SYNC=0` disables this for diagnostic A/B testing.
+fn single_wave_lds_sync() -> bool {
+    std::env::var_os("VICTORY_SINGLE_WAVE_LDS_SYNC").is_none_or(|v| v != "0")
 }
 
 /// Whether programs with console lanes in groups of several host waves take their console
@@ -1355,7 +1397,7 @@ fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Addre
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, counted: bool) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1397,11 +1439,14 @@ impl<'a> Lower<'a> {
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
         let mut console_lanes = false;
-        // LDS accesses get a group barrier each (a console wave split in two host waves)
+        // LDS accesses get a group barrier each (a console wave split in two host waves,
+        // or a single-wave compute shader with LDS on a non-RDNA ITS host)
         let mut split_lds = false;
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
+        let mut lds_div_fence = false;
+        let mut lds_loose_single_wave = false;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
@@ -1474,7 +1519,7 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
+                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, rq_ref) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }
@@ -1534,7 +1579,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(p, x.st, &x.res.waterfall.reads) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, &all, rq_ref).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -1542,6 +1587,68 @@ impl<'a> Lower<'a> {
                     }
                     why.sort_unstable();
                     eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
+                }
+            }
+            // Single-wave compute shaders (`group <= wave`, e.g. wave32 `[4,8,1]` or `[32,1,1]`)
+            // share LDS within their wave without explicit `s_barrier` on RDNA2, relying on
+            // lockstep execution and implicit intra-wave LDS ordering. On non-RDNA hosts
+            // (NVIDIA Volta+/Blackwell ITS), omitting DXIL barriers lets the compiler hoist
+            // or reorder `@lds` loads across divergent branches (e.g. Lane-0 tile-ID broadcasts
+            // in `CS_GenerateShadowMasks_Checkerboard` and `CS_TraceShadowRays_Checkerboard`),
+            // corrupting all 31 non-zero lanes. Emit barriers at every all-lane LDS access /
+            // meeting, with a deadlock-free fence-only (`mode = 8`) fallback for non-all-lane
+            // regions or `counted` partial-group dispatches.
+            if !split_lds
+                && s.lds_dwords > 0
+                && group <= wave
+                && host_rdna() == 0
+                && single_wave_lds_sync()
+            {
+                let lds = |i: &Inst| {
+                    matches!(i.fields, Fields::Ds { .. })
+                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                };
+                if counted {
+                    split_lds = true;
+                    lds_div_fence = true;
+                    lds_meet = Some((
+                        vec![false; p.blocks.len()],
+                        vec![(false, false); p.blocks.len()],
+                    ));
+                } else {
+                    let ordered_all = if super::group_sync() != 0 {
+                        all_lane_blocks_ordered_lds(p, x.st, &x.res.waterfall.reads)
+                    } else {
+                        all_lane_blocks(p, x.st, &x.res.waterfall.reads)
+                    };
+                    if let Some(all) = ordered_all {
+                        let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
+                            blk.insts.iter().enumerate().all(|(i, inst)| {
+                                rq.is_eliminated(b, i)
+                                    || !lds(inst)
+                                    || all.get(b).copied().unwrap_or(false)
+                            })
+                        });
+                        split_lds = true;
+                        if !ok {
+                            if let Some(meet) = lds_meetings(p, x.st, &all, rq_ref) {
+                                lds_meet = Some((all, meet));
+                            } else {
+                                lds_loose_single_wave = true;
+                                lds_div_fence = true;
+                                lds_meet = with_loose_lds(|| lds_meetings(p, x.st, &all, rq_ref))
+                                    .map(|meet| (all, meet));
+                            }
+                        }
+                    } else {
+                        split_lds = true;
+                        lds_loose_single_wave = true;
+                        lds_div_fence = true;
+                        lds_meet = Some((
+                            vec![false; p.blocks.len()],
+                            vec![(false, false); p.blocks.len()],
+                        ));
+                    }
                 }
             }
             if wave == 32 && x.native.wave64 {
@@ -1715,6 +1822,13 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            lds_div_fence,
+            lds_loose_single_wave,
+            last_lds_was_read: false,
+            #[cfg(test)]
+            barriers: 0,
+            #[cfg(test)]
+            safe_lane_guards: 0,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -2461,6 +2575,7 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            self.last_lds_was_read = false;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -2499,8 +2614,10 @@ impl<'a> Lower<'a> {
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let lds_loose_single_wave = self.lds_loose_single_wave;
         Ok(Lowered {
             wave_size,
+            lds_loose_single_wave,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -2511,6 +2628,10 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            barriers: self.barriers,
+            #[cfg(test)]
+            safe_lane_guards: self.safe_lane_guards,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -5040,6 +5161,10 @@ impl<'a> Lower<'a> {
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let yes = self.s.m.bool(true);
         let mask = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        #[cfg(test)]
+        {
+            self.safe_lane_guards += 1;
+        }
         let lo = self.s.m.extract(c, mask, 0);
         let hi = self.s.m.extract(c, mask, 1);
         let lower = self.s.m.cmp(c, pred::IULT, lane, k32);
@@ -5158,9 +5283,9 @@ impl<'a> Lower<'a> {
             // the title's checkerboard shadow-mask generators read their
             // neighbours' samples with it; without them every shadowed light
             // was multiplied by an empty mask.)
-            // shortcut: a source lane that is not at this instruction on the
-            // host (it left through a branch, not a guard) is read as the
-            // host gives it; the console reads 0.
+            // Use `safe_read_lane` on non-RDNA hosts so reading a lane that
+            // diverged via a branch deterministically yields 0 (matching RDNA2
+            // EXEC masking instead of undefined NVIDIA `SHFL.IDX` results).
             self.cross_lane(false)?;
             if self.exchange.as_ref().is_some_and(|e| !e.1) {
                 // a console wave of 64 run as two host waves: the lane named
@@ -5182,7 +5307,7 @@ impl<'a> Lower<'a> {
                 }
                 None => x,
             };
-            let r = self.read_lane(x, src);
+            let r = self.safe_read_lane(x, src);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -5529,13 +5654,36 @@ impl<'a> Lower<'a> {
         if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
-            // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let is_read = name.starts_with("ds_read");
+            if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
+                // Lanes meet before LDS writes and before the first LDS read after any
+                // potential write, keeping intra-wave LDS order without redundant barriers
+                // between back-to-back reads in the same block.
+                if !is_read || !self.last_lds_was_read {
+                    let mode = self.s.m.i32(meeting_mode());
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                    #[cfg(test)]
+                    {
+                        self.barriers += 1;
+                    }
+                }
+                self.last_lds_was_read = is_read;
+            } else if self.lds_div_fence {
+                // Non-all-lane fallback: shared-memory fence only (no group wait,
+                // cannot deadlock on divergent lanes).
+                if !is_read || !self.last_lds_was_read {
+                    let mode = self.s.m.i32(8);
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                    #[cfg(test)]
+                    {
+                        self.barriers += 1;
+                    }
+                }
+                self.last_lds_was_read = is_read;
+            }
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
@@ -5552,6 +5700,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.last_lds_was_read = false;
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
@@ -5617,9 +5766,14 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.last_lds_was_read = false;
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        #[cfg(test)]
+        {
+            self.barriers += 1;
+        }
     }
 
     /// Whether `v` is a register no program reads as a number: a descriptor dword without
@@ -14093,8 +14247,9 @@ mod tests {
         let st = structure::structure_wide(&p, &wide).unwrap();
         assert!(super::wide_is_uniform_safe(&p, &st, &[]));
 
-        // 2. LDS write inside a non-widened divergent branch -> unsafe.
-        let unsafe_lds_words = [
+        // 2. Write-only LDS inside a non-widened divergent branch -> safe via all-lane
+        //    `lds_meetings` boundaries (no barrier emitted inside the divergent block).
+        let write_only_lds_words = [
             0x7D84_0080, // blk 0: v_cmp_eq_u32 vcc, 0, v0
             0xBE84_246A, //        s_and_saveexec_b64 s[4:5], vcc
             0xBF88_0002, //        s_cbranch_execz -> blk 2 (NOT widened)
@@ -14103,9 +14258,191 @@ mod tests {
             0xBEFE_0404, // blk 2: s_mov_b64 exec, s[4:5]
             S_ENDPGM,
         ];
-        let code: Vec<u8> = unsafe_lds_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code: Vec<u8> = write_only_lds_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        assert!(super::wide_is_uniform_safe(&p, &st, &[]));
+
+        // 3. Mixed LDS write + read inside one non-widened divergent branch -> unsafe.
+        let mixed_lds_words = [
+            0x7D84_0080, // blk 0: v_cmp_eq_u32 vcc, 0, v0
+            0xBE84_246A, //        s_and_saveexec_b64 s[4:5], vcc
+            0xBF88_0004, //        s_cbranch_execz -> blk 2 (NOT widened)
+            0xD834_0000,
+            0x0000_0100, // blk 1: ds_write_b32 v0, v1
+            0xD8D8_0000,
+            0x0200_0000, //        ds_read_b32 v2, v0
+            0xBEFE_0404, // blk 2: s_mov_b64 exec, s[4:5]
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = mixed_lds_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = ir::build(&code, true, 16).unwrap();
         let st = structure::structure(&p).unwrap();
         assert!(!super::wide_is_uniform_safe(&p, &st, &[]));
+
+        // 4. All-lane wave ballot (`v_cmp_ne_u32` of a VGPR modified inside a divergent
+        //    diamond) feeding a uniform scalar branch that wraps a widened block
+        //    (`CS_ClusterLightsWorldSpace` B104 -> B106 -> B109) -> safe because both
+        //    halves exchange the all-lane ballot across LDS.
+        let ballot_branch_words = [
+            0x7E02_0280, // blk 0: v_mov_b32 v1, 0
+            0x7D84_0080, //        v_cmp_eq_u32 vcc, 0, v0
+            0xBE84_246A, //        s_and_saveexec_b64 s[4:5], vcc
+            0xBF88_0001, //        s_cbranch_execz -> blk 2 (NOT widened)
+            0x7E02_0281, // blk 1: v_mov_b32 v1, 1
+            0xBEFE_0404, // blk 2 (all-lane): s_mov_b64 exec, s[4:5]
+            0xD4C5_001A,
+            0x0002_0280, //        v_cmp_ne_u32 s[26:27], 0, v1 (wave ballot!)
+            0xBF07_801A, //        s_cmp_lg_u32 s26, 0
+            0xBF84_0004, //        s_cbranch_scc0 -> blk 5
+            0x7D84_0080, // blk 3: v_cmp_eq_u32 vcc, 0, v0
+            0xBE86_246A, //        s_and_saveexec_b64 s[6:7], vcc
+            0xBF88_0001, //        s_cbranch_execz -> blk 5 (widened!)
+            0x7E04_0281, // blk 4: v_mov_b32 v2, 1
+            0xBEFE_0406, // blk 5: s_mov_b64 exec, s[6:7]
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = ballot_branch_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 16).unwrap();
+        let wide = std::collections::HashSet::from([3usize]);
+        let st = structure::structure_wide(&p, &wide).unwrap();
+        assert!(super::wide_is_uniform_safe(&p, &st, &[]));
+    }
+
+    #[test]
+    fn all_lane_blocks_proves_uniform_vgpr_loop_counter_latch() {
+        // Wave64 counted loop whose counter lives in a VGPR (`CS_IrradianceCache_IntegrateIrradianceSH`
+        // B29..B31): v4 = 0; loop { v5 = v4 + 1; vcc = (5 < v5); v4 = v5; if (vcc == 0) continue; }
+        let words = [
+            0x7E08_0280, // blk 0: v_mov_b32 v4, 0
+            0xBF82_0001, //        s_branch -> blk 2 (loop latch/header)
+            0x7E08_0305, // blk 1 (back-edge): v_mov_b32 v4, v5
+            // blk 2:
+            0x4A0A_0881, //        v_add_nc_u32 v5, 1, v4
+            0xD481_006A,
+            0x0002_0A85, //        v_cmp_lt_i32 vcc, 5, v5
+            0x87EA_7E6A, //        s_and_b64 vcc, exec, vcc
+            0xBF86_FFFA, //        s_cbranch_vccz -> blk 1
+            S_ENDPGM,    // blk 3: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let all = super::all_lane_blocks(&p, &st, &[]).unwrap();
+        assert_eq!(all, vec![true, true, true, true]);
+    }
+
+    #[test]
+    fn ds_bpermute_guards_inactive_lanes_on_non_rdna() {
+        // ds_bpermute_b32 v1, v0, v0; ds_write_b32 v0, v1; s_endpgm
+        let words = [
+            0xDACC_0000,
+            0x0100_0000, // ds_bpermute_b32 v1, v0, v0
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let prev_rdna = super::TEST_RDNA.replace(Some(0));
+        let non_rdna = lower_wave(&words, vec![], vec![], false).unwrap();
+        super::TEST_RDNA.set(Some(1));
+        let rdna = lower_wave(&words, vec![], vec![], false).unwrap();
+        super::TEST_RDNA.set(prev_rdna);
+        super::TEST_HOST_WAVE.set(prev_wave);
+
+        assert!(non_rdna.wave_ops && rdna.wave_ops);
+        assert!(
+            non_rdna.safe_lane_guards > 0 && rdna.safe_lane_guards == 0,
+            "non-RDNA ds_bpermute_b32 should emit active-lane ballot guard"
+        );
+        assert!(
+            non_rdna.dxil.len() > rdna.dxil.len(),
+            "non-RDNA ds_bpermute_b32 should emit more IR than bare RDNA WaveReadLaneAt"
+        );
+    }
+
+    #[test]
+    fn single_wave_lds_emits_barriers_on_non_rdna_only() {
+        // Single-wave [32,1,1] compute shader with LDS write+read and no explicit s_barrier.
+        let words = [
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xD834_0000,
+            0x0000_0002, // ds_write_b32 v2, v0
+            0xD8D8_0000,
+            0x0100_0002, // ds_read_b32 v1, v2
+            0xD834_0004,
+            0x0000_0102, // ds_write_b32 v2, v1 offset:4
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (2 << 1),
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
+        let prev_rdna = super::TEST_RDNA.replace(Some(0));
+        let non_rdna = lower(&parts).unwrap();
+        super::TEST_RDNA.set(Some(1));
+        let rdna = lower(&parts).unwrap();
+        super::TEST_RDNA.set(prev_rdna);
+        super::TEST_HOST_WAVE.set(prev_wave);
+
+        assert!(
+            non_rdna.barriers >= 3,
+            "single-wave LDS shader must emit dx.op.barrier on non-RDNA ITS hosts (got {})",
+            non_rdna.barriers
+        );
+        assert_eq!(
+            rdna.barriers, 0,
+            "single-wave LDS shader without s_barrier should not add extra barriers on RDNA hosts"
+        );
+        assert!(!non_rdna.lds_loose_single_wave);
+    }
+
+    #[test]
+    fn all_lane_blocks_ordered_lds_marks_uniform_lds_read_branch() {
+        // Wave32 tile-ID broadcast pattern (`559d9f01`):
+        // v2 = 0; v5 = ds_read_b32(v2); if (v5 < 256) { ... }
+        let words = [
+            0x7E04_0280, // blk 0: v_mov_b32 v2, 0
+            0xD8D8_0000,
+            0x0500_0002, //        ds_read_b32 v5, v2
+            0x7D88_0AFF,
+            0x0000_0100, //        v_cmp_gt_u32 vcc_lo, 256, v5
+            0x876A_7E6A, //        s_and_b32 vcc_lo, vcc_lo, exec_lo
+            0xBF86_0001, //        s_cbranch_vccz -> blk 2
+            0x7E02_0281, // blk 1: v_mov_b32 v1, 1
+            S_ENDPGM,    // blk 2: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let plain = super::all_lane_blocks(&p, &st, &[]).unwrap();
+        let ordered = super::all_lane_blocks_ordered_lds(&p, &st, &[]).unwrap();
+        assert_eq!(plain, vec![true, false, true]);
+        assert_eq!(ordered, vec![true, true, true]);
     }
 }

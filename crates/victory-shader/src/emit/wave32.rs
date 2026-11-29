@@ -18,9 +18,29 @@ pub(crate) fn all_lane_blocks(
     st: &Structured,
     waterfall_reads: &[Value],
 ) -> Option<Vec<bool>> {
+    all_lane_blocks_impl(p, st, waterfall_reads, false)
+}
+
+/// [`all_lane_blocks`] when all-lane LDS accesses are barrier-ordered: also discovers
+/// wave-uniform branches in wave32 programs, including `v_cmp_*` on `ds_read_b32` at a
+/// uniform address (such as `@lds[0]` tile-id broadcasts).
+pub(crate) fn all_lane_blocks_ordered_lds(
+    p: &Program,
+    st: &Structured,
+    waterfall_reads: &[Value],
+) -> Option<Vec<bool>> {
+    all_lane_blocks_impl(p, st, waterfall_reads, true)
+}
+
+fn all_lane_blocks_impl(
+    p: &Program,
+    st: &Structured,
+    waterfall_reads: &[Value],
+    ordered_lds: bool,
+) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in lane_regions(p, st, waterfall_reads)? {
+    for (_, region) in lane_regions_impl(p, st, waterfall_reads, ordered_lds)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -36,6 +56,15 @@ fn lane_regions(
     p: &Program,
     st: &Structured,
     waterfall_reads: &[Value],
+) -> Option<Vec<(usize, Vec<bool>)>> {
+    lane_regions_impl(p, st, waterfall_reads, false)
+}
+
+fn lane_regions_impl(
+    p: &Program,
+    st: &Structured,
+    waterfall_reads: &[Value],
+    ordered_lds: bool,
 ) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -117,7 +146,7 @@ fn lane_regions(
             }
             regions.push((d, seen));
         }
-        if !p.wave64 || regions.is_empty() {
+        if (!p.wave64 && !ordered_lds) || regions.is_empty() {
             return Some(regions);
         }
         let mut all = vec![true; n];
@@ -126,83 +155,306 @@ fn lane_regions(
                 all[b] = false;
             }
         }
-        // Monotone discovery of scalar-only `v_cmp_*` (GFX10 has no scalar FP compare,
-        // so uniform float tests compile to `v_cmp_* s[a:b], sX, const` + `s_and_b64 vcc, exec`).
-        let mut uniform_scalars: HashSet<Value> = p
-            .inputs
-            .iter()
-            .filter(|&&(r, v)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && !is_mask(v))
-            .map(|&(_, v)| v)
-            .collect();
-        let mut next_cmps = uniform_cmps.clone();
-        for &b in &rpo {
-            let block = &p.blocks[b];
-            let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
-            if whole {
-                for phi in &block.phis {
-                    if matches!(phi.reg, Reg::S(c) if c != EXEC && c != EXEC + 1)
-                        && !is_mask(phi.value)
-                        && phi.args.iter().all(|a| uniform_scalars.contains(a))
-                    {
-                        uniform_scalars.insert(phi.value);
+        // Monotone discovery of wave-uniform `v_cmp_*` (GFX10 has no scalar FP compare,
+        // so uniform float tests compile to `v_cmp_* s[a:b], sX, const` + `s_and_b64 vcc, exec`,
+        // and uniform loop counters often live in VGPRs such as `v37 = v45 + 1; v_cmp_lt_i32`).
+        // With `ordered_lds`, also tracks barrier-ordered `ds_read_b32` at uniform addresses
+        // (e.g. `@lds[0]` tile IDs).
+        let is_pure_uniform_valu = |name: &str, v: &crate::gfx10::Valu| {
+            v.dpp.is_none()
+                && v.sdwa.is_none()
+                && !name.starts_with("v_cmp")
+                && !name.starts_with("v_cmpx")
+                && !name.starts_with("v_mbcnt")
+                && !name.contains("lane")
+                && matches!(v.dst, Some(Operand::Vector { dwords: 1, .. }))
+        };
+        // Greatest fixed point of wave-uniform scalars, SCCs, and VGPRs over any block set
+        // `scope`, computed in O(V + E) time via a reverse-dependency worklist.
+        let discover_uniform = |scope: &[bool]| -> (HashSet<Value>, HashSet<Value>, HashSet<Value>) {
+            let mut u_s: HashSet<Value> = p
+                .inputs
+                .iter()
+                .filter(|&&(r, v)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && !is_mask(v))
+                .map(|&(_, v)| v)
+                .collect();
+            let mut u_scc: HashSet<Value> = HashSet::new();
+            let mut u_v: HashSet<Value> = HashSet::new();
+            // Reverse edges: dep -> dependent values (kind: 0=scalar, 1=scc, 2=vgpr).
+            let mut s_users: HashMap<Value, Vec<(u8, Value)>> = HashMap::new();
+            let mut v_users: HashMap<Value, Vec<Value>> = HashMap::new();
+            let mut drop_s: Vec<Value> = Vec::new();
+            let mut drop_v: Vec<Value> = Vec::new();
+            let mut s_defs: Vec<(Value, Vec<Value>)> = Vec::new();
+            let mut scc_defs: Vec<(Value, Vec<Value>)> = Vec::new();
+            let mut v_defs: Vec<(Value, Vec<Value>, Vec<Value>)> = Vec::new();
+            for &b in &rpo {
+                if !scope.get(b).copied().unwrap_or(false) {
+                    continue;
+                }
+                let block = &p.blocks[b];
+                let whole = block.preds.iter().all(|&q| scope.get(q).copied().unwrap_or(false));
+                if whole {
+                    for phi in &block.phis {
+                        if matches!(phi.reg, Reg::S(c) if c != EXEC && c != EXEC + 1)
+                            && !is_mask(phi.value)
+                            && !phi.args.is_empty()
+                        {
+                            u_s.insert(phi.value);
+                            s_defs.push((phi.value, phi.args.clone()));
+                        } else if matches!(phi.reg, Reg::V(_)) && !phi.args.is_empty() {
+                            u_v.insert(phi.value);
+                            v_defs.push((phi.value, Vec::new(), phi.args.clone()));
+                        }
                     }
                 }
-            }
-            if !all[b] {
-                continue;
-            }
-            for inst in &block.insts {
-                let name = inst.name();
-                match &inst.fields {
-                    Fields::Sop { .. } | Fields::Smem { .. } => {
-                        let ok = inst.reads.iter().all(|&(r, v)| match r {
-                            Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
-                            Reg::S(_) => uniform_scalars.contains(&v) && !is_mask(v),
-                            Reg::Scc => true,
-                            Reg::V(_) => false,
-                        });
-                        if ok {
-                            for &(r, v) in &inst.writes {
-                                if matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1)
-                                    && !is_mask(v)
-                                {
-                                    uniform_scalars.insert(v);
+                for (i, inst) in block.insts.iter().enumerate() {
+                    let name = inst.name();
+                    let unguarded = st
+                        .guards
+                        .get(b)
+                        .and_then(|g| g.get(i))
+                        .copied()
+                        .flatten()
+                        .is_none();
+                    match &inst.fields {
+                        Fields::Sop { .. } | Fields::Smem { .. } => {
+                            let ok = inst.reads.iter().all(|&(r, v)| match r {
+                                Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
+                                Reg::S(_) => !is_mask(v),
+                                Reg::Scc => !st.scc_some.contains_key(&v),
+                                Reg::V(_) => false,
+                            });
+                            if ok {
+                                let deps: Vec<Value> = inst
+                                    .reads
+                                    .iter()
+                                    .filter(|&&(r, _)| !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc)
+                                    .map(|&(_, v)| v)
+                                    .collect();
+                                for &(r, w) in &inst.writes {
+                                    if matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && !is_mask(w) {
+                                        u_s.insert(w);
+                                        s_defs.push((w, deps.clone()));
+                                    } else if r == Reg::Scc && !st.scc_some.contains_key(&w) {
+                                        u_scc.insert(w);
+                                        scc_defs.push((w, deps.clone()));
+                                    }
                                 }
                             }
                         }
-                    }
-                    Fields::Valu(v)
-                        if !local_waves
-                            && matches!(name, "v_readlane_b32" | "v_readfirstlane_b32") =>
-                    {
-                        if let Some(Operand::Scalar { code, .. }) = v.dst
-                            && let Some(w) = inst.write(Reg::S(code))
-                            && !waterfall_reads.contains(&w)
-                            && !is_mask(w)
+                        Fields::Valu(v)
+                            if !local_waves
+                                && matches!(name, "v_readlane_b32" | "v_readfirstlane_b32") =>
                         {
-                            uniform_scalars.insert(w);
+                            if let Some(Operand::Scalar { code, .. }) = v.dst
+                                && let Some(w) = inst.write(Reg::S(code))
+                                && !waterfall_reads.contains(&w)
+                                && !is_mask(w)
+                            {
+                                u_s.insert(w);
+                            }
+                        }
+                        Fields::Valu(v) if unguarded && is_pure_uniform_valu(name, v) => {
+                            let mut s_deps = Vec::new();
+                            let mut v_deps = Vec::new();
+                            let mut ok = !v.src.is_empty();
+                            for op in &v.src {
+                                match *op {
+                                    Operand::Vector { reg, dwords: 1 } => {
+                                        if let Some(x) = inst.read(Reg::V(reg)) {
+                                            v_deps.push(x);
+                                        } else {
+                                            ok = false;
+                                        }
+                                    }
+                                    Operand::Scalar { code, dwords: 1 } if code != NULL => {
+                                        if let Some(x) = inst.read(Reg::S(code)) && !is_mask(x) {
+                                            s_deps.push(x);
+                                        } else {
+                                            ok = false;
+                                        }
+                                    }
+                                    Operand::Literal(_) => {}
+                                    Operand::Const(c) if c < 251 => {}
+                                    _ => ok = false,
+                                }
+                            }
+                            if ok
+                                && let Some(Operand::Vector { reg, dwords: 1 }) = v.dst
+                                && let Some(w) = inst.write(Reg::V(reg))
+                            {
+                                u_v.insert(w);
+                                v_defs.push((w, s_deps, v_deps));
+                            }
+                        }
+                        Fields::Ds {
+                            dst: Some(Operand::Vector { reg: dreg, dwords: 1 }),
+                            addr: Some(Operand::Vector { reg: areg, dwords: 1 }),
+                            gds: false,
+                            ..
+                        } if ordered_lds && unguarded && name == "ds_read_b32" => {
+                            if let Some(a) = inst.read(Reg::V(*areg))
+                                && let Some(w) = inst.write(Reg::V(*dreg))
+                            {
+                                u_v.insert(w);
+                                v_defs.push((w, Vec::new(), vec![a]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (w, deps) in s_defs {
+                if deps.iter().any(|d| !u_s.contains(d)) {
+                    if u_s.remove(&w) {
+                        drop_s.push(w);
+                    }
+                } else {
+                    for d in deps {
+                        s_users.entry(d).or_default().push((0, w));
+                    }
+                }
+            }
+            for (w, deps) in scc_defs {
+                if deps.iter().any(|d| !u_s.contains(d)) {
+                    u_scc.remove(&w);
+                } else {
+                    for d in deps {
+                        s_users.entry(d).or_default().push((1, w));
+                    }
+                }
+            }
+            for (w, sd, vd) in v_defs {
+                if sd.iter().any(|d| !u_s.contains(d)) || vd.iter().any(|d| !u_v.contains(d)) {
+                    if u_v.remove(&w) {
+                        drop_v.push(w);
+                    }
+                } else {
+                    for d in sd {
+                        s_users.entry(d).or_default().push((2, w));
+                    }
+                    for d in vd {
+                        v_users.entry(d).or_default().push(w);
+                    }
+                }
+            }
+            while !drop_s.is_empty() || !drop_v.is_empty() {
+                while let Some(s) = drop_s.pop() {
+                    if let Some(us) = s_users.get(&s) {
+                        for &(kind, w) in us {
+                            match kind {
+                                0 if u_s.remove(&w) => drop_s.push(w),
+                                1 => {
+                                    u_scc.remove(&w);
+                                }
+                                2 if u_v.remove(&w) => drop_v.push(w),
+                                _ => {}
+                            }
                         }
                     }
-                    Fields::Valu(v)
-                        if name.starts_with("v_cmp_") && v.dpp.is_none() && v.sdwa.is_none() =>
-                    {
-                        let all_uniform = !v.src.is_empty()
-                            && v.src.iter().all(|op| match *op {
-                                Operand::Vector { .. } => false,
-                                Operand::Scalar { code, dwords: 1 } if code != NULL => inst
-                                    .read(Reg::S(code))
-                                    .is_some_and(|x| uniform_scalars.contains(&x) && !is_mask(x)),
-                                Operand::Scalar { .. } => false,
-                                _ => true,
-                            });
-                        if all_uniform
-                            && let Some(Operand::Scalar { code, .. }) = v.dst
-                            && let Some(lo) = inst.write(Reg::S(code))
-                        {
-                            next_cmps.insert(lo);
+                }
+                while let Some(v) = drop_v.pop() {
+                    if let Some(us) = v_users.get(&v) {
+                        for &w in us {
+                            if u_v.remove(&w) {
+                                drop_v.push(w);
+                            }
                         }
                     }
-                    _ => {}
+                }
+            }
+            (u_s, u_scc, u_v)
+        };
+        let cmp_is_uniform = |b: usize, i: usize, u_s: &HashSet<Value>, u_v: &HashSet<Value>| -> Option<Value> {
+            let inst = &p.blocks[b].insts[i];
+            let name = inst.name();
+            let Fields::Valu(v) = &inst.fields else { return None };
+            if !name.starts_with("v_cmp_") || v.dpp.is_some() || v.sdwa.is_some() || v.src.is_empty() {
+                return None;
+            }
+            let unguarded = st
+                .guards
+                .get(b)
+                .and_then(|g| g.get(i))
+                .copied()
+                .flatten()
+                .is_none();
+            let all_uniform = v.src.iter().all(|op| match *op {
+                Operand::Vector { reg, dwords: 1 } if unguarded => {
+                    inst.read(Reg::V(reg)).is_some_and(|x| u_v.contains(&x))
+                }
+                Operand::Scalar { code, dwords: 1 } if code != NULL => inst
+                    .read(Reg::S(code))
+                    .is_some_and(|x| u_s.contains(&x) && !is_mask(x)),
+                Operand::Literal(_) => true,
+                Operand::Const(c) if c < 251 => true,
+                _ => false,
+            });
+            if all_uniform
+                && let Some(Operand::Scalar { code, .. }) = v.dst
+                && let Some(lo) = inst.write(Reg::S(code))
+            {
+                Some(lo)
+            } else {
+                None
+            }
+        };
+        let (uniform_scalars, _, uniform_vgprs) = discover_uniform(&all);
+        let mut next_cmps = uniform_cmps.clone();
+        for &b in &rpo {
+            if !all[b] {
+                continue;
+            }
+            for i in 0..p.blocks[b].insts.len() {
+                if let Some(lo) = cmp_is_uniform(b, i, &uniform_scalars, &uniform_vgprs) {
+                    next_cmps.insert(lo);
+                }
+            }
+        }
+        // Inductive check for isolated single-branch regions (e.g. a counted loop latch whose
+        // VGPR counter increments inside the loop with no outer divergent branch covering it):
+        // if no other divergent branch covers any block of `region`, then assuming `d` is uniform
+        // makes `cand_all = all | region` all-lane; if `d`'s own branch condition is proven
+        // wave-uniform under `cand_all`, induction over loop iterations proves `d` is uniform.
+        if next_cmps.len() == uniform_cmps.len() {
+            let mut cover = vec![0usize; n];
+            for (_, region) in &regions {
+                for b in (0..n).filter(|&b| region[b]) {
+                    cover[b] += 1;
+                }
+            }
+            for (d, region) in &regions {
+                let isolated = (0..n).all(|b| !region[b] || cover[b] == 1);
+                if !isolated || !region[*d] {
+                    continue;
+                }
+                let LaneExit::Branch { when, .. } = st.exits[*d] else { continue };
+                let sup = st.bools.support(when);
+                if !sup.iter().any(|a| matches!(a, Atom::Lane(_))) {
+                    continue;
+                }
+                let cand_all: Vec<bool> = (0..n).map(|b| all[b] || region[b]).collect();
+                let (u_s, u_scc, u_v) = discover_uniform(&cand_all);
+                let mut cand_cmps = next_cmps.clone();
+                for b in (0..n).filter(|&b| region[b]) {
+                    for i in 0..p.blocks[b].insts.len() {
+                        if let Some(lo) = cmp_is_uniform(b, i, &u_s, &u_v) {
+                            cand_cmps.insert(lo);
+                        }
+                    }
+                }
+                let branch_uniform = sup.iter().all(|a| match *a {
+                    Atom::Uniform(u) => u_s.contains(&u) || u_scc.contains(&u),
+                    Atom::Lane(v) => cand_cmps.contains(&v),
+                    _ => false,
+                });
+                if branch_uniform {
+                    for a in sup {
+                        if let Atom::Lane(v) = a {
+                            next_cmps.insert(v);
+                        }
+                    }
                 }
             }
         }
@@ -245,14 +497,22 @@ pub(crate) fn wide_is_uniform_safe(
     st: &Structured,
     waterfall_reads: &[Value],
 ) -> bool {
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
     let Some(all) = all_lane_blocks(p, st, waterfall_reads) else {
+        if why {
+            eprintln!("WAVE64-SAFE reject: indirect exit");
+        }
         return false;
     };
     let n = st.exits.len();
-    if st.wide.iter().any(|&b| !all.get(b).copied().unwrap_or(false)) {
+    if let Some(&b) = st.wide.iter().find(|&&b| !all.get(b).copied().unwrap_or(false)) {
+        if why {
+            eprintln!("WAVE64-SAFE reject: widened branch B{b} is not all-lane");
+        }
         return false;
     }
     let mut sync_block = vec![false; n];
+    let mut non_all_lds = false;
     for (b, blk) in p.blocks.iter().enumerate().take(n) {
         if st.wide.contains(&b) {
             sync_block[b] = true;
@@ -262,9 +522,9 @@ pub(crate) fn wide_is_uniform_safe(
             let is_lds = matches!(inst.fields, Fields::Ds { .. })
                 && !(nm.starts_with("ds_swizzle") || nm.contains("permute"));
             if is_lds && !all[b] {
-                return false;
+                non_all_lds = true;
             }
-            if is_lds
+            if (is_lds && all[b])
                 || nm == "s_barrier"
                 || nm == "v_readlane_b32"
                 || nm == "v_readfirstlane_b32"
@@ -289,6 +549,71 @@ pub(crate) fn wide_is_uniform_safe(
             }
             LaneExit::End => {}
             LaneExit::Indirect => return false,
+        }
+    }
+    // Non-all-lane LDS accesses are safe iff strict `lds_meetings` separates reads from
+    // writes across non-all-lane regions (so barriers are emitted ONLY at all-lane region
+    // boundaries, never inside divergent blocks). Mark those all-lane meeting blocks as
+    // `sync_block` so any enclosing uniform branch is verified below.
+    if non_all_lds {
+        let mut region: Vec<usize> = (0..n).collect();
+        fn find(region: &mut [usize], mut b: usize) -> usize {
+            while region[b] != b {
+                region[b] = region[region[b]];
+                b = region[b];
+            }
+            b
+        }
+        for b in 0..n {
+            for &t in &succ[b] {
+                if !all[b] && !all[t] {
+                    let (x, y) = (find(&mut region, b), find(&mut region, t));
+                    region[x] = y;
+                }
+            }
+        }
+        let mut reads = vec![false; n];
+        let mut writes = vec![false; n];
+        for (b, blk) in p.blocks.iter().enumerate().take(n) {
+            if all[b] {
+                continue;
+            }
+            let r = find(&mut region, b);
+            for inst in &blk.insts {
+                let nm = inst.name();
+                if !matches!(inst.fields, Fields::Ds { .. })
+                    || nm.starts_with("ds_swizzle")
+                    || nm.contains("permute")
+                {
+                    continue;
+                }
+                if nm.starts_with("ds_read") {
+                    reads[r] = true;
+                } else {
+                    writes[r] = true;
+                }
+            }
+        }
+        if (0..n).any(|r| reads[r] && writes[r]) {
+            if why {
+                eprintln!("WAVE64-SAFE reject: non-all-lane LDS region mixes reads and writes");
+            }
+            return false;
+        }
+        for b in 0..n {
+            for &t in &succ[b] {
+                if all[b] && !all[t] {
+                    let r = find(&mut region, t);
+                    if reads[r] || writes[r] {
+                        sync_block[b] = true;
+                    }
+                } else if !all[b] && all[t] {
+                    let r = find(&mut region, b);
+                    if reads[r] || writes[r] {
+                        sync_block[t] = true;
+                    }
+                }
+            }
         }
     }
     let words = n.div_ceil(64);
@@ -382,15 +707,26 @@ pub(crate) fn wide_is_uniform_safe(
         let mut visited: HashSet<Value> = work.iter().copied().collect();
         while let Some(cur) = work.pop() {
             if wf.contains(&cur) {
+                if why {
+                    eprintln!("WAVE64-SAFE reject: uniform branch B{d} depends on waterfall read {:?}", cur);
+                }
                 return false;
             }
             let mut stop_at_vgprs = false;
-            if let Some(&(_, nm, is_div)) = def_info.get(&cur) {
+            if let Some(&(db, nm, is_div)) = def_info.get(&cur) {
                 if is_div {
+                    if why {
+                        eprintln!("WAVE64-SAFE reject: uniform branch B{d} depends on divergent {nm} at B{db} ({:?})", cur);
+                    }
                     return false;
                 }
-                if nm == "v_readfirstlane_b32" || nm == "v_readlane_b32" {
-                    // In an all-lane block, both halves exchange the read lane value.
+                if nm == "v_readfirstlane_b32"
+                    || nm == "v_readlane_b32"
+                    || nm.starts_with("v_cmp_")
+                    || nm.starts_with("v_cmpx_")
+                {
+                    // In an all-lane block, both halves exchange the read lane value or
+                    // 64-bit ballot mask across LDS so both halves see identical scalars.
                     stop_at_vgprs = true;
                 }
             }

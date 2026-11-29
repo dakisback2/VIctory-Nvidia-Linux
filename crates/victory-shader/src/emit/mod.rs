@@ -509,7 +509,39 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    let original = emit_program(c, native, p, st, io, res);
+    let original_ex = emit_program_ex(c, native, p, st, io, res);
+    // A single-wave compute shader with live LDS on a non-RDNA ITS host whose original CFG
+    // had a divergent LDS region mixing reads and writes (e.g. behind a screen-edge early-out
+    // or a per-lane skip): retry `without_early_outs` / `without_skips` so all lanes reach
+    // exact `BAR.SYNC` barriers, falling back to `original_ex`'s fence-only form if none fit.
+    if let Ok((_, wave, true)) = &original_ex
+        && *wave != Some(64)
+        && native.stage == HwStage::Cs
+    {
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        for (label, candidate) in [
+            ("without early-outs", ir::without_early_outs(p)),
+            ("without skips", ir::without_skips(p, false)),
+            ("without skips (deep)", ir::without_skips(p, true)),
+        ] {
+            let Some(candidate) = candidate else { continue };
+            if let Ok(st2) = structure::structure(&candidate)
+                && let Ok(io2) = io::raise(&candidate, native)
+                && let Ok(res2) = resource::track(&candidate, &native.layout, native.stage, Some(&st2))
+                && let Ok((shader, w, false)) = emit_program_ex(c, native, &candidate, &st2, &io2, &res2)
+                && w != Some(64)
+            {
+                if why {
+                    eprintln!("SINGLE-WAVE-LDS resolved exact via {label}");
+                }
+                return Ok(shader);
+            }
+        }
+        if why {
+            eprintln!("SINGLE-WAVE-LDS STILL LOOSE (fence-only mode=8!)");
+        }
+    }
+    let original = original_ex.map(|(s, w, _)| (s, w));
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -648,7 +680,7 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
+                if wide_on || driver_loop || wide_option.is_none() {
                     let bases = [
                         deep_form.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -656,8 +688,20 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop, false);
-                        report("wave-wide branches", &again);
+                        let check = if wide_on || driver_loop {
+                            WideCheck::None
+                        } else {
+                            WideCheck::SafeLowOverhead
+                        };
+                        let again = widen(c, native, base, why, driver_loop, check);
+                        report(
+                            if check == WideCheck::SafeLowOverhead {
+                                "wave-wide branches (verified exact)"
+                            } else {
+                                "wave-wide branches"
+                            },
+                            &again,
+                        );
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
                         }
@@ -751,7 +795,7 @@ pub fn emit(
                 Some(p),
             ];
             if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, false, true);
+                let again = widen(c, native, base, why, false, WideCheck::UniformSafe);
                 report("wave-wide branches (verified fallback)", &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
@@ -768,7 +812,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, WideCheck::None);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -803,6 +847,42 @@ pub fn emit(
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WideCheck {
+    None,
+    /// Verified deadlock-free barrier uniformity (used as last resort before dropping).
+    UniformSafe,
+    /// Verified deadlock-free barrier uniformity with bounded overhead (at most 16 widened
+    /// branches and no widened non-SCC cycle branches such as `s_cbranch_execnz` waterfall
+    /// loops or `s_cbranch_vccz` loop latches): preferred over `local waves (APPROXIMATE)`.
+    SafeLowOverhead,
+}
+
+/// Whether branch block `b` is a loop-controlling latch/exit (one edge stays on a cycle
+/// back to `b` while the other leaves it), as opposed to a forward `if`-skip nested inside
+/// an outer loop (where both edges reconverge and can reach `b` again).
+fn is_loop_latch(p: &ir::Program, b: usize) -> bool {
+    let ir::Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+        return false;
+    };
+    let reaches = |start: usize, goal: usize| -> bool {
+        let mut seen = vec![false; p.blocks.len()];
+        let mut stack = vec![start];
+        while let Some(x) = stack.pop() {
+            if x == goal {
+                return true;
+            }
+            if seen[x] {
+                continue;
+            }
+            seen[x] = true;
+            stack.extend(p.blocks[x].exit.successors());
+        }
+        false
+    };
+    reaches(taken, b) ^ reaches(not_taken, b)
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -816,12 +896,13 @@ fn widen(
     p: &ir::Program,
     why: bool,
     active_loop_only: bool,
-    verify_safe: bool,
+    check: WideCheck,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
+    const MAX_LOW_OVERHEAD_WIDE: usize = 16;
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
@@ -836,6 +917,18 @@ fn widen(
     }
     let mut wide = std::collections::HashSet::new();
     loop {
+        if check == WideCheck::SafeLowOverhead && wide.len() > MAX_LOW_OVERHEAD_WIDE {
+            if why {
+                eprintln!(
+                    "WAVE64-WIDE deferred to approximate: {} branches exceeds {MAX_LOW_OVERHEAD_WIDE}",
+                    wide.len()
+                );
+            }
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "wave-wide branches exceeded low-overhead limit",
+            });
+        }
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
@@ -848,14 +941,32 @@ fn widen(
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
-            if verify_safe && r.is_ok() && !lower::wide_is_uniform_safe(p, &st, &res.waterfall.reads) {
-                if why {
-                    eprintln!("WAVE64-WIDE rejected by barrier-uniformity verifier ({} branches)", wide.len());
+            if check != WideCheck::None && r.is_ok() {
+                if !lower::wide_is_uniform_safe(p, &st, &res.waterfall.reads) {
+                    if why {
+                        eprintln!("WAVE64-WIDE rejected by barrier-uniformity verifier ({} branches)", wide.len());
+                    }
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "wave-wide branches failed barrier uniformity check",
+                    });
                 }
-                return Err(ShaderError::Unsupported {
-                    offset: 0,
-                    what: "wave-wide branches failed barrier uniformity check",
-                });
+                if check == WideCheck::SafeLowOverhead {
+                    let bad_cycle = wide.iter().copied().find(|&b| {
+                        let nm = p.blocks[b].insts.last().map_or("", |i| i.name());
+                        !matches!(nm, "s_cbranch_scc0" | "s_cbranch_scc1") && is_loop_latch(p, b)
+                    });
+                    if let Some(b) = bad_cycle {
+                        if why {
+                            let nm = p.blocks[b].insts.last().map_or("?", |i| i.name());
+                            eprintln!("WAVE64-WIDE deferred to approximate: loop-latch {nm} at B{b}");
+                        }
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "wave-wide non-SCC loop latch deferred to approximate",
+                        });
+                    }
+                }
             }
             if why {
                 let order = ir::reverse_postorder(&p.blocks);
@@ -925,6 +1036,17 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_program_ex(c, native, p, st, io, res).map(|(s, w, _)| (s, w))
+}
+
+fn emit_program_ex(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>, bool), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1000,6 +1122,7 @@ fn emit_program(
         mesh_stride,
     })?;
     let wave_size = l.wave_size;
+    let lds_loose_single_wave = l.lds_loose_single_wave;
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1024,7 +1147,7 @@ fn emit_program(
         half_views: l.half_views,
         tlas_srvs: l.tlas_srvs,
     };
-    Ok((shader, wave_size))
+    Ok((shader, wave_size, lds_loose_single_wave))
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed

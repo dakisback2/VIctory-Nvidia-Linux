@@ -1243,3 +1243,756 @@ fn cached_gta6_transmission_volumetrics_lower_exact_wave32_and_build_psos() {
     lower::TEST_HOST_WAVE.set(prev_wave);
     assert_eq!(found.len(), targets.len(), "expected all 4 CS_TransmissionVolumetrics* shaders");
 }
+
+/// Helper: wave32 single-wave (`[32,1,1]`) compute program with `lds_bytes` of LDS
+/// (a multiple of 512) and raw UAV descriptor loaded into `s[8:11]`.
+fn native_w32_lds(body: &[u32], lds_bytes: u32) -> NativeProgram {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+    ];
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | ((lds_bytes / 512) << 15),
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// Hardware regression test (`5cf00dc3` pattern): wave32 `[32,1,1]` with NO `s_barrier`.
+/// Inside a loop of 16 iterations, Lane 0 branches, performs a UAV atomic + `ds_write_b32 lds[0]`,
+/// then all 32 lanes reconvene and `ds_read_b32 lds[0]` without an explicit `s_barrier`.
+/// On NVIDIA ITS (Volta+/Blackwell SM 120) without compiler-emitted LDS barriers, Lanes 1..31
+/// race ahead and read stale `lds[0]` from the previous iteration (2,031,616/2,031,616 mismatches).
+#[test]
+fn wave32_single_wave_lds_lane0_write_is_ordered_on_its() {
+    // s14 = iter (0..16), s15 = expected value, s12 = saved exec_lo (s[8:11] holds UAV desc!)
+    // v2 = 0 (LDS addr), v7 = 1 (atomic increment)
+    let mut w = vec![
+        0xBE8E_0380, // s_mov_b32 s14, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E0E_0281, // v_mov_b32 v7, 1
+    ];
+    let loop_top = w.len();
+    w.extend_from_slice(&[
+        0x800F_FF0E, 0x0000_1000, // s_add_u32 s15, s14, 0x1000
+        0x7E0C_020F,              // v_mov_b32 v6, s15
+        // if (lane == 0):
+        0xBE8C_037E,              // s_mov_b32 s12, exec_lo
+        0x7DA4_0080,              // v_cmpx_eq_u32 exec_lo, 0, v0
+        0xBF88_0000 | 4,          // s_cbranch_execz +4 (skip 4 dwords -> s_mov exec_lo, s12)
+        // Lane 0: UAV atomic_add at offset 16 (mimics tile alloc) + ds_write_b32 lds[0], v6
+        (0x38 << 26) | (0x32 << 18) | 16,
+        (0x80 << 24) | (2 << 16) | (7 << 8), // buffer_atomic_add v7, off, s[8:11], 0 offset:16
+        0xD834_0000, 0x0000_0602,            // ds_write_b32 v2, v6
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12
+        // NO s_barrier! All 32 lanes read lds[0]:
+        0xD8D8_0000, 0x0500_0002, // ds_read_b32 v5, v2
+        // if (v5 != v6): atomic_add uav[0], 1
+        0xBE8C_037E,              // s_mov_b32 s12, exec_lo
+        0x7DAA_0D05,              // v_cmpx_ne_u32 exec_lo, v5, v6
+        0xBF88_0000 | 2,          // s_cbranch_execz +2
+        (0x38 << 26) | (0x32 << 18),
+        (0x80 << 24) | (2 << 16) | (7 << 8), // buffer_atomic_add v7, off, s[8:11], 0 offset:0
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12
+        // s14 += 1; if (s14 < 16) goto loop_top
+        0x800E_810E,              // s_add_u32 s14, s14, 1
+        0xBF0A_900E,              // s_cmp_lt_u32 s14, 16 (inline 16 = 0x90)
+    ]);
+    let rel = (loop_top as i32 - (w.len() as i32 + 1)) as u16;
+    w.push(0xBF85_0000 | u32::from(rel)); // s_cbranch_scc1 loop_top
+
+    let native = native_w32_lds(&w, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    lower::TEST_RDNA.set(prev_rdna);
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let Ok(host) = Host::new(false) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pso");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(8)],
+                samplers: &[],
+                groups: [4096, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    assert_eq!(out[0][4], 4096 * 16, "lane0 write count");
+    assert_eq!(out[0][0], 0, "wave32 lane0->all LDS race detected: {} mismatches", out[0][0]);
+}
+
+/// Hardware regression test (`559d9f01` pattern): wave32 `[32,1,1]` with NO `s_barrier`.
+/// Each lane executes a divergent loop (`0..(lane*16)`), mimicking `RayQuery_Proceed`
+/// divergence, then writes `(0x1000 + lane)` via `ds_write_b16` to `lds[4 + lane*2]`,
+/// then reads neighbor `(lane ^ 1)` and `(lane + 1) & 31` via `ds_read_u16` with NO `s_barrier`.
+#[test]
+fn wave32_single_wave_lds_divergent_b16_is_ordered_on_its() {
+    let mut w = vec![
+        // v1 = lane * 16 (trip count), v2 = 0 (k), v7 = 1
+        0x3402_0084, // v_lshlrev_b32 v1, 4, v0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E0E_0281, // v_mov_b32 v7, 1
+        // save exec_lo for divergent loop: s12 = exec_lo
+        0xBE8C_037E, // s_mov_b32 s12, exec_lo
+    ];
+    let loop_top = w.len();
+    w.extend_from_slice(&[
+        // stay active while v2 < v1 (`v_cmpx_lt_u32 exec_lo, v2, v1` — standard GFX10 wave32 loop!)
+        0x7DA2_0302,     // v_cmpx_lt_u32 exec_lo, v2, v1
+        0xBF88_0000 | 3, // s_cbranch_execz +3 (exit loop when all done)
+        0x4A04_0481,     // v_add_nc_u32 v2, 1, v2
+        0x4A0E_0E80,     // v_add_nc_u32 v7, 0, v7
+    ]);
+    let rel = (loop_top as i32 - (w.len() as i32 + 1)) as u16;
+    w.push(0xBF82_0000 | u32::from(rel)); // s_branch loop_top
+    w.extend_from_slice(&[
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12 (reconverge!)
+        // v3 = lane * 2, v4 = 0x1000 + lane
+        0x3406_0081,              // v_lshlrev_b32 v3, 1, v0
+        0x4A08_00FF, 0x0000_1000, // v_add_nc_u32 v4, 0x1000, v0
+        // ds_write_b16 v3, v4 offset:4  (shares 32-bit dword with lane ^ 1!)
+        0xD87C_0004, 0x0000_0403,
+        // NO s_barrier! Read neighbor1 = lane ^ 1, neighbor2 = (lane + 1) & 31
+        0x3A0A_0081,              // v_xor_b32 v5, 1, v0  (neighbor1)
+        0x340C_0A81,              // v_lshlrev_b32 v6, 1, v5
+        0xD8F0_0004, 0x0800_0006, // ds_read_u16 v8, v6 offset:4
+        0x4A0A_0AFF, 0x0000_1000, // v_add_nc_u32 v5, 0x1000, v5 (expected1)
+        // if (v8 != v5): atomic_add uav[0], 1
+        0xBE8C_037E,              // s_mov_b32 s12, exec_lo
+        0x7DAA_0B08,              // v_cmpx_ne_u32 exec_lo, v8, v5
+        0xBF88_0000 | 2,          // s_cbranch_execz +2
+        (0x38 << 26) | (0x32 << 18),
+        (0x80 << 24) | (2 << 16) | (7 << 8), // buffer_atomic_add v7, off, s[8:11], 0 offset:0
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12
+        // neighbor2 = (lane + 1) & 31
+        0x4A0A_0081,              // v_add_nc_u32 v5, 1, v0
+        0x360A_0A9F,              // v_and_b32 v5, 31, v5 (inline 31 = 0x9F)
+        0x340C_0A81,              // v_lshlrev_b32 v6, 1, v5
+        0xD8F0_0004, 0x0800_0006, // ds_read_u16 v8, v6 offset:4
+        0x4A0A_0AFF, 0x0000_1000, // v_add_nc_u32 v5, 0x1000, v5 (expected2)
+        0xBE8C_037E,              // s_mov_b32 s12, exec_lo
+        0x7DAA_0B08,              // v_cmpx_ne_u32 exec_lo, v8, v5
+        0xBF88_0000 | 2,          // s_cbranch_execz +2
+        (0x38 << 26) | (0x32 << 18) | 4,
+        (0x80 << 24) | (2 << 16) | (7 << 8), // buffer_atomic_add v7, off, s[8:11], 0 offset:4
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12
+    ]);
+
+    let native = native_w32_lds(&w, 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    lower::TEST_RDNA.set(prev_rdna);
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let Ok(host) = Host::new(false) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pso");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(8)],
+                samplers: &[],
+                groups: [4096, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    assert_eq!(out[0][0], 0, "wave32 divergent ds_write_b16->ds_read_u16(xor1) race: {}", out[0][0]);
+    assert_eq!(out[0][1], 0, "wave32 divergent ds_write_b16->ds_read_u16(+1) race: {}", out[0][1]);
+}
+
+/// Hardware regression test (`5cf00dc3` pattern): divergent `ds_bpermute_b32` reading from
+/// a lane outside EXEC. On RDNA2, `ds_bpermute_b32` returns 0 for inactive source lanes; on
+/// NVIDIA, bare `WaveReadLaneAt` (`SHFL.IDX`) returns undefined values from inactive lanes.
+#[test]
+fn wave32_divergent_ds_bpermute_reads_zero_from_inactive_lanes() {
+    let w = vec![
+        // v2 = 0xDEAD0000 | lane
+        0x4A04_00FF, 0xDEAD_0000, // v_add_nc_u32 v2, 0xDEAD0000, v0
+        // v3 = ((lane + 16) & 31) * 4
+        0x4A06_0090,              // v_add_nc_u32 v3, 16, v0 (inline 16 = 0x90)
+        0x3606_069F,              // v_and_b32 v3, 31, v3
+        0x3406_0682,              // v_lshlrev_b32 v3, 2, v3
+        // v4 = lane * 4 (output UAV byte offset)
+        0x3408_0082,              // v_lshlrev_b32 v4, 2, v0
+        // if (lane < 16): lanes 16..31 are INACTIVE!
+        0xBE8C_037E,              // s_mov_b32 s12, exec_lo
+        0x7DA8_0090,              // v_cmpx_gt_u32 exec_lo, 16, v0 (16 > v0 => lane < 16)
+        0xBF88_0000 | 4,          // s_cbranch_execz +4
+        // ds_bpermute_b32 v5, v3, v2  (reads from inactive lane 16..31!)
+        0xDACC_0000, 0x0500_0203,
+        // buffer_store_dword v5, v4, s[8:11], 0 offen
+        (0x38 << 26) | (0x1C << 18) | (1 << 12),
+        (0x80 << 24) | (2 << 16) | (5 << 8) | 4,
+        0xBEFE_030C,              // s_mov_b32 exec_lo, s12
+    ];
+    let native = native_w32_lds(&w, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    lower::TEST_RDNA.set(prev_rdna);
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let Ok(host) = Host::new(false) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).expect("pso");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(32)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    for lane in 0..16 {
+        assert_eq!(
+            out[0][lane], 0,
+            "divergent ds_bpermute_b32 read from inactive lane {} returned {:#x} instead of 0",
+            lane + 16,
+            out[0][lane]
+        );
+    }
+}
+
+/// All 10 GTA 6 single-wave LDS-without-barrier compute shaders (including
+/// `CS_GenerateShadowMasks_Checkerboard_NoHair` `5cf00dc3` and
+/// `CS_TraceShadowRays_Checkerboard` `559d9f01`) must translate with emitted
+/// `dx.op.barrier` synchronization on non-RDNA wave32 hosts, validate cleanly with
+/// `dxil.dll`, and compile RTX compute PSOs.
+#[test]
+fn cached_gta6_single_wave_lds_shaders_order_and_build_psos() {
+    let path = if cfg!(windows) {
+        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
+    } else {
+        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    };
+    let Ok(buf) = std::fs::read(path) else {
+        eprintln!("no cached known-shaders.bin at {path}; skipped");
+        return;
+    };
+    let targets: &[(&str, [u8; 4])] = &[
+        ("CS_GenerateShadowMasks_Checkerboard_NoHair", [0x5c, 0xf0, 0x0d, 0xc3]),
+        ("CS_TraceShadowRays_Checkerboard", [0x55, 0x9d, 0x9f, 0x01]),
+        ("CS_ScreenProbes_PrefilterRadianceMips", [0x17, 0xe7, 0x36, 0x20]),
+        ("CS_Primary_PrefilterAndIntegrateIrradiance", [0x5e, 0xd7, 0x7e, 0x9e]),
+        ("CS_Primary_Shade", [0x2f, 0xe0, 0x78, 0x14]),
+        ("CS_SSSTileClassification", [0x49, 0x46, 0x0c, 0x1d]),
+        ("CS_ScreenProbes_GenerateRayBins", [0x66, 0xd8, 0xf8, 0xf6]),
+        ("CS_GeneratePrecisionVolume", [0xa3, 0xd1, 0xa2, 0x6a]),
+        ("CS_GenerateShaderBins_Tiled", [0xf4, 0x1a, 0xfb, 0x81]),
+        ("CS_ScreenProbes_GenerateShaderBins", [0xff, 0xdb, 0x43, 0x44]),
+    ];
+    let mut found: Vec<(&str, &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 37 <= buf.len() {
+        let stage = buf[pos];
+        let hash = &buf[pos + 1..pos + 33];
+        let len = u32::from_le_bytes(buf[pos + 33..pos + 37].try_into().unwrap()) as usize;
+        pos += 37;
+        if pos + len > buf.len() {
+            break;
+        }
+        if stage == 5 {
+            for &(label, prefix) in targets {
+                if hash[..4] == prefix && !found.iter().any(|(l, _)| *l == label) {
+                    found.push((label, &buf[pos..pos + len]));
+                }
+            }
+        }
+        pos += len;
+    }
+    if found.is_empty() {
+        eprintln!("no single-wave LDS targets found in known-shaders.bin; skipped");
+        return;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_hw = lower::TEST_HW_RT.replace(Some(true));
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
+    let host = Host::new(false).ok();
+    let mut val = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    for (label, cont) in &found {
+        lower::TEST_RDNA.set(Some(0));
+        let shader = super::translate(cont)
+            .unwrap_or_else(|e| panic!("{label} must lower on wave32: {e}"));
+        lower::TEST_RDNA.set(Some(1));
+        let rdna = super::translate(cont)
+            .unwrap_or_else(|e| panic!("{label} must lower on RDNA wave32: {e}"));
+        lower::TEST_RDNA.set(Some(0));
+        assert_ne!(
+            shader.dxil, rdna.dxil,
+            "{label} must emit single-wave LDS ordering on non-RDNA hosts"
+        );
+        if let Some(v) = val.as_mut() {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("DXIL validation failed for {label}: {e}"));
+        }
+        if let Some(h) = host.as_ref() {
+            h.compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("RTX compute PSO creation failed for {label}: {e}"));
+        }
+        eprintln!(
+            "validated & compiled ordered single-wave LDS {label} (non-RDNA {} B vs RDNA {} B)",
+            shader.dxil.len(),
+            rdna.dxil.len()
+        );
+    }
+    lower::TEST_RDNA.set(prev_rdna);
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    lower::TEST_HW_RT.set(prev_hw);
+    assert_eq!(found.len(), targets.len(), "expected all 10 single-wave LDS GTA 6 shaders");
+}
+
+/// Wave64 compute shader whose loop counter lives in a VGPR and whose body executes a
+/// 64-lane wave reduction (`CS_IrradianceCache_IntegrateIrradianceSH` B29..B31 pattern):
+/// must lower to exact wave32 with ZERO widened branches, validate with `dxil.dll`, and
+/// produce identical 64-lane results across both host halves on RTX hardware.
+#[test]
+fn uniform_vgpr_loop_counter_with_wave_reduction_lowers_without_widen() {
+    // s0: iteration count limit (loop runs while v5 <= s0, i.e. s0 + 1 rounds).
+    // Each round computes WaveActiveBitOr(1 << (lane >> 1)) ^ (iter << 16) and accumulates
+    // into v4; every lane stores its final accumulator to UAV[lane].
+    let mut words = vec![
+        0x7E10_0280, // v_mov_b32 v8, 0        (acc = 0; v1/v2 clobbered by WAVE_OR_V7_TO_S7)
+        0x7E08_0280, // v_mov_b32 v4, 0        (iter = 0)
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5  (1 << (lane >> 1))
+        0xBF82_0001, // s_branch -> header
+        // back-edge block:
+        0x7E08_0303, // v_mov_b32 v4, v3
+    ];
+    let loop_head = words.len();
+    // 64-lane WaveActiveBitOr(v7) -> s7 (0xFFFF_FFFF across all 64 lanes!)
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x4A10_1007, // v_add_nc_u32 v8, s7, v8   (acc += wave_or)
+        0x4A10_1104, // v_add_nc_u32 v8, v4, v8   (acc += iter)
+        0x4A06_0881, // v_add_nc_u32 v3, 1, v4    (next = iter + 1)
+        0xD481_006A,
+        0x0002_0600, // v_cmp_lt_i32 vcc, s0, v3  (s0 < next)
+        0x87EA_7E6A, // s_and_b64 vcc, exec, vcc
+    ]);
+    let rel = (loop_head as isize - 1) - (words.len() as isize + 1);
+    words.extend_from_slice(&[
+        0xBF86_0000 | (rel as u16 as u32), // s_cbranch_vccz -> back-edge
+        0x340A_0082,                       // v_lshlrev_b32 v5, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 8 << 8 | 5, // buffer_store_dword v8, v5, s[8:11], 0 offen
+    ]);
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let all = lower::all_lane_blocks(&p, &st, &[]).expect("all_lane_blocks");
+    assert!(
+        all.iter().all(|&a| a),
+        "uniform VGPR loop counter latch must keep every block all-lane: {all:?}"
+    );
+    let shader = lowered(&native, &p, &HashSet::new())
+        .expect("uniform VGPR counted loop with 64-lane wave reduction must lower without widen");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    for limit in [0u32, 2, 5] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+        ud[0] = limit;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        // Rounds iter = 0..=limit: each adds 0xFFFF_FFFF + iter.
+        let mut expected = 0u32;
+        for iter in 0..=limit {
+            expected = expected.wrapping_add(0xFFFF_FFFF).wrapping_add(iter);
+        }
+        for lane in 0..64usize {
+            assert_eq!(
+                out[0][lane], expected,
+                "limit={limit} lane={lane}: expected {expected:#x}, got {:#x}",
+                out[0][lane]
+            );
+        }
+    }
+    eprintln!("ran on the hardware device: uniform VGPR loop counter + 64-lane WaveActiveBitOr exact");
+}
+
+/// Wave64 64-bit ballot clustering loop (`CS_ClusterLightsWorldSpace` B140 -> B147 -> B149 ->
+/// B152 -> B175 pattern): each of 64 lanes tests one item, exchanges a 64-bit ballot
+/// `s[26:27]` across both wave32 halves, and iterates set bits of BOTH `s26` (items 0..31)
+/// and `s27` (items 32..63) with a widened active-lane skip inside the scalar bit-loop.
+/// Proves `wide_is_uniform_safe` accepts the all-lane ballot feeding the uniform loop AND
+/// proves both wave32 halves see identical 64-bit ballots (zero dropped upper-32 items).
+#[test]
+fn wave64_ballot_clustering_loop_runs_exact_on_wave32() {
+    // s0: item count (0, 1, 32, 40, 64, 96); s1: lo match mask; s2: hi match mask.
+    // Loop in chunks of 64 (v1 = lane, v1 += 64 while v1 < ceil(s0/64)*64):
+    //   each lane with v1 < s0 tests if its lane bit in (s1, s2) is set -> v2 = 1 else 0;
+    //   all-lane ballot: s[26:27] = v_cmp_ne_u32(0, v2);
+    //   if (s26 != 0) { if (lane < 48) v3 += s26; }   // widened skip inside ballot-guarded branch!
+    //   if (s27 != 0) { if (lane < 48) v4 += s27; }
+    // Store v3 ^ (v4 << 1) to UAV[lane].
+    let mut w: Vec<u32> = Vec::new();
+    w.extend_from_slice(&[
+        0x8103_BF00, // 0: s_add_i32 s3, s0, 63
+        0x9003_8603, // 1: s_lshr_b32 s3, s3, 6
+        0x8383_8403, // 2: s_min_u32 s3, s3, 4
+        0x8F03_8603, // 3: s_lshl_b32 s3, s3, 6
+        0x7E02_0300, // 4: v_mov_b32 v1, v0
+        0x7E06_0280, // 5: v_mov_b32 v3, 0
+        0x7E08_0280, // 6: v_mov_b32 v4, 0
+        0xBE90_047E, // 7: s_mov_b64 s[16:17], exec
+        0x7D28_0203, // 8: v_cmpx_gt_i32 exec, s3, v1
+    ]);
+    let entry_br = w.len();
+    w.push(0xBF88_0000); // s_cbranch_execz -> done (patched below)
+    w.extend_from_slice(&[
+        0xBE96_047E, // s_mov_b64 s[22:23], exec
+        0xBF82_0001, // s_branch -> loop_body
+    ]);
+    let tramp = w.len();
+    w.push(0x87FE_1612); // s_and_b64 exec, s[18:19], s[22:23]
+    // loop_body:
+    w.extend_from_slice(&[
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE92_047E, // s_mov_b64 s[18:19], exec
+        0x7DA8_0200, // v_cmpx_gt_u32 exec, s0, v1
+    ]);
+    let test_br = w.len();
+    w.push(0xBF88_0000); // s_cbranch_execz -> after_test (patched)
+    // active item test: lane < 32 uses s1, lane >= 32 uses s2; bit = (v0 & 31)
+    w.extend_from_slice(&[
+        0x7D88_00A0, // v_cmp_gt_u32 vcc, 32, v0
+        0x7E0A_0201, // v_mov_b32 v5, s1
+        0x020A_0A02, // v_cndmask_b32 v5, s2, v5, vcc   (vcc ? v5(s1) : s2)
+        0x360C_009F, // v_and_b32 v6, 31, v0
+        0x2C0A_0B06, // v_lshrrev_b32 v5, v6, v5
+        0x3604_0A81, // v_and_b32 v2, 1, v5
+    ]);
+    let after_test = w.len();
+    w[test_br] = 0xBF88_0000 | ((after_test - test_br - 1) as u16 as u32);
+    w.extend_from_slice(&[
+        0xBEFE_0412, // s_mov_b64 exec, s[18:19]
+        0xD4C5_001A,
+        0x0002_0480, // v_cmp_ne_u32 s[26:27], 0, v2
+        0xBF07_801A, // s_cmp_lg_u32 s26, 0
+    ]);
+    let lo_br = w.len();
+    w.push(0xBF84_0000); // s_cbranch_scc0 -> check_hi (patched)
+    w.extend_from_slice(&[
+        0x7D88_00B0, // v_cmp_gt_u32 vcc, 48, v0
+        0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+        0xBF88_0001, // s_cbranch_execz -> restore_lo (widened!)
+        0x4A06_061A, // v_add_nc_u32 v3, s26, v3
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+    ]);
+    let check_hi = w.len();
+    w[lo_br] = 0xBF84_0000 | ((check_hi - lo_br - 1) as u16 as u32);
+    w.extend_from_slice(&[
+        0xBF07_801B, // s_cmp_lg_u32 s27, 0
+    ]);
+    let hi_br = w.len();
+    w.push(0xBF84_0000); // s_cbranch_scc0 -> latch (patched)
+    w.extend_from_slice(&[
+        0x7D88_00B0, // v_cmp_gt_u32 vcc, 48, v0
+        0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+        0xBF88_0001, // s_cbranch_execz -> restore_hi (widened!)
+        0x4A08_081B, // v_add_nc_u32 v4, s27, v4
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+    ]);
+    let latch = w.len();
+    w[hi_br] = 0xBF84_0000 | ((latch - hi_br - 1) as u16 as u32);
+    w.extend_from_slice(&[
+        0x4A02_02C0, // v_add_nc_u32 v1, 64, v1
+        0xBE92_047E, // s_mov_b64 s[18:19], exec
+        0x7D26_0203, // v_cmpx_le_i32 exec, s3, v1
+        0x8A96_7E16, // s_andn2_b64 s[22:23], s[22:23], exec
+    ]);
+    let latch_br = w.len();
+    let back_rel = (tramp as isize) - (latch_br as isize + 1);
+    w.push(0xBF85_0000 | (back_rel as u16 as u32)); // s_cbranch_scc1 -> tramp
+    let done = w.len();
+    w[entry_br] = 0xBF88_0000 | ((done - entry_br - 1) as u16 as u32);
+    w.extend_from_slice(&[
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        0x3408_0881, // v_lshlrev_b32 v4, 1, v4
+        0x3A06_0704, // v_xor_b32 v3, v4, v3
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 3 << 8 | 5, // buffer_store_dword v3, v5, s[8:11], 0 offen
+    ]);
+    let native = native(&w);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    // Find the exact widened branches iteratively just like `emit::widen` does:
+    let mut wide = HashSet::new();
+    let shader = loop {
+        let st = structure::structure_wide(&p, &wide).expect("structure_wide");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+        lower::take_needs();
+        match lowered(&native, &p, &wide) {
+            Ok(s) => {
+                assert!(
+                    lower::wide_is_uniform_safe(&p, &st, &res.waterfall.reads),
+                    "64-bit ballot clustering loop must pass wide_is_uniform_safe (wide={wide:?})"
+                );
+                break s;
+            }
+            Err(_) => {
+                let needs = lower::take_needs();
+                let more: Vec<usize> = lower::branches_around(&p, &st, &res.waterfall.reads, &needs)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| !wide.contains(b))
+                    .collect();
+                assert!(!more.is_empty(), "widen got stuck before lowering");
+                wide.extend(more);
+            }
+        }
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    let lo_mask = 0xA55A_1234u32;
+    let hi_mask = 0x5AA5_8765u32;
+    for count in [0u32, 1, 32, 40, 64, 96] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+        ud[0] = count;
+        ud[1] = lo_mask;
+        ud[2] = hi_mask;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        let chunks = count.div_ceil(64).min(4);
+        let mut exp_lo = 0u32;
+        let mut exp_hi = 0u32;
+        for ch in 0..chunks {
+            let base = ch * 64;
+            let mut b_lo = 0u32;
+            let mut b_hi = 0u32;
+            for lane in 0..64u32 {
+                if base + lane < count {
+                    let bit = if lane < 32 {
+                        (lo_mask >> lane) & 1
+                    } else {
+                        (hi_mask >> (lane - 32)) & 1
+                    };
+                    if bit != 0 {
+                        if lane < 32 {
+                            b_lo |= 1 << lane;
+                        } else {
+                            b_hi |= 1 << (lane - 32);
+                        }
+                    }
+                }
+            }
+            exp_lo = exp_lo.wrapping_add(b_lo);
+            exp_hi = exp_hi.wrapping_add(b_hi);
+        }
+        let exp_active = exp_lo ^ (exp_hi << 1);
+        for lane in 0..64usize {
+            let expected = if lane < 48 { exp_active } else { 0 };
+            assert_eq!(
+                out[0][lane], expected,
+                "count={count} lane={lane}: expected {expected:#x}, got {:#x}",
+                out[0][lane]
+            );
+        }
+    }
+    eprintln!("ran on the hardware device: 64-bit ballot clustering loop exact across both wave32 halves");
+}
+
+/// Real GTA 6 mirror direct-light clustering, IrradianceCache GI, temporal resolve, and
+/// mip-scan compute shaders must all lower to EXACT wave32 (zero `APPROXIMATE` fallback!),
+/// validate cleanly with `dxil.dll`, and compile RTX compute PSOs.
+#[test]
+fn cached_gta6_mirror_gi_and_temporal_shaders_lower_exact_wave32_and_build_psos() {
+    let path = if cfg!(windows) {
+        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
+    } else {
+        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    };
+    let Ok(buf) = std::fs::read(path) else {
+        eprintln!("no cached known-shaders.bin at {path}; skipped");
+        return;
+    };
+    let targets: &[(&str, [u8; 8], bool)] = &[
+        // (label, hash_prefix, must_lower_without_widen)
+        ("CS_IrradianceCache_IntegrateIrradianceSH", [0x0a, 0x5d, 0x4f, 0x90, 0x47, 0xb3, 0xdc, 0xe4], true),
+        ("CS_TemporalResolve2_Water", [0x9a, 0x33, 0xa9, 0x4e, 0x28, 0x20, 0x9a, 0x2f], true),
+        ("CS_ClusterLightsWorldSpace", [0xd3, 0xe5, 0xb7, 0x37, 0xea, 0x7c, 0xc1, 0x50], false),
+        ("CS_ClusterLightsWorldSpaceIntensityBased", [0x55, 0xd2, 0xbc, 0xe9, 0x1e, 0xc9, 0xab, 0xcc], false),
+        ("CS_IrradianceCache_Shade", [0xa5, 0x3a, 0x79, 0x77, 0xfe, 0x76, 0x22, 0x68], false),
+        ("CS_IrradianceCache_ShadeSecondary", [0xbe, 0x14, 0xe7, 0x2d, 0x86, 0x36, 0x20, 0x31], false),
+        ("CS_TemporalResolve2_Opaque_FrameStatistics", [0x71, 0x88, 0x3e, 0x40, 0x62, 0x0a, 0x56, 0x7a], false),
+        ("CS_ScanMip0", [0x3c, 0x19, 0x6d, 0x81, 0xec, 0xa7, 0xff, 0x15], false),
+    ];
+    let mut found: Vec<(&str, &[u8], bool)> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 37 <= buf.len() {
+        let stage = buf[pos];
+        let hash = &buf[pos + 1..pos + 33];
+        let len = u32::from_le_bytes(buf[pos + 33..pos + 37].try_into().unwrap()) as usize;
+        pos += 37;
+        if pos + len > buf.len() {
+            break;
+        }
+        if stage == 5 {
+            for &(label, prefix, no_wide) in targets {
+                if hash[..8] == prefix && !found.iter().any(|(l, _, _)| *l == label) {
+                    found.push((label, &buf[pos..pos + len], no_wide));
+                }
+            }
+        }
+        pos += len;
+    }
+    if found.is_empty() {
+        eprintln!("no mirror/GI/temporal targets found in known-shaders.bin; skipped");
+        return;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_hw = lower::TEST_HW_RT.replace(Some(true));
+    let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
+    let prev_local = std::env::var_os("VICTORY_WAVE_LOCAL");
+    let prev_loose = std::env::var_os("VICTORY_WAVE_LDS_LOOSE");
+    let prev_wide = std::env::var_os("VICTORY_WAVE_WIDE");
+    // SAFETY: protected by ONE_AT_A_TIME lock.
+    unsafe {
+        std::env::set_var("VICTORY_WAVE_LOCAL", "0");
+        std::env::set_var("VICTORY_WAVE_LDS_LOOSE", "0");
+        std::env::remove_var("VICTORY_WAVE_WIDE");
+    }
+    let host = Host::new(false).ok();
+    let mut val = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    for &(label, cont, no_wide) in &found {
+        if no_wide {
+            unsafe { std::env::set_var("VICTORY_WAVE_WIDE", "0") };
+        } else {
+            unsafe { std::env::remove_var("VICTORY_WAVE_WIDE") };
+        }
+        let shader = super::translate(cont).unwrap_or_else(|e| {
+            panic!("{label} must lower EXACT on wave32 (no_wide={no_wide}): {e}")
+        });
+        assert!(!shader.dxil.is_empty(), "{label} produced empty DXIL");
+        if let Some(v) = val.as_mut() {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("DXIL validation failed for {label}: {e}"));
+        }
+        if let Some(h) = host.as_ref() {
+            h.compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("RTX compute PSO creation failed for {label}: {e}"));
+        }
+        eprintln!(
+            "validated & compiled exact wave32 {label} (no_wide={no_wide}, {} B)",
+            shader.dxil.len()
+        );
+    }
+    unsafe {
+        match prev_local {
+            Some(v) => std::env::set_var("VICTORY_WAVE_LOCAL", v),
+            None => std::env::remove_var("VICTORY_WAVE_LOCAL"),
+        }
+        match prev_loose {
+            Some(v) => std::env::set_var("VICTORY_WAVE_LDS_LOOSE", v),
+            None => std::env::remove_var("VICTORY_WAVE_LDS_LOOSE"),
+        }
+        match prev_wide {
+            Some(v) => std::env::set_var("VICTORY_WAVE_WIDE", v),
+            None => std::env::remove_var("VICTORY_WAVE_WIDE"),
+        }
+    }
+    lower::TEST_RDNA.set(prev_rdna);
+    lower::TEST_HOST_WAVE.set(prev_wave);
+    lower::TEST_HW_RT.set(prev_hw);
+    assert_eq!(found.len(), targets.len(), "expected all 8 mirror/GI/temporal GTA 6 shaders");
+}

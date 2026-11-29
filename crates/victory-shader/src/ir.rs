@@ -885,10 +885,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
-        // Keep a skip whose skipped region contains an internal loop and no cross-lane,
-        // LDS, or barrier operations: waves with no active lanes should skip the loop
-        // rather than executing it under an all-false guard, and all lanes reconverge at
-        // `target` before any subsequent cross-lane exchange.
+        // Keep a skip whose skipped region contains an internal loop when either:
+        // - it has no cross-lane/LDS/barrier operations (idle waves should skip the loop), or
+        // - any internal loop closes on `s_cbranch_vccz` / `s_cbranch_execz`, which loops
+        //   forever when entered with `EXEC == 0` (e.g. `ptfx_CS_lightAtlas_Sprite`).
         let has_sync_or_cross_lane = (0..n).filter(|&x| inside[x]).any(|x| {
             p.blocks[x].insts.iter().any(|inst| {
                 let n = inst.name();
@@ -900,40 +900,70 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     || matches!(&inst.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some())
             })
         });
-        if !has_sync_or_cross_lane {
-            // Detect any cycle within `inside` (3-color DFS: 0=unvisited, 1=on-stack, 2=done).
-            let mut color = vec![0u8; n];
-            let mut has_loop = false;
-            let mut dfs = vec![(first, false)];
-            while let Some((u, exit)) = dfs.pop() {
-                if exit {
-                    color[u] = 2;
+        // Detect any cycle within `inside` (3-color DFS: 0=unvisited, 1=on-stack, 2=done)
+        // and whether any cycle exits via `s_cbranch_vccz` / `s_cbranch_execz` (whose
+        // `taken` edge stays on the cycle and `not_taken` exits it): entering such a loop
+        // with `EXEC == 0` makes `vcc == 0` / `exec == 0` permanently and hangs the GPU.
+        let reaches_within = |start: usize, goal: usize| -> bool {
+            let mut seen = vec![false; n];
+            let mut st = vec![start];
+            while let Some(x) = st.pop() {
+                if !inside[x] || seen[x] {
                     continue;
                 }
-                if color[u] != 0 || !inside[u] {
+                if x == goal {
+                    return true;
+                }
+                seen[x] = true;
+                st.extend(p.blocks[x].exit.successors());
+            }
+            false
+        };
+        let mut color = vec![0u8; n];
+        let mut path: Vec<usize> = Vec::new();
+        let mut has_loop = false;
+        let mut has_execz_vccz_loop = false;
+        let mut dfs = vec![(first, false)];
+        while let Some((u, exit)) = dfs.pop() {
+            if exit {
+                color[u] = 2;
+                path.pop();
+                continue;
+            }
+            if color[u] != 0 || !inside[u] {
+                continue;
+            }
+            color[u] = 1;
+            path.push(u);
+            dfs.push((u, true));
+            for v in p.blocks[u].exit.successors() {
+                if !inside[v] {
                     continue;
                 }
-                color[u] = 1;
-                dfs.push((u, true));
-                for v in p.blocks[u].exit.successors() {
-                    if !inside[v] {
-                        continue;
+                if color[v] == 1 {
+                    has_loop = true;
+                    if let Some(pos) = path.iter().rposition(|&w| w == v) {
+                        for idx in pos..path.len() {
+                            let w = path[idx];
+                            let next = if idx + 1 < path.len() { path[idx + 1] } else { v };
+                            if p.blocks[w].insts.last().is_some_and(|i| {
+                                matches!(i.name(), "s_cbranch_vccz" | "s_cbranch_execz")
+                            }) && matches!(
+                                p.blocks[w].exit,
+                                Exit::Branch { taken, not_taken }
+                                    if taken == next && !reaches_within(not_taken, w)
+                            ) {
+                                has_execz_vccz_loop = true;
+                            }
+                        }
                     }
-                    if color[v] == 1 {
-                        has_loop = true;
-                        break;
-                    }
-                    if color[v] == 0 {
-                        dfs.push((v, false));
-                    }
-                }
-                if has_loop {
-                    break;
+                } else if color[v] == 0 {
+                    dfs.push((v, false));
                 }
             }
-            if has_loop {
-                return None;
-            }
+        }
+        if has_execz_vccz_loop || (!has_sync_or_cross_lane && has_loop) {
+            return None;
         }
         Some(inside)
     };
@@ -2217,6 +2247,36 @@ mod tests {
         assert!(
             without_skips(&with_loop, true).is_none(),
             "skip wrapping an internal loop with no cross-lane/LDS/barrier ops must be preserved"
+        );
+
+        // Skip over a loop that DOES contain a cross-lane op (`v_readlane_b32`) but closes
+        // on `s_cbranch_vccz` via a latch trampoline (`ptfx_CS_lightAtlas_Sprite` B124..B209):
+        // entering it with `EXEC == 0` makes `vcc == 0` permanently and loops forever, so
+        // `without_skips` must keep the skip even with `has_sync_or_cross_lane == true`.
+        let with_vccz_trampoline_loop = build_words(
+            &[
+                0x7D84_0080, // 0: v_cmp_eq_u32 vcc, 0, v0
+                0xBE84_246A, // 1: s_and_saveexec_b64 s[4:5], vcc
+                0xBF88_0008, // 2: s_cbranch_execz -> word 11 (restore exec)
+                0xBF82_0001, // 3: s_branch -> word 5 (loop header)
+                // 4 (trampoline):
+                0x7E02_0281, // 4: v_mov_b32 v1, 1  (falls through to header at word 5)
+                // 5 (header):
+                0xD560_0006,
+                0x0002_0100, // 5-6: v_readlane_b32 s6, v0, 0
+                0x7D84_0206, // 7: v_cmp_eq_u32 vcc, s6, v1
+                0x87EA_7E6A, // 8: s_and_b64 vcc, exec, vcc
+                0xBF86_FFFA, // 9: s_cbranch_vccz -> word 4 (trampoline -> header)
+                0xBF82_0000, // 10: s_branch -> word 11
+                // 11 (join):
+                0xBEFE_0404, // 11: s_mov_b64 exec, s[4:5]
+                S_ENDPGM,
+            ],
+            true,
+        );
+        assert!(
+            without_skips(&with_vccz_trampoline_loop, true).is_none(),
+            "skip wrapping a vccz loop (even with cross-lane ops and trampoline) must be preserved"
         );
 
         // Control: acyclic skip over straight-line code is still removed.
