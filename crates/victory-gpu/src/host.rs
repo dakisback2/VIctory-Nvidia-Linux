@@ -1188,6 +1188,13 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Host-written target/UAV textures with placed format-alias views that
+    /// this list writes, by title resource address ([`AliasWrite`]).
+    alias_writes: Mutex<std::collections::HashMap<usize, AliasWrite>>,
+    /// Fast flag: whether any entry in `alias_writes` currently has `writing == true`.
+    has_writing_aliases: std::sync::atomic::AtomicBool,
+    /// Fast flag: whether any entry in `alias_writes` currently has `dirty == true`.
+    has_dirty_aliases: std::sync::atomic::AtomicBool,
     /// Set when [`HostList::pass_plane`] ran mid-list and overwrote the host
     /// list's descriptor heaps, graphics root signature, pipeline, targets,
     /// viewports, scissors and topology; cleared by [`draw::State::replay`].
@@ -1452,6 +1459,22 @@ struct TwinUse {
     /// The depth plane's twin holds what the plane lacks although the list
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
+}
+
+/// Tracking for a host-written target/UAV texture that has placed format-alias
+/// views (`crate::resource::ALIASES_OF`), so bindless `ResourceDescriptorHeap[]`
+/// consumers see fresh texels after barriers and across command lists.
+struct AliasWrite {
+    /// Held by `Arc` so flushing at list close never dereferences a released
+    /// title `Resource` pointer.
+    source: std::sync::Arc<crate::resource::HostTexture>,
+    /// The draw or dispatch currently being prepared writes this texture via UAV.
+    writing: bool,
+    /// Written in this list since its placed format-alias views were last synced.
+    dirty: bool,
+    /// Synced in this list via `alias_sync` (or single-alias `alias`) with no
+    /// subsequent write.
+    synced: bool,
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -4503,6 +4526,9 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                alias_writes: Mutex::default(),
+                has_writing_aliases: std::sync::atomic::AtomicBool::new(false),
+                has_dirty_aliases: std::sync::atomic::AtomicBool::new(false),
                 plane_clobbered: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
@@ -6739,6 +6765,7 @@ impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
+        self.flush_aliases();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
@@ -6800,6 +6827,9 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.alias_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_writing_aliases.store(false, Ordering::Relaxed);
+        self.has_dirty_aliases.store(false, Ordering::Relaxed);
         self.plane_clobbered.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -6890,7 +6920,7 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -7110,6 +7140,161 @@ impl HostList {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
+        }
+    }
+
+    /// The draw or dispatch being prepared binds `source` as a UAV: if `source`
+    /// has placed format-alias views, record it as being written so
+    /// [`HostList::aliases_written`] marks it dirty once the draw is bound.
+    pub(crate) fn alias_writing(&self, source: crate::object::This) {
+        if !crate::resource::has_aliases(source) {
+            return;
+        }
+        let Some(copy) = crate::resource::host_copy(source) else {
+            return;
+        };
+        let mut writes = self.alias_writes.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = writes.entry(source as usize).or_insert_with(|| AliasWrite {
+            source: copy,
+            writing: false,
+            dirty: false,
+            synced: false,
+        });
+        entry.writing = true;
+        self.has_writing_aliases.store(true, Ordering::Release);
+    }
+
+    /// The draw or dispatch just prepared is about to execute: promote all
+    /// UAV-bound aliased targets from `writing` to `dirty`.
+    pub(crate) fn aliases_written(&self) {
+        if !self.has_writing_aliases.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut writes = self.alias_writes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut any = false;
+        for entry in writes.values_mut().filter(|e| e.writing) {
+            entry.writing = false;
+            entry.dirty = true;
+            entry.synced = false;
+            any = true;
+        }
+        drop(writes);
+        if any {
+            self.has_dirty_aliases.store(true, Ordering::Release);
+            self.changed_something();
+        }
+    }
+
+    /// Records an immediate write to `source` (RTV draw, copy, resolve, clear):
+    /// if `source` has placed format-alias views, mark it dirty for the next
+    /// barrier/sync or list close.
+    pub(crate) fn note_alias_dirty(&self, source: crate::object::This) {
+        if !crate::resource::has_aliases(source) {
+            return;
+        }
+        let Some(copy) = crate::resource::host_copy(source) else {
+            return;
+        };
+        let mut writes = self.alias_writes.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = writes.entry(source as usize).or_insert_with(|| AliasWrite {
+            source: copy,
+            writing: false,
+            dirty: false,
+            synced: false,
+        });
+        let changed = !entry.dirty || entry.synced;
+        entry.dirty = true;
+        entry.synced = false;
+        drop(writes);
+        if changed {
+            self.has_dirty_aliases.store(true, Ordering::Release);
+            self.changed_something();
+        }
+    }
+
+    /// Whether `source`'s placed aliases were already synced in this list with
+    /// no subsequent write (lets table SRV [`crate::texture::alias`] skip a
+    /// redundant copy right after a barrier flush).
+    pub(crate) fn alias_is_fresh(&self, source: usize) -> bool {
+        let writes = self.alias_writes.lock().unwrap_or_else(|e| e.into_inner());
+        writes.get(&source).is_some_and(|e| e.synced && !e.dirty)
+    }
+
+    /// Called after table-SRV [`crate::texture::alias`] copied `source` into
+    /// `placed`: if `source` is not currently being written by the same draw
+    /// and has only this single alias, clear its dirty flag so list close does
+    /// not repeat the copy.
+    pub(crate) fn alias_synced_table(&self, source: usize, placed: crate::object::This) {
+        if !self.has_dirty_aliases.load(Ordering::Acquire) {
+            return;
+        }
+        let aliases = crate::resource::aliases_of_addr(source);
+        if aliases.len() != 1 || aliases[0] != placed {
+            return;
+        }
+        let mut writes = self.alias_writes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = writes.get_mut(&source)
+            && !entry.writing
+            && entry.dirty
+        {
+            entry.dirty = false;
+            entry.synced = true;
+            if !writes.values().any(|e| e.dirty) {
+                self.has_dirty_aliases.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Flushes any dirty format aliases of `source` (before a transition or
+    /// resource-specific UAV barrier on `source`).
+    pub(crate) fn flush_alias_source(&self, source: crate::object::This) {
+        if source.is_null() || !self.has_dirty_aliases.load(Ordering::Acquire) {
+            return;
+        }
+        let addr = source as usize;
+        let copy = {
+            let mut writes = self.alias_writes.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = writes.get_mut(&addr) else {
+                return;
+            };
+            if !entry.dirty {
+                return;
+            }
+            entry.dirty = false;
+            entry.synced = true;
+            let copy = entry.source.clone();
+            if !writes.values().any(|e| e.dirty) {
+                self.has_dirty_aliases.store(false, Ordering::Release);
+            }
+            copy
+        };
+        for placed in crate::resource::aliases_of_addr(addr) {
+            crate::texture::alias_sync(self, placed, addr, &copy);
+        }
+    }
+
+    /// Flushes all dirty host-written textures to their placed format-alias
+    /// views (on global UAV/enhanced barriers, pipeline syncs, and list close).
+    pub(crate) fn flush_aliases(&self) {
+        if !self.has_dirty_aliases.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let dirty: Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> = {
+            let mut writes = self.alias_writes.lock().unwrap_or_else(|e| e.into_inner());
+            writes
+                .iter_mut()
+                .filter(|(_, e)| e.dirty)
+                .map(|(&addr, e)| {
+                    e.dirty = false;
+                    e.synced = true;
+                    (addr, e.source.clone())
+                })
+                .collect()
+        };
+        for (addr, copy) in dirty {
+            for placed in crate::resource::aliases_of_addr(addr) {
+                crate::texture::alias_sync(self, placed, addr, &copy);
+            }
         }
     }
 

@@ -17,6 +17,7 @@
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -298,6 +299,33 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
+    /// A piece of `len` bytes from an existing, partially-filled ripe block
+    /// without growing new blocks or touching empty blocks that may be
+    /// reclaimed back to the OS.
+    fn take_existing(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > BLOCK / 2 {
+            return None;
+        }
+        self.rested(now);
+        let mut best: Option<(u64, usize)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            if let Some(block) = block
+                && ripe.is(block)
+                && !block.free.whole(BLOCK)
+            {
+                let key = (block.free.bytes, i);
+                if best.is_none_or(|b| key < b) && block.free.fits(len, align) {
+                    best = Some(key);
+                }
+            }
+        }
+        let (i, start) = best.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)))?;
+        let block = self.blocks[i].as_mut()?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
         if now < self.retry_growth_at {
             return None;
@@ -383,6 +411,66 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Free bytes ready for immediate placement inside existing, partially-filled
+/// texture blocks: reusing these commits zero new VRAM and never re-occupies
+/// completely empty blocks that [`reclaim`] can return to D3D12/Vulkan.
+pub(crate) fn texture_reusable_bytes() -> u64 {
+    if !on() {
+        return 0;
+    }
+    let ripe = Ripe::now();
+    let mut pool = lock(&TEXTURES);
+    pool.rested(now());
+    pool.blocks
+        .iter()
+        .flatten()
+        .filter(|b| ripe.is(b) && !b.free.whole(BLOCK))
+        .map(|b| b.free.bytes)
+        .sum()
+}
+
+/// Largest single texture allocation that [`take_existing`] can place into an
+/// already-committed pool block without growing VRAM.
+pub(crate) const fn max_reuse_bytes() -> u64 {
+    BLOCK / 2
+}
+
+thread_local! {
+    static REUSE_ONLY: Cell<bool> = const { Cell::new(false) };
+    static REUSE_DEFERRED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with texture allocations restricted to existing partially-filled
+/// pool blocks (no new `ID3D12Heap`, committed, or reserved VRAM allocations)
+/// when `reuse_only` is true.
+pub(crate) fn with_reuse_only<R>(reuse_only: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REUSE_ONLY.set(self.0);
+        }
+    }
+    let prev = REUSE_ONLY.replace(reuse_only);
+    let _reset = Reset(prev);
+    f()
+}
+
+pub(crate) fn reuse_only() -> bool {
+    REUSE_ONLY.get()
+}
+
+pub(crate) fn note_reuse_deferred() {
+    REUSE_DEFERRED.set(true);
+}
+
+pub(crate) fn is_reuse_deferred() -> bool {
+    REUSE_DEFERRED.get()
+}
+
+pub(crate) fn take_reuse_deferred() -> bool {
+    REUSE_DEFERRED.replace(false)
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -545,27 +633,31 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let (piece, heap, again) = if reuse_only() {
+        lock(&TEXTURES).take_existing(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now())?
+    } else {
+        lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            heap
+        })?
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -662,6 +754,37 @@ mod tests {
         pool.give(b0.pop().unwrap(), REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 1);
+    }
+
+    #[test]
+    fn take_existing_reuses_partially_filled_blocks_without_growing_or_touching_whole_blocks() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let q = BLOCK / 4;
+        // Block 0: 4/4 full, then drain 1 quarter so it has 1*q free (partial).
+        let mut b0 = Vec::new();
+        for _ in 0..4 {
+            b0.push(pool.take(q, 1, 0, make).unwrap().0);
+        }
+        // Block 1: 1 quarter, then drain it completely so block 1 is whole/empty.
+        let p1 = pool.take(q, 1, 0, make).unwrap().0;
+        pool.give(b0.pop().unwrap(), 0);
+        pool.give(p1, 0);
+        assert_eq!(pool.blocks(), 2);
+        // Reuse-only places into partially-filled block 0 without growing.
+        let (reused, _, again) = pool.take_existing(q, 1, REST, Ripe::ALL).unwrap();
+        assert_eq!(reused.block, b0[0].block);
+        assert!(again);
+        // Block 0 is now full again; block 1 is empty (whole), so take_existing
+        // must refuse instead of re-occupying an empty reclaimable block or growing.
+        assert!(pool.take_existing(q, 1, REST, Ripe::ALL).is_none());
+        // Oversized (> BLOCK / 2) is also refused without growing.
+        assert!(pool.take_existing(BLOCK / 2 + 1, 1, REST, Ripe::ALL).is_none());
+        assert_eq!(pool.blocks(), 2);
     }
 
     #[test]

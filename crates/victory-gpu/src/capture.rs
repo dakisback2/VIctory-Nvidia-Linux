@@ -134,12 +134,19 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     if let Some(folder) = folder() {
         let trigger = folder.join("trigger");
-        if trigger.exists() && std::fs::remove_file(&trigger).is_ok() {
-            let from = frame + 1;
-            let until = frame + 2;
-            TRIGGERED_FROM.store(from, Relaxed);
-            TRIGGERED_UNTIL.store(until, Relaxed);
-            tracing::info!(from, until, "on-demand diagnostic capture triggered for 2 consecutive frames");
+        if trigger.exists() {
+            let count = std::fs::read_to_string(&trigger)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(2)
+                .clamp(1, 16);
+            if std::fs::remove_file(&trigger).is_ok() {
+                let from = frame + 1;
+                let until = frame + count;
+                TRIGGERED_FROM.store(from, Relaxed);
+                TRIGGERED_UNTIL.store(until, Relaxed);
+                tracing::info!(from, until, count, "on-demand diagnostic capture triggered");
+            }
         }
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -628,20 +635,30 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         53..=54 => (2, Box::new(move |b| [half(u16_at(b, 0)); 3])),
         55..=59 => (2, Box::new(move |b| [f32::from(u16_at(b, 0)); 3])),
         60..=65 => (1, Box::new(move |b| [f32::from(b[0]); 3])),
+        // R9G9B9E5_SHAREDEXP: 3x 9-bit mantissas sharing a 5-bit biased exponent.
+        67 => (4, Box::new(move |b| {
+            let v = u32_at(b, 0);
+            let scale = 2f32.powi((v >> 27) as i32 - 24);
+            [
+                (v & 0x1ff) as f32 * scale,
+                (v >> 9 & 0x1ff) as f32 * scale,
+                (v >> 18 & 0x1ff) as f32 * scale,
+            ]
+        })),
         _ => return None,
     };
-    let values: Vec<[f32; 3]> = (0..h)
+    let mut values: Vec<[f32; 3]> = (0..h)
         .flat_map(|y| (0..w).map(move |x| (x, y)))
         .map(|(x, y)| decode(px(x, y, n)))
         .collect();
     let grey = matches!(format, 19..=22 | 39..=47 | 53..=65);
     let finite = values.iter().flatten().copied().filter(|v| v.is_finite());
-    let (low, high) = if grey {
+    let (mut low, high) = if grey {
         finite.fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)))
     } else {
         (0.0, finite.fold(0.0f32, f32::max))
     };
-    let range = (high - low).max(1e-20);
+    let mut range = (high - low).max(1e-20);
     // How much of the target holds anything: a lit scene and one bright
     // lamp on black have the same highest value.
     let above = values.iter().filter(|v| v.iter().any(|c| c.is_finite() && *c > low)).count();
@@ -667,15 +684,18 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
     // R9G9B9E5): as floats their low, high and share above the lowest say
     // nothing. How many texels hold any bit, and the highest channel value
     // of the packed reading.
+    let mut packed_light = false;
     if format == 42 {
         let (mut set, mut packed_high) = (0usize, 0f32);
         for y in 0..h {
             for x in 0..w {
                 let v = u32_at(px(x, y, 4), 0);
                 set += usize::from(v != 0);
-                let scale = 2f32.powi((v >> 27) as i32 - 24);
-                for k in 0..3 {
-                    packed_high = packed_high.max((v >> (9 * k) & 0x1ff) as f32 * scale);
+                if v != u32::MAX {
+                    let scale = 2f32.powi((v >> 27) as i32 - 24);
+                    for k in 0..3 {
+                        packed_high = packed_high.max((v >> (9 * k) & 0x1ff) as f32 * scale);
+                    }
                 }
             }
         }
@@ -717,10 +737,32 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             highest_below_ones,
             "target values as words"
         );
+        // Decode packed R9G9B9E5 light targets in colour instead of raw float bits.
+        if classes[4] > 0 && packed_high > 0.0 {
+            packed_light = true;
+            low = 0.0;
+            range = packed_high.max(1e-20);
+            values = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let v = u32_at(px(x, y, 4), 0);
+                    if v == u32::MAX {
+                        [0.0; 3]
+                    } else {
+                        let scale = 2f32.powi((v >> 27) as i32 - 24);
+                        [
+                            (v & 0x1ff) as f32 * scale,
+                            (v >> 9 & 0x1ff) as f32 * scale,
+                            (v >> 18 & 0x1ff) as f32 * scale,
+                        ]
+                    }
+                })
+                .collect();
+        }
     }
     // Float colours (scene light) go through a cube root: scaled linearly,
     // a night scene under one lamp of 50 units came out all black.
-    let curved = matches!(format, 1..=2 | 9..=10 | 26);
+    let curved = matches!(format, 1..=2 | 9..=10 | 26 | 67) || packed_light;
     for v in values {
         let c = v.map(|c| {
             let t = ((c - low) / range).clamp(0.0, 1.0);

@@ -2167,6 +2167,58 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
     }
 
+    /// If a held slot still pins a different placed texture whose backing title
+    /// memory has already been unmapped, releases that dead host copy and shows
+    /// the neutral/null stand-in so `let_go_idle` can reclaim its VRAM and the
+    /// slot does not display an unrelated texture indefinitely while waiting.
+    pub(crate) fn release_unmapped_kept(&self, index: u32, handle: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let key = record_key(handle);
+        if key == 0 {
+            return;
+        }
+        let _made = self.made.lock(index);
+        let Some(shown) = self.made.get(index).filter(|&s| s != 0 && s != key) else {
+            return;
+        };
+        let (Some(old), Some(new)) = (
+            view_at(shown as u32, (shown >> 32) as u32),
+            view_at(key as u32, (key >> 32) as u32),
+        ) else {
+            return;
+        };
+        if same_placed_texture(&old, &new) {
+            return;
+        }
+        let View::Placed(false, old_res, old_desc) = old else {
+            return;
+        };
+        if old_res[0] == 1 {
+            return;
+        }
+        let addr = u64::from(old_desc[10]) | u64::from(old_desc[11]) << 32;
+        let first = crate::resource::first_mip(&old_desc);
+        let len = crate::resource::placed_bytes_from(&old_res, first).unwrap_or(1);
+        if crate::texture::mapped_bytes(addr as *const u8, len as usize) > 0 {
+            return;
+        }
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        let kept = if show_after() {
+            let kept = neutral_for(&new, self.at(index));
+            LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
+            kept
+        } else {
+            null_for(&new, self.at(index));
+            None
+        };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, kept);
+        STALE[4].fetch_add(1, Relaxed);
+    }
+
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)

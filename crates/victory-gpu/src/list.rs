@@ -800,6 +800,29 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        // Flush any dirty format-aliased targets before transitions out of
+        // write states or UAV barriers make their writes visible to bindless
+        // `ResourceDescriptorHeap[]` readers.
+        const BEGIN_ONLY: u32 = 1;
+        const WRITE_STATES: u32 = 0x4 | 0x8 | 0x400;
+        for b in barriers {
+            match b.kind {
+                0 if b.flags & BEGIN_ONLY == 0 => {
+                    let wanted = crate::host::texture_state(b.last as u32);
+                    if wanted & WRITE_STATES == 0 {
+                        list.flush_alias_source(b.first);
+                    }
+                }
+                2 => {
+                    if b.first.is_null() {
+                        list.flush_aliases();
+                    } else {
+                        list.flush_alias_source(b.first);
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
@@ -969,6 +992,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            list.note_alias_dirty(dst);
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1198,6 +1222,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        list.note_alias_dirty(dst.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1345,6 +1370,7 @@ extern "system" fn resolve(
                 );
             }
         }
+        list.note_alias_dirty(dst);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1399,6 +1425,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.note_alias_dirty(record.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1576,6 +1603,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            list.flush_aliases();
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.
@@ -2167,6 +2195,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        list.flush_aliases();
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.

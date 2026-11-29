@@ -1259,6 +1259,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// One or more placed format-alias views ([`ALIASES_OF`]) lie in this
+    /// target/UAV texture's memory and must be synced when it is written.
+    has_aliases: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1386,7 +1389,13 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    let new_base = base_level(&r.desc, first);
+    if host.base == 0 || host.base <= new_base {
+        return;
+    }
+    if crate::pool::reuse_only()
+        && footprint(&r.desc.from_level(new_base)).is_none_or(|f| f.size > crate::pool::max_reuse_bytes())
+    {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1426,6 +1435,165 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Reverse map of [`alias_of`]: for each host-written target/UAV texture
+/// (`source as usize`), the placed format-alias textures (`placed as usize`)
+/// that lie in its memory and must receive GPU-side copies whenever `source`
+/// is written, including for bindless `ResourceDescriptorHeap[]` readers.
+/// Lock order: `PLACED_TEXTURES` -> `TEXTURES` -> `TARGETS_AT` -> `ALIASES_OF`.
+#[cfg(windows)]
+static ALIASES_OF: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<usize>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+fn alias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn alias_whole() -> bool {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"))
+}
+
+/// Whether a texture description has a shape eligible for format-alias copies.
+/// A level count of 0 asks for a full chain: not counted here.
+#[cfg(any(windows, test))]
+fn alias_shape_ok(d: &ResourceDesc, whole: bool) -> bool {
+    d.dimension != BUFFER
+        && d.mip_levels >= 1
+        && d.depth_or_array_size >= 1
+        && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
+        && d.sample_count <= 1
+}
+
+/// Whether `placed` (a read-only placed view texture) and `source` (a
+/// host-written target/UAV texture at the same address) are compatible for a
+/// GPU-side format-alias copy through a staging buffer.
+#[cfg(any(windows, test))]
+fn alias_compatible(placed: &ResourceDesc, source: &ResourceDesc, whole: bool) -> bool {
+    const DEPTH: u32 = 0x2;
+    alias_shape_ok(placed, whole)
+        && alias_shape_ok(source, whole)
+        && source.dimension == placed.dimension
+        && source.width == placed.width
+        && source.height == placed.height
+        && source.mip_levels == placed.mip_levels
+        && source.depth_or_array_size == placed.depth_or_array_size
+        && source.flags & DEPTH == 0
+        && target_format(source.format) == source.format
+        && element(source.format).is_some_and(|e| e.1 == 1 && Some(e) == element(placed.format))
+}
+
+/// Registers a newly created placed texture `placed` in [`ALIASES_OF`] if a
+/// compatible host-written texture currently owns its address in [`TARGETS_AT`].
+/// Caller must NOT hold `PLACED_TEXTURES`, `TARGETS_AT`, or `ALIASES_OF`.
+#[cfg(windows)]
+fn register_placed_alias(placed: This) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if placed.is_null() || !alias_enabled() {
+        return;
+    }
+    let whole = alias_whole();
+    let r = resource(placed);
+    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !alias_shape_ok(&r.desc, whole) {
+        return;
+    }
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&source) = targets.get(&(r.data() as u64)) else {
+        return;
+    };
+    let o = resource(source as This);
+    if !alias_compatible(&r.desc, &o.desc, whole) {
+        return;
+    }
+    let mut aliases = ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner());
+    let list = aliases.entry(source).or_default();
+    let p = placed as usize;
+    if !list.contains(&p) {
+        list.push(p);
+    }
+    o.host.has_aliases.store(true, Release);
+    // Format-alias copies transfer all mips from `source`, so keep level 0.
+    r.host.wanted.store(0, Relaxed);
+}
+
+/// Registers any already-known placed textures at `data` as format aliases of
+/// the newly created host-written texture `source`.
+/// Caller must NOT hold `PLACED_TEXTURES`, `TARGETS_AT`, or `ALIASES_OF`.
+#[cfg(windows)]
+fn register_source_aliases(source: This, data: u64) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    const DEPTH: u32 = 0x2;
+    if source.is_null() || !alias_enabled() {
+        return;
+    }
+    let whole = alias_whole();
+    let s = resource(source);
+    if !alias_shape_ok(&s.desc, whole)
+        || s.desc.flags & DEPTH != 0
+        || target_format(s.desc.format) != s.desc.format
+    {
+        return;
+    }
+    let candidates: Vec<usize> = {
+        let placed = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        placed
+            .range((data, [0; 14])..=(data, [u32::MAX; 14]))
+            .filter_map(|(_, &p)| {
+                let pr = resource(p as This);
+                (pr.host.placed.load(Relaxed)
+                    && fills(&pr.desc)
+                    && alias_compatible(&pr.desc, &s.desc, whole))
+                .then_some(p)
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if targets.get(&data) != Some(&(source as usize)) {
+        return;
+    }
+    let mut aliases = ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner());
+    let list = aliases.entry(source as usize).or_default();
+    for p in candidates {
+        if !list.contains(&p) {
+            list.push(p);
+        }
+        resource(p as This).host.wanted.store(0, Relaxed);
+    }
+    s.host.has_aliases.store(true, Release);
+}
+
+/// Fast lock-free check for whether `source` currently has any placed
+/// format-alias views that need syncing after writes.
+#[cfg(windows)]
+pub(crate) fn has_aliases(source: This) -> bool {
+    !source.is_null() && resource(source).host.has_aliases.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Returns all live placed format-alias textures currently registered for
+/// `source` (identified by address so callers need not dereference `source`).
+#[cfg(windows)]
+pub(crate) fn aliases_of_addr(source: usize) -> Vec<This> {
+    let aliases = ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner());
+    aliases
+        .get(&source)
+        .map(|v| v.iter().map(|&p| p as This).collect())
+        .unwrap_or_default()
+}
+
+/// Whether any live host-written target/UAV texture currently owns `address`.
+#[cfg(windows)]
+pub(crate) fn has_target_at(address: u64) -> bool {
+    TARGETS_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&address)
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -1449,41 +1617,19 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
     use std::sync::atomic::Ordering::Relaxed;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
-    {
+    if this.is_null() || !alias_enabled() {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
+    let whole = alias_whole();
     let r = resource(this);
-    // A level count of 0 asks for a full chain: not counted here.
-    let one = |d: &ResourceDesc| {
-        d.dimension != BUFFER
-            && d.mip_levels >= 1
-            && d.depth_or_array_size >= 1
-            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
-            && d.sample_count <= 1
-    };
-    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
+    if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !alias_shape_ok(&r.desc, whole) {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
-    const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
-        && o.desc.dimension == r.desc.dimension
-        && o.desc.width == r.desc.width
-        && o.desc.height == r.desc.height
-        && o.desc.mip_levels == r.desc.mip_levels
-        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
-        && o.desc.flags & DEPTH == 0
-        && target_format(o.desc.format) == o.desc.format
-        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
+    let same = alias_compatible(&r.desc, &o.desc, whole);
     if !same && r.desc.sample_count <= 1 {
         // What shaders wrote there is on the card in the other texture; this
         // one is filled from title memory, which they never reached. Each
@@ -1584,7 +1730,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && !crate::pool::reuse_only() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1623,7 +1769,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            if !crate::pool::is_reuse_deferred() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1738,6 +1886,28 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// Whether speculative bindless texture uploads may still reuse already-committed
+/// free holes inside existing partially-filled pool blocks while committed VRAM
+/// is at or above [`room`]'s ceiling. Placing into an existing block commits
+/// zero new VRAM and lets live scene textures keep uploading instead of
+/// starving behind fragmented pool heaps.
+#[cfg(windows)]
+pub(crate) fn pool_reuse_room(_memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    });
+    if let Some(limit) = limit {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        if filled >= limit {
+            return false;
+        }
+    }
+    crate::pool::texture_reusable_bytes() >= 64 << 10
 }
 
 /// Like [`room`], for a one-shot decoration/ped texture bake whose inputs
@@ -2155,7 +2325,7 @@ pub(crate) fn let_go_idle() {
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
-            if idle {
+            if idle && alias_of(at as This).is_none() {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
@@ -2208,7 +2378,7 @@ pub(crate) fn let_go_idle() {
                 std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
             })
         };
-        if !has_unheld {
+        if !has_unheld || alias_of(at as This).is_some() {
             continue;
         }
         checked += 1;
@@ -2623,6 +2793,10 @@ fn host_texture_as(
         });
         return Some(t);
     }
+    if crate::pool::reuse_only() && fills(desc) && !reserved {
+        crate::pool::note_reuse_deferred();
+        return None;
+    }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
@@ -2795,8 +2969,23 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    hand_out_resource_inner(desc, heap, heap_flags, backing, state, clear, iid, out, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hand_out_resource_inner(
+    desc: ResourceDesc,
+    heap: HeapProperties,
+    heap_flags: u32,
+    backing: Backing,
+    state: u32,
+    clear: *const c_void,
+    iid: *const Iid,
+    out: *mut This,
+    register_aliases: bool,
+) -> HRESULT {
     #[cfg(not(windows))]
-    let _ = (state, clear);
+    let _ = (state, clear, register_aliases);
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -2816,19 +3005,32 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            has_aliases: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        let data = resource.data() as u64;
         textures().insert(at);
-        crate::texback::replaced(resource.data() as usize);
+        crate::texback::replaced(data as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            {
+                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(old) = targets.insert(data, at)
+                    && old != at
+                {
+                    ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner()).remove(&old);
+                    self::resource(old as This)
+                        .host
+                        .has_aliases
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            if register_aliases {
+                register_source_aliases(at as This, data);
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -2854,9 +3056,17 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                if targets.get(&at) == Some(&address) {
                     targets.remove(&at);
                 }
+                ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner()).remove(&address);
+            }
+            if self.host.placed.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut aliases = ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner());
+                aliases.retain(|_, list| {
+                    list.retain(|&p| p != address);
+                    !list.is_empty()
+                });
             }
         }
         let made = self
@@ -3191,15 +3401,29 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     let mut out = std::ptr::null();
-    let made = create_at_address(
-        std::ptr::null(),
-        address,
-        &d,
-        0,
-        std::ptr::null(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
+    const COMMON: u32 = 0;
+    const DEFAULT: HeapProperties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    let made = if address == 0 {
+        E_INVALIDARG
+    } else {
+        hand_out_resource_inner(
+            d,
+            DEFAULT,
+            0,
+            Backing::Address(address as *mut u8),
+            COMMON,
+            std::ptr::null(),
+            &RESOURCE_IIDS[0],
+            &mut out,
+            false,
+        )
+    };
     if made != S_OK {
         return None;
     }
@@ -3209,6 +3433,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(map);
+    if fills(&d) {
+        register_placed_alias(out);
+    } else {
+        register_source_aliases(out, address);
+    }
     Some(out)
 }
 
@@ -4714,5 +4944,473 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn alias_compatibility_checks_format_width_and_shape() {
+        const R32_UINT: u32 = 42;
+        const R9G9B9E5: u32 = 67;
+        const RGBA16F: u32 = 10;
+        const UAV: u32 = 0x4;
+        const DEPTH: u32 = 0x2;
+
+        let src_1mip = ResourceDesc { flags: UAV, ..texture(256, 128, R32_UINT, 1) };
+        let dst_1mip = texture(256, 128, R9G9B9E5, 1);
+        assert!(alias_compatible(&dst_1mip, &src_1mip, true));
+        assert!(alias_compatible(&dst_1mip, &src_1mip, false));
+
+        // Multi-mip (like ScreenProbes 2048x456, 4 mips) requires `whole = true`.
+        let src_4mip = ResourceDesc { flags: UAV, ..texture(256, 128, R32_UINT, 4) };
+        let dst_4mip = texture(256, 128, R9G9B9E5, 4);
+        assert!(alias_compatible(&dst_4mip, &src_4mip, true));
+        assert!(!alias_compatible(&dst_4mip, &src_4mip, false));
+
+        // Mismatched dimensions, mip count, texel width, depth flag, or buffer rejected.
+        assert!(!alias_compatible(&texture(128, 128, R9G9B9E5, 1), &src_1mip, true));
+        assert!(!alias_compatible(&texture(256, 128, R9G9B9E5, 2), &src_1mip, true));
+        assert!(!alias_compatible(&texture(256, 128, RGBA16F, 1), &src_1mip, true));
+        assert!(!alias_compatible(
+            &dst_1mip,
+            &ResourceDesc { flags: DEPTH | UAV, ..texture(256, 128, R32_UINT, 1) },
+            true,
+        ));
+        assert!(!alias_compatible(&buffer(1024), &src_1mip, true));
+    }
+
+    /// Cross-list bindless format-alias sync: a compute shader writes packed
+    /// `R9G9B9E5` texels into an `R32_UINT` UAV texture in List 1 (closed
+    /// without any table SRV read of the alias), and List 2 reads the placed
+    /// `R9G9B9E5` alias texture directly in `SHADER_RESOURCE` state (as
+    /// `ResourceDescriptorHeap[]` shaders like `CS_Primary_Trace` do).
+    /// Repeated with two distinct colors to prove zero staleness/strobing.
+    #[cfg(windows)]
+    #[test]
+    fn bindless_format_alias_syncs_across_lists_and_updates() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        use windows::core::s;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !alias_enabled() {
+            return;
+        }
+        const R32_UINT: u32 = 42;
+        const R9G9B9E5: u32 = 67;
+        const UAV_FLAG: u32 = 0x4;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+
+        let null = std::ptr::null();
+        let src_desc = ResourceDesc {
+            flags: UAV_FLAG,
+            ..texture(4, 4, R32_UINT, 1)
+        };
+        let mut source = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &src_desc,
+                UNORDERED_ACCESS,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut source,
+            ),
+            S_OK
+        );
+        let addr = slot::<Address>(source, 0x58)(source);
+        let placed_desc = texture(4, 4, R9G9B9E5, 1);
+        // SAFETY: `ResourceDesc` is 56 bytes (14 u32 words).
+        let placed_words: [u32; 14] =
+            unsafe { std::ptr::from_ref(&placed_desc).cast::<[u32; 14]>().read_unaligned() };
+        let placed = texture_at(addr, &placed_words).unwrap();
+
+        assert!(has_aliases(source));
+        assert!(aliases_of_addr(source as usize).contains(&placed));
+        assert_eq!(alias_of(placed), Some(source));
+
+        let host_src = host_resource(source).unwrap();
+        let host_placed = host_resource(placed).unwrap();
+
+        // Compute shader 1: writes a constant packed R9G9B9E5 word into R32_UINT UAV.
+        // Compute shader 2: loads texel (0,0) from R9G9B9E5 SRV into a float4 UAV buffer.
+        const WRITER: &str = r#"
+#define RS "RootConstants(num32BitConstants = 1, b0), DescriptorTable(UAV(u0))"
+cbuffer C : register(b0) { uint packed; };
+RWTexture2D<uint> dst : register(u0);
+[RootSignature(RS)]
+[numthreads(4, 4, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    dst[id.xy] = packed;
+}
+"#;
+        const READER: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0)"
+Texture2D<float4> src : register(t0);
+RWStructuredBuffer<float4> out_buf : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    out_buf[0] = src.Load(int3(0, 0, 0));
+}
+"#;
+        let writer_bc = crate::host::compile(WRITER, s!("main"), s!("cs_5_1")).unwrap();
+        let reader_bc = crate::host::compile(READER, s!("main"), s!("cs_5_1")).unwrap();
+        let make_pso = |bc: &[u8]| unsafe {
+            let rs: ID3D12RootSignature = host.device.CreateRootSignature(0, bc).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&rs),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bc.as_ptr().cast(),
+                    BytecodeLength: bc.len(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).unwrap();
+            (rs, pso)
+        };
+        let (writer_rs, writer_pso) = make_pso(&writer_bc);
+        let (reader_rs, reader_pso) = make_pso(&reader_bc);
+
+        // Shader-visible CBV/SRV/UAV heap: slot 0 = source UAV, slot 1 = placed SRV.
+        let (heap, stride) = unsafe {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            };
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&desc).unwrap();
+            let stride = host
+                .device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+            let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + stride };
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT(R32_UINT as i32),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            host.device
+                .CreateUnorderedAccessView(host_src, None, Some(&uav_desc), cpu0);
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(R9G9B9E5 as i32),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: 0x1688, // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            host.device
+                .CreateShaderResourceView(host_placed, Some(&srv_desc), cpu1);
+            (heap, stride)
+        };
+        let gpu0 = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+        let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu0.ptr + stride as u64,
+        };
+
+        let out_uav = host.uav_buffer(64).unwrap();
+        let readback = {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut buf,
+                    )
+                    .unwrap();
+            }
+            buf.unwrap()
+        };
+
+        // Two distinct packed R9G9B9E5 colors (exp=16 -> scale 1/256):
+        //   pass 0: (256, 128,  64) / 256 = (1.0, 0.5, 0.25)
+        //   pass 1: ( 64, 256, 128) / 256 = (0.25, 1.0, 0.5)
+        let cases: [(u32, [f32; 4]); 2] = [
+            ((16 << 27) | (64 << 18) | (128 << 9) | 256, [1.0, 0.5, 0.25, 1.0]),
+            ((16 << 27) | (128 << 18) | (256 << 9) | 64, [0.25, 1.0, 0.5, 1.0]),
+        ];
+
+        for (pass, (packed, expected)) in cases.into_iter().enumerate() {
+            // List A: compute shader writes `source` via UAV, then closes (NO read of `placed`).
+            let write_list = host.new_list().unwrap();
+            write_list.alias_writing(source);
+            crate::list::ensure_state(&write_list, source, UNORDERED_ACCESS);
+            write_list.aliases_written();
+            unsafe {
+                let l = &write_list.list;
+                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.SetComputeRootSignature(&writer_rs);
+                l.SetPipelineState(&writer_pso);
+                l.SetComputeRoot32BitConstant(0, packed, 0);
+                l.SetComputeRootDescriptorTable(1, gpu0);
+                l.Dispatch(1, 1, 1);
+            }
+            write_list.close();
+            host.execute(&[&write_list]);
+
+            // Closing List A must leave `placed` synced and ready in SHADER_RESOURCE.
+            assert_eq!(
+                host_copy(placed).unwrap().state.load(Relaxed),
+                SHADER_RESOURCE,
+                "pass {pass}: placed alias should rest in SHADER_RESOURCE after writer list closes"
+            );
+
+            // List B: directly samples `placed` WITHOUT calling `texture::alias` or transitioning `placed`!
+            let read_list = host.new_list().unwrap();
+            unsafe {
+                let l = &read_list.list;
+                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.SetComputeRootSignature(&reader_rs);
+                l.SetPipelineState(&reader_pso);
+                l.SetComputeRootDescriptorTable(0, gpu1);
+                l.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                l.ResourceBarrier(&[crate::host::transition(
+                    &out_uav,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                l.CopyBufferRegion(&readback, 0, &out_uav, 0, 16);
+                l.ResourceBarrier(&[crate::host::transition(
+                    &out_uav,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            read_list.close();
+            host.execute(&[&read_list]);
+
+            let mut mapped = std::ptr::null_mut();
+            let got: [f32; 4] = unsafe {
+                readback
+                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut mapped))
+                    .unwrap();
+                let vals = std::slice::from_raw_parts(mapped.cast::<f32>(), 4);
+                let out = [vals[0], vals[1], vals[2], vals[3]];
+                readback.Unmap(0, None);
+                out
+            };
+            assert_eq!(got, expected, "pass {pass}: bindless alias read stale data");
+        }
+
+        // Release source: reverse registration must be cleaned up.
+        assert_eq!(slot::<Release>(source, 0x10)(source), 0);
+        assert!(aliases_of_addr(source as usize).is_empty());
+        assert_eq!(alias_of(placed), None);
+    }
+
+    /// Reverse creation order (`placed` created before `source`) + same-list
+    /// mid-list flushes (`flush_alias_source` and `flush_aliases`) + multi-mip
+    /// (`4` mips, like `ScreenProbes` `2048x456`) sync.
+    #[cfg(windows)]
+    #[test]
+    fn bindless_format_alias_syncs_reverse_order_same_list_and_all_mips() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !alias_enabled() || !alias_whole() {
+            return;
+        }
+        const R32_UINT: u32 = 42;
+        const R9G9B9E5: u32 = 67;
+        const UAV_FLAG: u32 = 0x4;
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+
+        // Allocate dedicated address so `placed` can be created BEFORE `source`.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        let addr = mem as u64;
+
+        let placed_desc = texture(8, 8, R9G9B9E5, 4);
+        let placed_words: [u32; 14] =
+            unsafe { std::ptr::from_ref(&placed_desc).cast::<[u32; 14]>().read_unaligned() };
+        let placed = texture_at(addr, &placed_words).unwrap();
+        assert_eq!(alias_of(placed), None, "source does not exist yet");
+
+        let src_desc = ResourceDesc {
+            flags: UAV_FLAG,
+            ..texture(8, 8, R32_UINT, 4)
+        };
+        let mut source = std::ptr::null();
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(),
+                addr,
+                &src_desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut source,
+            ),
+            S_OK
+        );
+        // `register_source_aliases` must have linked the already-existing `placed`.
+        assert!(has_aliases(source));
+        assert!(aliases_of_addr(source as usize).contains(&placed));
+        assert_eq!(alias_of(placed), Some(source));
+
+        let host_src = host_resource(source).unwrap();
+        let host_placed = host_resource(placed).unwrap();
+        let placed_copy = host_copy(placed).unwrap();
+
+        let mip_fp = |width: u32, height: u32, fmt: u32, offset: u64| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT(fmt as i32),
+                Width: width,
+                Height: height,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+        let whole = |tex: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(tex) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        let rows = |buf: &ID3D12Resource, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(buf) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+        };
+
+        // Upload buffer layout (each mip on a 2048-byte slot):
+        //   0x0000: pass A mip 0 (8x8), 0x0800: pass A mip 1 (4x4), 0x1000: pass A mip 2 (2x2)
+        //   0x2000: pass B mip 0 (8x8)
+        let (upload, up_ptr) = host.upload_buffer(16384).unwrap();
+        let fill_mip = |base: usize, w: usize, h: usize, word: u32| unsafe {
+            for y in 0..h {
+                for x in 0..w {
+                    std::ptr::copy_nonoverlapping(
+                        word.to_le_bytes().as_ptr(),
+                        up_ptr.add(base + y * 256 + x * 4),
+                        4,
+                    );
+                }
+            }
+        };
+        let word_a0 = 0x8101_0100u32;
+        let word_a1 = 0x8202_0040u32;
+        let word_a2 = 0x8400_8080u32;
+        let word_b0 = 0x8303_00c0u32;
+        fill_mip(0x0000, 8, 8, word_a0);
+        fill_mip(0x0800, 4, 4, word_a1);
+        fill_mip(0x1000, 2, 2, word_a2);
+        fill_mip(0x2000, 8, 8, word_b0);
+
+        let readback = {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 16384,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut buf,
+                    )
+                    .unwrap();
+            }
+            buf.unwrap()
+        };
+
+        // Single command list: write mips 0..2 -> flush_alias_source -> snapshot mips 0..2;
+        // then overwrite mip 0 -> flush_aliases -> snapshot mip 0 again.
+        let list = host.new_list().unwrap();
+        crate::list::ensure_state(&list, source, COPY_DEST);
+        unsafe {
+            list.list.CopyTextureRegion(&whole(host_src, 0), 0, 0, 0, &rows(&upload, mip_fp(8, 8, R32_UINT, 0x0000)), None);
+            list.list.CopyTextureRegion(&whole(host_src, 1), 0, 0, 0, &rows(&upload, mip_fp(4, 4, R32_UINT, 0x0800)), None);
+            list.list.CopyTextureRegion(&whole(host_src, 2), 0, 0, 0, &rows(&upload, mip_fp(2, 2, R32_UINT, 0x1000)), None);
+        }
+        list.note_alias_dirty(source);
+        list.flush_alias_source(source);
+        assert!(list.alias_is_fresh(source as usize));
+
+        // Read back mips 0, 1, 2 of `placed` mid-list.
+        list.settle(&placed_copy, COPY_SOURCE);
+        unsafe {
+            list.list.CopyTextureRegion(&rows(&readback, mip_fp(8, 8, R9G9B9E5, 0x0000)), 0, 0, 0, &whole(host_placed, 0), None);
+            list.list.CopyTextureRegion(&rows(&readback, mip_fp(4, 4, R9G9B9E5, 0x0800)), 0, 0, 0, &whole(host_placed, 1), None);
+            list.list.CopyTextureRegion(&rows(&readback, mip_fp(2, 2, R9G9B9E5, 0x1000)), 0, 0, 0, &whole(host_placed, 2), None);
+        }
+
+        // Overwrite mip 0 of `source` in the SAME list, then flush via `flush_aliases()`.
+        crate::list::ensure_state(&list, source, COPY_DEST);
+        unsafe {
+            list.list.CopyTextureRegion(&whole(host_src, 0), 0, 0, 0, &rows(&upload, mip_fp(8, 8, R32_UINT, 0x2000)), None);
+        }
+        list.note_alias_dirty(source);
+        assert!(!list.alias_is_fresh(source as usize));
+        list.flush_aliases();
+        list.settle(&placed_copy, COPY_SOURCE);
+        unsafe {
+            list.list.CopyTextureRegion(&rows(&readback, mip_fp(8, 8, R9G9B9E5, 0x2000)), 0, 0, 0, &whole(host_placed, 0), None);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16384 }), Some(&mut mapped))
+                .unwrap();
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 16384);
+            let read_word = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            assert_eq!(read_word(0x0000), word_a0, "mip 0 after flush_alias_source");
+            assert_eq!(read_word(0x0800), word_a1, "mip 1 after flush_alias_source");
+            assert_eq!(read_word(0x1000), word_a2, "mip 2 after flush_alias_source");
+            assert_eq!(read_word(0x2000), word_b0, "mip 0 after same-list overwrite + flush_aliases");
+            readback.Unmap(0, None);
+        }
+
+        assert_eq!(slot::<Release>(source, 0x10)(source), 0);
+        assert!(aliases_of_addr(source as usize).is_empty());
     }
 }

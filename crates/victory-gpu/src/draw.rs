@@ -1541,6 +1541,7 @@ impl State {
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            list.note_alias_dirty(t as This);
         }
         if self.depth != 0 {
             // A view that writes neither plane keeps the texture readable:
@@ -1907,6 +1908,9 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        // Target/UAV textures with placed format-alias views: mark them dirty
+        // so barriers/syncs or list close push updated texels to bindless readers.
+        list.aliases_written();
         true
     }
 
@@ -2656,19 +2660,24 @@ impl State {
         } else {
             crate::resource::room(memory)
         };
+        let mut reuse_only = !room && !baking && crate::resource::pool_reuse_room(memory);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
-        if !room {
+        if !room && !reuse_only {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
+        } else if reuse_only {
+            once!(
+                "textures picked by index: card VRAM full, reusing already-committed free texture pool holes without growing VRAM"
+            );
         }
         let mut refused = 0;
-        // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
-        if room {
+        // Room again (or reusable pool holes available): the slots held back
+        // while the card was full are due now (`full_card_pass`).
+        if room || reuse_only {
             host.texture_slots_room(frame);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
@@ -2858,28 +2867,30 @@ impl State {
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let first = crate::resource::first_mip(&desc);
-                let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
-                if mapped == 0 {
-                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    // Streamed out: what the slot showed is let go.
-                    host.texture_slot_gone(index);
-                    host.texture_slot_later(index, write, frame, most);
-                    continue;
-                }
-                host.texture_slot_here(index);
-                there = Some(mapped);
-                if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
-                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                if !crate::resource::has_target_at(address) {
+                    let first = crate::resource::first_mip(&desc);
+                    let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                    let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                    if mapped == 0 {
+                        HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                        // Streamed out: what the slot showed is let go.
+                        host.texture_slot_gone(index);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
                     }
-                    if !crate::texture::committed(address as *const u8, 1) {
-                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                    host.texture_slot_here(index);
+                    there = Some(mapped);
+                    if mapped < len {
+                        if mapped <= host.texture_slot_mapped(index) {
+                            HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                            host.texture_slot_later(index, write, frame, most);
+                            continue;
+                        }
+                        if !crate::texture::committed(address as *const u8, 1) {
+                            HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        partly = Some(mapped);
                     }
-                    partly = Some(mapped);
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -2906,10 +2917,13 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            if !room && !reuse_only {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
+                    if let Some(handle) = heap.handle(index) {
+                        host.release_unmapped_kept(index, handle);
+                    }
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2950,11 +2964,13 @@ impl State {
                 && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
+            let unmade = heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
             let late = !shows_other
                 && !baking
                 && !sync_bake
                 && crate::descriptor::host::show_after()
-                && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+                && unmade;
+            let defer_mirror = reuse_only && !shows_other && !late && !baking && !sync_bake && unmade;
             let (view, bake_key) = if sync_bake {
                 match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
                     Some((view, key)) => (Some(view), Some(key)),
@@ -2962,16 +2978,23 @@ impl State {
                 }
             } else {
                 let view = heap.handle(index).and_then(|handle| {
-                    if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
+                    if shows_other || late || defer_mirror {
+                        crate::descriptor::view(handle)
+                    } else {
+                        host.mirror(index, handle, true)
+                    }
                 });
                 (view, None)
             };
             let at_once = || {
-                if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
+                if (late || defer_mirror || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
                     let _ = host.mirror(index, handle, true);
                 }
             };
-            let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+            let _ = crate::pool::take_reuse_deferred();
+            let placed = crate::pool::with_reuse_only(reuse_only, || {
+                view.as_ref().and_then(crate::descriptor::host::placed_texture)
+            });
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -2984,10 +3007,53 @@ impl State {
                     continue;
                 }
             };
-            let texture = crate::resource::host_resource(resource);
+            let alias_source = crate::resource::alias_of(resource);
+            if alias_source.is_some() {
+                crate::resource::want_level(resource, 0);
+            }
+            let texture = crate::pool::with_reuse_only(reuse_only, || crate::resource::host_resource(resource));
+            if crate::pool::take_reuse_deferred() {
+                if let Some(handle) = heap.handle(index) {
+                    host.release_unmapped_kept(index, handle);
+                }
+                refused += 1;
+                if full_card_pass() {
+                    host.texture_slot_held(index, write, frame + most);
+                    if refused > 1024 {
+                        break;
+                    }
+                } else if refused > 256 {
+                    break;
+                }
+                continue;
+            }
+            if defer_mirror && let Some(handle) = heap.handle(index) {
+                let _ = host.mirror(index, handle, true);
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            if let Some(source) = alias_source {
+                // A placed format-alias view over a host-written target/UAV:
+                // its texels live on the GPU in `source`, not in title RAM.
+                // Sync it on the GPU now (if `source` already exists) and
+                // publish the slot immediately; future writes to `source`
+                // keep it updated via `HostList` alias flushes.
+                let _ = crate::texture::alias_sync_if_made(list, resource, source);
+                if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+                    if let Some(copy) = crate::resource::host_copy(resource) {
+                        sync.keep.push(copy);
+                    }
+                    sync.publish.push((index, handle, key));
+                } else {
+                    if shows_other && let Some(handle) = heap.handle(index) {
+                        let _ = host.mirror(index, handle, true);
+                    }
+                    at_once();
+                }
+                host.texture_slot_done(index, write, None);
+                continue;
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
@@ -3159,7 +3225,7 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if room && since_asked >= 32 << 20 {
+            if (room || reuse_only) && since_asked >= 32 << 20 {
                 since_asked = 0;
                 let mem = crate::host::host().and_then(|h| h.video_memory());
                 room = if baking {
@@ -3167,6 +3233,7 @@ impl State {
                 } else {
                     crate::resource::room(mem)
                 };
+                reuse_only = !room && !baking && crate::resource::pool_reuse_room(mem);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
@@ -4873,6 +4940,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            // Targets with placed format-alias views must sync after writes.
+            list.alias_writing(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
