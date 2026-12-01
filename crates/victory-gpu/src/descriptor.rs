@@ -717,24 +717,42 @@ pub(crate) fn wait_dynamic_release(timeout: std::time::Duration) -> bool {
     with_view_heap(|h| h.wait_dynamic_release(timeout)).unwrap_or(false)
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// Makes dynamic slots `(heap, index)` constant buffer views of `size` bytes of
+/// `buffer` (base VA `buffer_gpu`) at `gpu`, acquiring `SHADER_HEAPS` once for
+/// the batch, caching the resolved host heap across consecutive entries, and
+/// retiring replaced resources under a single lock.
 #[cfg(windows)]
-pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
+pub(crate) fn constant_slots(
+    slots: &[(usize, u32, u64, u32)],
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    gpu: u64,
-    size: u32,
+    buffer_gpu: u64,
 ) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.constant_at(index, buffer, gpu, size);
+    if slots.is_empty() {
+        return;
     }
+    let mut retired = Vec::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut cached: Option<(usize, &host::HostHeap)> = None;
+        for &(heap, index, gpu, size) in slots {
+            let host = match cached {
+                Some((h, host)) if h == heap => host,
+                _ => {
+                    if !heaps.iter().any(|&(_, _, h)| h == heap) {
+                        continue;
+                    }
+                    // SAFETY: registered heaps are live while `SHADER_HEAPS` is read-locked.
+                    let Some(Some(host)) = (unsafe { &*(heap as *const Heap) }).host.get() else {
+                        continue;
+                    };
+                    cached = Some((heap, host));
+                    host
+                }
+            };
+            host.constant_at_batched(index, buffer, buffer_gpu, gpu, size, &mut retired);
+        }
+    }
+    crate::host::retire_resources(retired);
 }
 
 /// Refreshes any live shader-visible descriptor heap slots viewing the console

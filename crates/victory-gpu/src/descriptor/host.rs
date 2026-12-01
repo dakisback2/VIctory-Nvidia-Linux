@@ -930,29 +930,46 @@ fn stale_rule() -> Rule {
 /// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
+    remapped_all(&[(at, len)]);
+}
+
+/// Batched [`remapped`]: checks [`SPANNED`] once and acquires `REMAPPED` at most once
+/// for all overlapping `(at, len)` spans in a landing job.
+pub(crate) fn remapped_all(spans: &[(usize, usize)]) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+    if spans.is_empty() {
+        return;
+    }
+    let (sp0, sp1) = (SPANNED[0].load(Relaxed), SPANNED[1].load(Relaxed));
+    let mut matching = spans.iter().filter_map(|&(at, len)| {
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        (start < end && end > sp0 && start < sp1).then_some((start, end))
+    }).peekable();
+    if matching.peek().is_none() {
         return;
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    let mut added = 0u64;
+    for (start, end) in matching {
+        added += 1;
+        // Pages are mapped one after the other.
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            // No pass runs (no shader that picks textures by index is bound):
+            // the slots there are looked at when they are due, as before.
+            STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
     }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
+    STALE[1].fetch_add(added, Relaxed);
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -3319,23 +3336,20 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
-        };
-        // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
+        if let Some(old) = self.swap_kept(index, resource) {
             crate::host::retire_resource(old);
         }
+    }
+
+    fn swap_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        let slot = self.kept.get(index as usize)?;
+        use windows::core::Interface;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        // The same again: nothing to retire.
+        if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            return None;
+        }
+        std::mem::replace(&mut *slot, resource)
     }
 
     /// What slot `index` views.
@@ -3469,6 +3483,25 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        // SAFETY: live buffer.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut retired = Vec::new();
+        self.constant_at_batched(index, buffer, base, gpu, size, &mut retired);
+        crate::host::retire_resources(retired);
+    }
+
+    /// Batched variant of [`HostHeap::constant_at`] that takes a precomputed
+    /// `buffer_gpu` base VA and accumulates deduplicated replaced resources in
+    /// `retired` so the caller retires them under a single lock.
+    pub(crate) fn constant_at_batched(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -3485,8 +3518,7 @@ impl HostHeap {
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3506,8 +3538,15 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
-        // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        // it any more. Deduplicate identical COM pointers inside `retired`:
+        // keeping one reference alive until the submission finishes suffices.
+        if let Some(old) = self.swap_kept(index, holds.then(|| buffer.clone())) {
+            use windows::core::Interface;
+            let raw = old.as_raw();
+            if !retired.iter().any(|r| r.as_raw() == raw) {
+                retired.push(old);
+            }
+        }
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

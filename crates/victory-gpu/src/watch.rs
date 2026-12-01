@@ -306,6 +306,15 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// Whether the submission's one asking (`ask_once`) currently stands.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `ask_once` currently holds the submission's asking (lock-free fast path
+/// so callers skip gathering ranges for `ask_ahead`).
+pub(crate) fn is_kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -313,19 +322,25 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands ([`ask_once`]): skip scanning and
+    // sorting `ranges` only to discard them below.
+    if KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let light = light();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
+        // Not view memory known by its bits, guarded/view blocks, or xmem placeholders:
+        // the kernel would refuse the asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !(light && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last) || VIEW_BLOCKS.any(first, last))))
         .collect();
     if pieces.len() < 2 {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
+    // Double-check under the journal lock after building pieces.
     if journal().kept {
         return;
     }
@@ -339,6 +354,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && !(light
+                && pieces[k].0 > last
+                && (PROTECTED.any(last, pieces[k].0) || PLACEHOLDERS.any(last, pieces[k].0) || VIEW_BLOCKS.any(last, pieces[k].0)))
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -549,12 +567,16 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let light = light();
     let mut written = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if light && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last) || VIEW_BLOCKS.any(first, last)) {
+            continue;
+        }
         if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
@@ -574,6 +596,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
 }
 
@@ -583,6 +606,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }
@@ -683,10 +707,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand: the kernel would refuse.)
-    let refused = guarded && light() && PROTECTED.any(first, last);
+    // (View memory read-only by our hand, previously guarded view blocks, or xmem
+    // placeholders: the kernel would refuse `GetWriteWatch`.)
+    let view_hint = guarded && light() && VIEW_BLOCKS.any(first, last);
+    let refused = guarded && light() && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last) || view_hint);
     let pages = match if refused { None } else { kernel_written(first, last) } {
-        Some(pages) => pages,
+        Some(pages) => {
+            if VIEW_BLOCKS.any(first, last) {
+                VIEW_BLOCKS.clear_range(first, last);
+            }
+            pages
+        }
         None => {
             guards_asked = true;
             if !guarded {
@@ -706,7 +737,16 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                     slow(us);
                 }
             }
-            written?
+            match written {
+                Some(pages) => pages,
+                None if view_hint => {
+                    // Address was reused as ordinary write-watched memory without `title_memory_freed`.
+                    VIEW_BLOCKS.clear_range(first, last);
+                    guards_asked = false;
+                    kernel_written(first, last)?
+                }
+                None => return None,
+            }
         }
     };
     if pages.is_empty() {
@@ -890,6 +930,47 @@ impl Bits {
         }
     }
 
+    fn set_range(&self, first: usize, last: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            let Some(place) = self.0.get(word / Bits::WORDS) else {
+                break;
+            };
+            if place.load(Acquire).is_null() {
+                let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
+                let piece = Box::into_raw(piece);
+                if place.compare_exchange(std::ptr::null_mut(), piece, AcqRel, Acquire).is_err() {
+                    // SAFETY: made just now, and another thread's is there.
+                    drop(unsafe { Box::from_raw(piece) });
+                }
+            }
+            if let Some(piece) = self.piece(word) {
+                piece[word % Bits::WORDS].fetch_or(mask, SeqCst);
+            }
+            block = until;
+        }
+    }
+
+    fn clear_range(&self, first: usize, last: usize) {
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            match self.piece(word) {
+                Some(piece) => {
+                    piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+                    block = until;
+                }
+                None => block = (word / Bits::WORDS + 1) * Bits::WORDS * 64,
+            }
+        }
+    }
+
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
         let mut block = first;
@@ -967,6 +1048,19 @@ static PROTECTED: Bits = Bits::new();
 /// or came before the title's thread went on from its write; and who takes
 /// the bit reads the bytes after.
 static BESIDE: Bits = Bits::new();
+
+/// The blocks reserved as placeholders by the runtime (`title_memory_placeholder`),
+/// cleared when ordinary memory is allocated over them or the reservation is freed.
+/// Wine/Proton does not implement `NtQueryVirtualMemory(MemoryRegionInformationEx = 7)`,
+/// so checking this lock-free bitmap first keeps `VICTORY_KNOWN_HOLES` active on Linux
+/// without kernel queries while falling back to the NT query on Windows.
+static PLACEHOLDERS: Bits = Bits::new();
+
+/// Blocks known to belong to mapped view memory (not `MEM_WRITE_WATCH`): set
+/// when guarded, cleared on `title_memory_allocated` / `title_memory_freed`.
+/// Avoids calling `GetWriteWatch` on recently-faulted view blocks whose
+/// `PROTECTED` bit was temporarily cleared by the VEH write handler.
+static VIEW_BLOCKS: Bits = Bits::new();
 
 /// How much was put into a block beside its guard since it was last told as
 /// written (`crate::titlewrite::MOST`), by a few bits of its number.
@@ -1070,10 +1164,13 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
-/// Whether `block` lies in a placeholder: a reservation in which pages come
-/// to be only by mapping a view (or an allocation) in its place, which an
-/// ordinary commit cannot do.
-fn placeholder(block: usize) -> bool {
+/// Whether `block` (already known to be uncommitted when `known_uncommitted` is true)
+/// lies in a placeholder: a reservation in which pages come to be only by mapping
+/// a view (or an allocation) in its place, which an ordinary commit cannot do.
+fn placeholder_checked(block: usize, known_uncommitted: bool) -> bool {
+    if PLACEHOLDERS.any(block, block + 1) && (known_uncommitted || uncommitted_end(block) > block) {
+        return true;
+    }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -1115,14 +1212,39 @@ fn placeholder(block: usize) -> bool {
     status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
 }
 
+#[cfg(test)]
+fn placeholder(block: usize) -> bool {
+    placeholder_checked(block, false)
+}
+
+/// The runtime reserved a placeholder range `[at, at + len)` (`MEM_RESERVE_PLACEHOLDER`):
+/// uncommitted blocks inside it are known placeholder holes even when the host OS/Wine
+/// does not support `NtQueryVirtualMemory(MemoryRegionInformationEx)`.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut g = guards();
+    g.placeholders.insert_all(first..last);
+    PLACEHOLDERS.set_range(first, last);
+}
+
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
-    if len == 0 || !known_holes() {
+    if len == 0 {
         return;
     }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    g.placeholders.remove_all(first..last);
+    PLACEHOLDERS.clear_range(first, last);
+    VIEW_BLOCKS.clear_range(first, last);
+    if !known_holes() {
+        return;
+    }
+    let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
@@ -1258,8 +1380,37 @@ impl Blocks {
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        for block in blocks {
-            self.insert(block);
+        let (mut block, last) = (blocks.start, blocks.end);
+        while block < last {
+            let piece_idx = block / Blocks::IN_PIECE;
+            let piece_end = ((piece_idx + 1) * Blocks::IN_PIECE).min(last);
+            let piece = self.0.entry(piece_idx).or_insert_with(|| Box::new([0; Blocks::WORDS]));
+            while block < piece_end {
+                let word = (block % Blocks::IN_PIECE) / 64;
+                let until = ((block / 64 + 1) * 64).min(piece_end);
+                let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+                piece[word] |= mask;
+                block = until;
+            }
+        }
+    }
+
+    fn remove_all(&mut self, blocks: std::ops::Range<usize>) {
+        let (mut block, last) = (blocks.start, blocks.end);
+        while block < last {
+            let piece_idx = block / Blocks::IN_PIECE;
+            let piece_end = ((piece_idx + 1) * Blocks::IN_PIECE).min(last);
+            if let Some(piece) = self.0.get_mut(&piece_idx) {
+                while block < piece_end {
+                    let word = (block % Blocks::IN_PIECE) / 64;
+                    let until = ((block / 64 + 1) * 64).min(piece_end);
+                    let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+                    piece[word] &= !mask;
+                    block = until;
+                }
+            } else {
+                block = piece_end;
+            }
         }
     }
 
@@ -1371,6 +1522,8 @@ struct Guards {
     absent: Blocks,
     /// Of those, the ones in placeholders ([`known_holes`]).
     held: Blocks,
+    /// Blocks reserved as placeholders by the runtime (`title_memory_placeholder`).
+    placeholders: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
@@ -1418,6 +1571,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
+    placeholders: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -1590,12 +1744,11 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
-    for &(at, len) in spans {
-        // A placed texture there changes with no descriptor written.
-        crate::descriptor::host::remapped(at, len);
-    }
-    for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
-        crate::descriptor::host::remapped(other, BLOCK);
+    // A placed texture there changes with no descriptor written.
+    crate::descriptor::host::remapped_all(spans);
+    if !elsewhere.is_empty() {
+        let other_spans: Vec<(usize, usize)> = elsewhere.into_iter().flat_map(|(_, others)| others).map(|o| (o, BLOCK)).collect();
+        crate::descriptor::host::remapped_all(&other_spans);
     }
     (noted, before)
 }
@@ -1644,10 +1797,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
-            let g = guards_timed();
-            g.protected.contains(first) || g.absent.contains(first)
-        });
+        && (PROTECTED.any(first, first + 1)
+            || PLACEHOLDERS.any(first, first + 1)
+            || {
+                let g = guards_timed();
+                g.protected.contains(first) || g.absent.contains(first)
+            });
     if !known && !is_view(start, end) {
         return None;
     }
@@ -1871,6 +2026,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
+        VIEW_BLOCKS.set(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
         return true;
@@ -1917,6 +2073,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
+        VIEW_BLOCKS.set_range(from, to);
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -1939,7 +2096,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
-            if known_holes() && placeholder(block) {
+            if known_holes() && placeholder_checked(block, true) {
                 g.held.insert(block);
             }
         }
@@ -2004,6 +2161,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if blocks.is_empty() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -2013,7 +2173,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
     }
-    for &block in blocks {
+    // Coalesce contiguous runs into a single VirtualProtect call (falling back
+    // block-by-block if a run crosses allocation boundaries or unexpected protection).
+    let unprotect_one = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -2026,11 +2188,38 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+    };
+    let mut i = 0;
+    while i < blocks.len() {
+        let from = blocks[i];
+        let mut to = from + 1;
+        i += 1;
+        while i < blocks.len() && blocks[i] == to {
+            to += 1;
+            i += 1;
+        }
+        if to - from == 1 {
+            unprotect_one(from);
+            continue;
+        }
+        let mut old = 0;
+        // SAFETY: contiguous blocks we made read-only.
+        let ok = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READWRITE, &mut old) } != 0;
+        if ok && matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+            PROTECTED.clear_range(from, to);
+        } else {
+            if ok {
+                // SAFETY: restore unexpected protection on the first block; other
+                // blocks in the run were ours and are handled block-by-block below.
+                unsafe { VirtualProtect((from * BLOCK) as *const _, BLOCK, old, &mut old) };
+            }
+            for block in from..to {
+                unprotect_one(block);
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
-    if !blocks.is_empty() {
-        tally(8, started.elapsed().as_nanos() as u64);
-    }
+    tally(8, started.elapsed().as_nanos() as u64);
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -2460,7 +2649,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
             _ => g.changing.push((first, last)),
         }
     }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if len != 0 {
+        VIEW_BLOCKS.clear_range(first, last);
+    }
+    let blocks: Vec<usize> = g.protected.range(first..last).collect();
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
@@ -2477,7 +2670,15 @@ pub fn title_memory_freed(at: usize, len: usize) {
     crate::hwrt::title_memory_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
-    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+    if len != 0 {
+        VIEW_BLOCKS.clear_range(first, at.saturating_add(len).div_ceil(BLOCK));
+    }
+    let noted = [
+        g.protected.range(first..).next(),
+        g.absent.range(first..).next(),
+        g.placeholders.range(first..).next(),
+        g.foreign.range(first..).next().copied(),
+    ];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
     };
@@ -2489,6 +2690,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if noted >= end {
         return;
     }
+    g.placeholders.remove_all(first..end);
+    PLACEHOLDERS.clear_range(first, end);
+    VIEW_BLOCKS.clear_range(first, end);
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
         g.absent.remove(block);
@@ -4232,6 +4436,99 @@ mod many_askers_tests {
         assert!(!super::published(at, end), "block 0 stays asked about");
         assert!(super::published(at + PAGE, end), "the others are as they were");
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    /// Placeholders registered via `title_memory_placeholder` (as xmem does)
+    /// are recognized as known holes even on hosts/Wine without
+    /// `NtQueryVirtualMemory(MemoryRegionInformationEx = 7)`, and cleared on
+    /// `title_memory_allocated` and `title_memory_freed`.
+    #[test]
+    fn registered_placeholder_holes_are_known_on_wine_and_windows() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 8;
+        // SAFETY (all): a placeholder and a section of our own, released at the end.
+        let (at, section) = unsafe {
+            let at = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
+            (at, section)
+        };
+        assert_ne!(at, 0);
+        super::title_memory_placeholder(at, BLOCKS * PAGE);
+        let map = |block: usize| unsafe {
+            let to = at + block * PAGE;
+            VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            let view = MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                to as *const _,
+                (block * PAGE) as u64,
+                PAGE,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(view.Value as usize, to);
+            super::title_memory_remapped(to, PAGE);
+        };
+        map(1);
+        map(5);
+        assert!(super::placeholder(at / PAGE), "uncommitted placeholder block 0 must be recognized");
+        assert!(super::placeholder(at / PAGE + 7), "uncommitted placeholder block 7 must be recognized");
+        assert!(!super::placeholder(at / PAGE + 5), "mapped view block 5 must not report as uncommitted placeholder");
+        let end = at + BLOCKS * PAGE;
+        let ask = |since: u64| -> (u64, Vec<usize>) {
+            let (now, written) = writes(at, end, true).expect("a view");
+            (now, written.into_iter().filter(|w| w.1 > since).map(|w| w.0 - at / PAGE).collect())
+        };
+        let (first, all) = ask(0);
+        assert_eq!(all, (0..BLOCKS).collect::<Vec<_>>());
+        assert!(super::published(at, end), "range with registered placeholder holes must publish whole");
+        // Write to mapped block 5, re-ask, and confirm whole range re-publishes.
+        unsafe { ((at + 5 * PAGE) as *mut u8).write_volatile(42) };
+        assert!(!super::published(at, end));
+        let (second, all) = ask(first);
+        assert_eq!(all, [5]);
+        assert!(super::published(at, end));
+        // Unmap block 5 back to a placeholder; re-ask and confirm whole range stays published.
+        super::title_memory_unmapping(at + 5 * PAGE, PAGE);
+        unsafe {
+            let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: (at + 5 * PAGE) as *mut _ };
+            UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER);
+        }
+        let (third, all) = ask(second);
+        assert_eq!(all, [5]);
+        assert!(super::published(at, end));
+        // Allocating non-placeholder memory over block 0 clears its placeholder status.
+        super::title_memory_allocated(at, PAGE);
+        assert!(!super::PLACEHOLDERS.any(at / PAGE, at / PAGE + 1));
+        assert!(super::PLACEHOLDERS.any(at / PAGE + 1, at / PAGE + 2));
+        assert!(!super::published(at, end));
+        let (_, all) = ask(third);
+        assert_eq!(all, []);
+        // Freeing the remaining blocks clears PLACEHOLDERS and guards cleanly.
+        super::title_memory_unmapping(at + PAGE, PAGE);
+        unsafe {
+            let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: (at + PAGE) as *mut _ };
+            UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER);
+        }
+        super::title_memory_freed(at, BLOCKS * PAGE);
+        assert!(!super::PLACEHOLDERS.any(at / PAGE, at / PAGE + BLOCKS));
+        unsafe {
+            for b in 0..BLOCKS {
+                VirtualFree((at + b * PAGE) as *mut _, 0, MEM_RELEASE);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
     }
 
     /// Pages mapped into a placeholder, written and unmapped again, each by a

@@ -114,22 +114,19 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads one of `ranges` on the CPU.
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
-    join_ranges(&mut ranges, []);
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
-            Step::Texture(staging) => {
-                let (at, len) = staging.memory();
-                touches(&ranges, at, at + len)
-            }
-            &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
-            Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
-            _ => false,
-        })
-    })
+/// Whether `step` reads any of the joined `ranges` on the CPU.
+pub(super) fn step_reads(step: &Step, ranges: &[(usize, usize)]) -> bool {
+    match step {
+        &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(ranges, src, src + len),
+        Step::Texture(staging) => {
+            let (at, len) = staging.memory();
+            touches(ranges, at, at + len)
+        }
+        &Step::Plane((at, len), _) => touches(ranges, at, at.saturating_add(len)),
+        Step::Host(_, (from, to)) => touches(ranges, *from, *to),
+        Step::Placed(p) => p.from.is_some() && touches(ranges, p.src, p.src + p.len),
+        _ => false,
+    }
 }
 
 /// Everything recorded so far is done, and seen, before what follows.
@@ -265,8 +262,90 @@ impl HostList {
             from: scratch.map(|s| s.2 as usize),
         }));
         deferred.title_written();
+        drop(deferred);
+        self.has_placed.store(true, Ordering::Release);
         self.changed_something();
         true
+    }
+
+    /// If an earlier [`HostList::place_copy`] in this list wrote `[address, address + size)`
+    /// into a host shadow buffer (with no intervening CPU copy or host step overwriting it),
+    /// returns `(buffer, gpu_va)` suitable for binding directly as a 256-byte-aligned CBV so
+    /// the draw reads the placed GPU copy's bytes in command-list order without a CPU fill or stall.
+    /// When the destination address is not 256-byte aligned (or sits within 256 bytes of the
+    /// shadow buffer's end), copies the bytes on the GPU into a reusable 256-byte-aligned
+    /// device-local bump buffer owned by this list.
+    pub(crate) fn placed_constant(&self, address: u64, size: u32) -> Option<(ID3D12Resource, u64)> {
+        if size == 0 || !self.has_placed.load(Ordering::Acquire) {
+            return None;
+        }
+        let from = address as usize;
+        let to = from.checked_add(size as usize)?;
+        let cbv_size = u64::from(size.min(64 << 10).next_multiple_of(256));
+        let found = {
+            let deferred = self.deferred();
+            let mut hit = None;
+            for step in deferred.copies.iter().rev() {
+                match step {
+                    Step::Placed(p) if p.dst <= from && to <= p.dst + p.len => {
+                        if !p.shadow.in_place() {
+                            hit = Some(p.shadow.clone());
+                        }
+                        break;
+                    }
+                    Step::Placed(p) if p.dst < to && from < p.dst + p.len => break,
+                    Step::Copy(dst, _, len) if *dst < to && from < *dst + *len => break,
+                    Step::Run(_) => break,
+                    _ => {}
+                }
+            }
+            hit
+        }?;
+        let offset = found.offset_in(address)?;
+        let gpu = found.gpu(address);
+        // SAFETY: live D3D12 buffer owned by `found`.
+        let width = unsafe { found.buffer.GetDesc().Width };
+        if gpu.is_multiple_of(256) && offset.checked_add(cbv_size)? <= width {
+            return Some((found.buffer.clone(), gpu));
+        }
+        let copy_len = u64::from(size.min(64 << 10));
+        if offset.checked_add(copy_len)? > width {
+            return None;
+        }
+        let host = host()?;
+        let (cbv_buf, cbv_gpu, at) = self.place_cbv_at(host, cbv_size)?;
+        // SAFETY: open list, live buffers, ranges validated inside both buffers.
+        unsafe {
+            wait_for_all(host, &self.list);
+            self.list.CopyBufferRegion(&cbv_buf, at, &found.buffer, offset, copy_len);
+            wait_for_all(host, &self.list);
+        }
+        Some((cbv_buf, cbv_gpu + at))
+    }
+
+    /// Bump-allocates `cbv_size` (256-byte-aligned) bytes from this list's reusable
+    /// device-local CBV staging buffer, growing by doubling if exhausted in one recording.
+    fn place_cbv_at(&self, host: &Host, cbv_size: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        let mut slot = self.place_cbv.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buf, gpu, cap, next)) = slot.as_mut()
+            && *next + cbv_size <= *cap
+        {
+            let at = *next;
+            *next += cbv_size;
+            return Some((buf.clone(), *gpu, at));
+        }
+        let prev = slot.as_ref().map_or(0, |(_, _, cap, _)| *cap);
+        let alloc = prev.saturating_mul(2).max(cbv_size).max(64 << 10).next_multiple_of(1 << 16);
+        let buf = host.uav_buffer(alloc)?;
+        name(&buf, || format!("placed constant copies {alloc:#x}"));
+        // SAFETY: live D3D12 buffer.
+        let gpu = unsafe { buf.GetGPUVirtualAddress() };
+        let old = slot.replace((buf.clone(), gpu, alloc, cbv_size));
+        drop(slot);
+        if let Some((old_buf, ..)) = old {
+            self.keep(&old_buf);
+        }
+        Some((buf, gpu, 0))
     }
 
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by

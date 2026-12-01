@@ -238,10 +238,12 @@ if (( safe )); then
   # scripts/play.ps1 -Safe: without the newer, faster ways.
   d VICTORY_UNDER_WIDE 0
   d VICTORY_LAND_ECHO 0
+  d VICTORY_SETTLE_PRESENT 1
 else
   d VICTORY_THIN 1
   d VICTORY_JOIN_PARTS 8
   d VICTORY_UPLOAD_AHEAD 1
+  d VICTORY_SETTLE_PRESENT 0
 fi
 # Every texture's mip levels as the title loads it. On demand (1) used more
 # memory, stuttered more and left Jason's skin black in the first cutscene
@@ -254,14 +256,13 @@ d VICTORY_LEVELS_ON_DEMAND 0
 # 20 s of the world were slow and the first car scene dark; without them the
 # start was black for about 5 s and faces popped in soon after (runs
 # 20261126-232829 against -233440).
-# Keep shader-written card buffers in VRAM (64 KiB+) so GPU compare stays fast
-# instead of spiking CPU copy-back; trim read-only BAR/card windows for ample
-# 16 GB VRAM headroom at Series X 1440p.
+# Keep shader-written card buffers in VRAM (64 KiB+) and back 4 MiB loose windows
+# with VRAM card copies (1024 MiB budget, ~12.4 GB peak VRAM on 16 GB RTX 5080)
+# rather than CPU-mapped ReBAR windows so `VICTORY_FOLD_BUFFERS` folds both small
+# and big title buffers into their VRAM window without cross-shadow read stalls.
 d VICTORY_CARD_BUFFERS_MIN_KB 64
-# Game memory in the card's memory through Resizable BAR (0 turns either off).
-# vkd3d-proton has the GPU upload heap this needs.
-d VICTORY_WINDOWS_BAR_MB 512
-d VICTORY_CARD_WINDOWS_MB 0
+d VICTORY_WINDOWS_BAR_MB 0
+d VICTORY_CARD_WINDOWS_MB 1024
 # Display mode reported to the title (DXGI mode list); 1440p by default.
 d VICTORY_DISPLAY_MODE 2560x1440
 # Remember the pipelines a run used, so `warm --used` can make them ahead.
