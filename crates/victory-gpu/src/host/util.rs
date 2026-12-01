@@ -2,7 +2,7 @@ use super::*;
 
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
-pub(super) const BATCHES: u32 = 8;
+pub(super) const BATCHES: u32 = 2;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {

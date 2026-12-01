@@ -3220,6 +3220,69 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         }
     }
 
+    /// A single batch holds up to [`batch::JOBS`] (1024) records across
+    /// multiple 256-thread strided passes, both within budget and when a
+    /// record past slot 256 overflows the budget.
+    #[test]
+    fn warp_batch_clamps_more_than_256_jobs_in_one_pass() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile");
+        const COUNT: usize = 600;
+        let (_src, src_ptr, src_gpu) = warp.shared_buffer((COUNT * 32) as u64);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer((COUNT * batch::SLOT as usize) as u64);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst = warp.default_uav((COUNT * batch::SLOT as usize) as u64);
+
+        // Pass 1: 600 small dispatch records all fit within budget (fast path).
+        batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, true);
+        // SAFETY: mapped buffers, nothing running.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            let mut table = batch::Table::new(table_ptr, 0, [1, 0, 0, 0]);
+            for i in 0..COUNT {
+                for (w, word) in [(i as u32 % 7) + 1, 1, 1].into_iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(word);
+                }
+                assert_eq!(table.place(1, (i * 32) as u64, 2), Some((i * batch::SLOT as usize) as u64));
+            }
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, (COUNT * batch::SLOT as usize) as u64);
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        warp.submit_and_wait();
+        for i in 0..COUNT {
+            // SAFETY: list finished, mapped buffer.
+            let got = unsafe { back_ptr.cast::<u32>().add(i * batch::SLOT as usize / 4).read_volatile() };
+            assert_eq!(got, (i as u32 % 7) + 1, "fast-path slot {i}");
+        }
+
+        // Pass 2: budget overflow past slot 256 (slow path zeroes rejected slots).
+        batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, true);
+        // SAFETY: mapped buffers, nothing running.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            let mut table = batch::Table::new(table_ptr, 0, [1, 0, 0, 0]);
+            for i in 0..COUNT {
+                // Slot 0 and slot 300 each cost 2^26 vertices (budget is 2^27); slot 500 overflows!
+                let verts = if i == 0 || i == 300 || i == 500 { 1u32 << 22 } else { 0 };
+                let insts = if verts != 0 { 16 } else { 0 };
+                for (w, word) in [verts, insts, 0, 0].into_iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(word);
+                }
+                assert_eq!(table.place(1, (i * 32) as u64, 0), Some((i * batch::SLOT as usize) as u64));
+            }
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, (COUNT * batch::SLOT as usize) as u64);
+        }
+        warp.submit_and_wait();
+        // SAFETY: list finished, mapped buffer.
+        let read_slot = |i: usize| unsafe { back_ptr.cast::<u32>().add(i * batch::SLOT as usize / 4).read_volatile() };
+        assert_eq!((read_slot(0), read_slot(300), read_slot(500)), (1 << 22, 1 << 22, 0));
+    }
+
     /// What clamps of a frame cost on the card one by one and in batches
     /// (ignored: a measurement): 2,355 executions of an empty dispatch, in
     /// 49 lists' worth of runs, as in the captured frame.

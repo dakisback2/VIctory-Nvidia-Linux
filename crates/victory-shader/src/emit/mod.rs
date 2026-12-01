@@ -796,27 +796,59 @@ pub fn emit(
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop || wide_option.is_none() {
-                    let bases = [
+                    let check = if wide_on || driver_loop {
+                        WideCheck::None
+                    } else {
+                        WideCheck::SafeLowOverhead
+                    };
+                    let label = if check == WideCheck::SafeLowOverhead {
+                        "wave-wide branches (verified exact)"
+                    } else {
+                        "wave-wide branches"
+                    };
+                    // First try preserving unrelated dynamic skips (`without_skips_for`).
+                    // If `widen` discovers additional cross-lane blocks past the first
+                    // non-skip branch and hits the low-overhead limit, fold those newly
+                    // discovered blocks into `skip_seeds` and retry once before falling
+                    // back to stripping all skips.
+                    let mut group_too_wide = false;
+                    if deep_on && !skip_seeds.is_empty() {
+                        for _attempt in 0..2 {
+                            let Some((base, _, _, _)) = form(
+                                "without needed skips (for widen)",
+                                ir::without_skips_for(p, true, Some(&skip_seeds)),
+                            ) else {
+                                break;
+                            };
+                            let before = skip_seeds.len();
+                            let again = widen(c, native, &base, why, driver_loop, check, Some(&mut skip_seeds));
+                            report(label, &again);
+                            if done(&again) {
+                                return again.map(|(shader, _)| shader);
+                            }
+                            if matches!(&again, Err(ShaderError::Unsupported { what, .. }) if *what == "wave-wide branches in a thread group of several console waves") {
+                                group_too_wide = true;
+                                break;
+                            }
+                            if skip_seeds.len() == before {
+                                break;
+                            }
+                        }
+                    }
+                    let fallback = [
                         deep_form.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
-                    ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
-                        let check = if wide_on || driver_loop {
-                            WideCheck::None
-                        } else {
-                            WideCheck::SafeLowOverhead
-                        };
-                        let again = widen(c, native, base, why, driver_loop, check);
-                        report(
-                            if check == WideCheck::SafeLowOverhead {
-                                "wave-wide branches (verified exact)"
-                            } else {
-                                "wave-wide branches"
-                            },
-                            &again,
-                        );
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .next();
+                    if !group_too_wide
+                        && let Some(base) = fallback
+                    {
+                        let again = widen(c, native, base, why, driver_loop, check, None);
+                        report(label, &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
                         }
@@ -910,7 +942,7 @@ pub fn emit(
                 Some(p),
             ];
             if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, false, WideCheck::UniformSafe);
+                let again = widen(c, native, base, why, false, WideCheck::UniformSafe, None);
                 report("wave-wide branches (verified fallback)", &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
@@ -927,7 +959,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, WideCheck::None);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, WideCheck::None, None);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1012,6 +1044,7 @@ fn widen(
     why: bool,
     active_loop_only: bool,
     check: WideCheck,
+    mut seen_needs: Option<&mut std::collections::HashSet<usize>>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -1050,6 +1083,13 @@ fn widen(
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
         let needs = lower::take_needs();
+        if let Some(out) = seen_needs.as_deref_mut() {
+            for &b in &needs {
+                if let Some(blk) = p.blocks.get(b) {
+                    out.insert(blk.offset);
+                }
+            }
+        }
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
@@ -1549,7 +1589,7 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(usual, 127, "all passes including wide loads");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);

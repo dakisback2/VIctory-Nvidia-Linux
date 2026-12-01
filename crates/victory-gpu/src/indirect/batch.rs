@@ -18,7 +18,7 @@ use super::{Clamp, uav_barrier};
 use crate::host::transition;
 
 /// The jobs of one pass.
-pub(crate) const JOBS: u32 = 256;
+pub(crate) const JOBS: u32 = 1024;
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
@@ -43,12 +43,12 @@ RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
-groupshared uint costs[256];
+groupshared uint costs[1024];
 groupshared uint sum_costs[256];
 groupshared uint max_cost[256];
 groupshared uint mesh_max[256];
 groupshared uint mesh_sum[256];
-groupshared uint fits[256];
+groupshared uint fits[1024];
 groupshared uint fast_all_fit;
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
@@ -56,28 +56,32 @@ uint load(uint source, uint at) {
     if (source == 2) return src2.Load(at);
     return src3.Load(at);
 }
+uint add_sat_budget(uint a, uint b) {
+    return (a > BUDGET || b > BUDGET || (BUDGET + 1u - a) <= b) ? (BUDGET + 1u) : (a + b);
+}
 [RootSignature(RS)]
 [numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint count = min(jobs.Load(0), 256u);
+    uint count = min(jobs.Load(0), 1024u);
     if (count == 0u) {
         return;
     }
-    bool active = gi < count;
-    uint4 job = uint4(0, 0, 0, 0);
-    uint record[5] = {0, 0, 0, 0, 0};
-    uint cost = 0;
-    uint asked = 0;
-    uint kind = 0;
-    uint words = 0;
-    // As the clamp of one execution (`super::SOURCE`) bounds them.
-    if (active) {
-        job = jobs.Load4(16 + gi * 16);
-        kind = (job.x >> 4) & 15;
-        words = min((job.x >> 8) & 15, 5);
+    uint local_sum = 0u;
+    uint local_max = 0u;
+    uint local_mesh_max = 0u;
+    uint local_mesh_sum = 0u;
+    // Clamp up to 1024 jobs in 4 strided passes of 256 threads and store
+    // optimistically; budget overflow (rare slow path) zeroes rejected slots.
+    for (uint slot = gi; slot < count; slot += 256u) {
+        uint4 job = jobs.Load4(16 + slot * 16);
+        uint kind = (job.x >> 4) & 15;
+        uint words = min((job.x >> 8) & 15, 5);
+        uint record[5] = {0, 0, 0, 0, 0};
         for (uint w = 0; w < words; w++) {
             record[w] = load(job.x & 3, job.y + w * 4);
         }
+        uint cost = 0u;
+        uint asked = 0u;
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
                 record[0] = 0;
@@ -107,20 +111,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;
+        costs[slot] = cost;
+        local_sum = add_sat_budget(local_sum, cost);
+        local_max = max(local_max, cost);
+        if (kind > 2) {
+            local_mesh_max = max(local_mesh_max, asked);
+            local_mesh_sum += min(asked, 1u << 24);
+        }
+        for (uint s = 0; s < words; s++) {
+            dst_args.Store(job.z + s * 4, record[s]);
+        }
     }
-    costs[gi] = cost;
-    sum_costs[gi] = cost;
-    max_cost[gi] = cost;
-    mesh_max[gi] = (active && kind > 2) ? asked : 0u;
-    mesh_sum[gi] = (active && kind > 2) ? min(asked, 1u << 24) : 0u;
+    sum_costs[gi] = local_sum;
+    max_cost[gi] = local_max;
+    mesh_max[gi] = local_mesh_max;
+    mesh_sum[gi] = local_mesh_sum;
     GroupMemoryBarrierWithGroupSync();
     // Parallel tree reduction for total cost, max cost, and mesh diagnostics.
     [unroll]
     for (uint s = 128u; s >= 1u; s >>= 1u) {
         if (gi < s) {
-            uint a = sum_costs[gi];
-            uint b = sum_costs[gi + s];
-            sum_costs[gi] = (a > BUDGET || b > BUDGET || (BUDGET + 1u - a) <= b) ? (BUDGET + 1u) : (a + b);
+            sum_costs[gi] = add_sat_budget(sum_costs[gi], sum_costs[gi + s]);
             max_cost[gi] = max(max_cost[gi], max_cost[gi + s]);
             mesh_max[gi] = max(mesh_max[gi], mesh_max[gi + s]);
             mesh_sum[gi] = mesh_sum[gi] + mesh_sum[gi + s];
@@ -197,18 +208,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (!active) {
+    if (fast_all_fit != 0u) {
         return;
     }
-    if (fast_all_fit == 0u && fits[gi] == 0u) {
-        record[0] = 0;
-        record[1] = 0;
-        if (kind > 1) {
-            record[2] = 0;
+    for (uint slot = gi; slot < count; slot += 256u) {
+        if (fits[slot] == 0u) {
+            uint4 job = jobs.Load4(16 + slot * 16);
+            uint kind = (job.x >> 4) & 15;
+            uint words = min((job.x >> 8) & 15, 5);
+            uint zero_words = min(words, kind > 1 ? 3u : 2u);
+            for (uint s = 0; s < zero_words; s++) {
+                dst_args.Store(job.z + s * 4, 0u);
+            }
         }
-    }
-    for (uint s = 0; s < words; s++) {
-        dst_args.Store(job.z + s * 4, record[s]);
     }
 }
 "#;

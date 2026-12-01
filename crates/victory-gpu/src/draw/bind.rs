@@ -842,7 +842,9 @@ impl State {
         // Target/UAV textures with placed format-alias views: mark them dirty
         // so barriers/syncs or list close push updated texels to bindless readers.
         list.aliases_written();
-        list.note_uav_dirty();
+        if p.stages.iter().any(|stage| stage.translated().stores) {
+            list.note_uav_dirty();
+        }
         true
     }
 

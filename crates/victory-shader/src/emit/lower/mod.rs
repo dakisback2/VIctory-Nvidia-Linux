@@ -2401,6 +2401,29 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
+        if Self::sdwa_dst(inst).is_none()
+            && let Some(g) = guard
+        {
+            let Some(new) = inst.write(Reg::V(reg)) else {
+                return Ok(());
+            };
+            if self.use_uniform_raw && self.guarded_uniform.contains(&new) {
+                let raw_i = self.as_int(f);
+                self.uniform_raw.insert(new, raw_i);
+            }
+            let prev_raw = std::mem::replace(&mut self.use_uniform_raw, false);
+            let old_f = match inst.read(Reg::V(reg)).map(|o| self.float_of(o)) {
+                Some(Ok(o)) => o,
+                _ => self.s.m.f32(0),
+            };
+            let sel_f = self.s.m.select(self.cur, g, f, old_f);
+            self.s.m.tag(sel_f, Tag::Guard);
+            self.use_uniform_raw = prev_raw;
+            let sel_i = self.as_int(sel_f);
+            self.vals.insert(new, Val::I32(sel_i));
+            self.floats.insert(new, sel_f);
+            return Ok(());
+        }
         let x = self.as_int(f);
         self.write(inst, Reg::V(reg), x, guard);
         if guard.is_none()
