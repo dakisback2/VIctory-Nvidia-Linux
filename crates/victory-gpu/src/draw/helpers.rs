@@ -215,10 +215,19 @@ pub(super) fn readable(list: &HostList, kind: ResourceType, view: &View) {
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
-            // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
+            // a texture the host writes: that texture's texels, viewed zero-copy
+            // when castable or copied on the host otherwise (title memory does
+            // not have them).
+            let alias_source = crate::resource::alias_of(*resource as This);
+            let aliased = alias_source
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let shared_and_writing = aliased
+                && alias_source.is_some_and(|source| {
+                    list.alias_is_writing(source as usize)
+                        && crate::resource::host_copy(*resource as This)
+                            .zip(crate::resource::host_copy(source))
+                            .is_some_and(|(p, s)| std::sync::Arc::ptr_eq(&p, &s))
+                });
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
@@ -243,7 +252,9 @@ pub(super) fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            if !shared_and_writing {
+                crate::list::ensure_state(list, *resource as This, state);
+            }
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)

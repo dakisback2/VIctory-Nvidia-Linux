@@ -47,31 +47,44 @@ impl HostList {
             .as_ref()
     }
 
-    /// The noted commands that took longest on the GPU, longest first, as
-    /// (milliseconds, text) (diagnostics, timing on, after the list ran).
+    /// All noted commands' GPU durations in order, plus total GPU time between
+    /// the first and last timestamp (diagnostics, timing on, after the list ran).
     #[cfg(feature = "diagnostics")]
-    pub(super) fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
+    pub(super) fn timing_samples(&self, frequency: u64) -> (f64, Vec<(f64, String)>) {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
         let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
-            return Vec::new();
+            return (0.0, Vec::new());
         };
+        if count == 0 {
+            return (0.0, Vec::new());
+        }
         let mut data = std::ptr::null_mut();
         let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
             if back.Map(0, Some(&range), Some(&mut data)).is_err() {
-                return Vec::new();
+                return (0.0, Vec::new());
             }
             let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
             back.Unmap(0, None);
             s
         };
-        let mut times: Vec<(f64, String)> = (0..count)
-            .map(|i| {
-                let ticks = stamps[i + 1].saturating_sub(stamps[i]);
-                (ticks as f64 * 1e3 / frequency.max(1) as f64, notes[i].0.chars().take(300).collect())
-            })
+        let scale = 1e3 / frequency.max(1) as f64;
+        let total = stamps[count].saturating_sub(stamps[0]) as f64 * scale;
+        let samples = (0..count)
+            .map(|i| (stamps[i + 1].saturating_sub(stamps[i]) as f64 * scale, notes[i].0.clone()))
             .collect();
+        (total, samples)
+    }
+
+    /// The noted commands that took longest on the GPU, longest first, as
+    /// (milliseconds, text) (diagnostics, timing on, after the list ran).
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
+        let (_, mut times) = self.timing_samples(frequency);
+        for (_, text) in &mut times {
+            *text = text.chars().take(300).collect();
+        }
         times.sort_by(|a, b| b.0.total_cmp(&a.0));
         times.truncate(n);
         times
@@ -143,6 +156,7 @@ impl HostList {
         self.has_dirty_aliases.store(false, Ordering::Relaxed);
         self.plane_clobbered.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
+        self.uav_dirty.store(true, Ordering::Relaxed);
         if let Some(slot) = self.place_cbv.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             slot.3 = 0;
         }
@@ -523,6 +537,20 @@ impl HostList {
         }
     }
 
+    /// Whether `source` is currently bound as a UAV by the draw/dispatch being
+    /// prepared (used to prevent a zero-copy aliased SRV in the same draw from
+    /// transitioning `source` out of `UNORDERED_ACCESS`).
+    pub(crate) fn alias_is_writing(&self, source: usize) -> bool {
+        if !self.has_writing_aliases.load(Ordering::Acquire) {
+            return false;
+        }
+        self.alias_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&source)
+            .is_some_and(|e| e.writing)
+    }
+
     /// Whether `source`'s placed aliases were already synced in this list with
     /// no subsequent write (lets table SRV [`crate::texture::alias`] skip a
     /// redundant copy right after a barrier flush).
@@ -580,6 +608,13 @@ impl HostList {
             copy
         };
         for placed in crate::resource::aliases_of_addr(addr) {
+            // Zero-copy castable aliases share `copy`: the caller's own
+            // transition or UAV barrier already synchronizes `source`.
+            if crate::resource::host_copy(placed)
+                .is_some_and(|p| std::sync::Arc::ptr_eq(&p, &copy))
+            {
+                continue;
+            }
             crate::texture::alias_sync(self, placed, addr, &copy);
         }
     }
@@ -767,7 +802,8 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     pub(super) fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        let dred = dred_on();
+        if !dred && !timing() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -779,12 +815,14 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1056,6 +1094,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.note_uav_dirty();
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
@@ -1288,15 +1327,39 @@ impl HostList {
         Some(buffer)
     }
 
+    /// Records that a draw, dispatch, copy, or build may have written UAV/buffer
+    /// memory since the last global UAV barrier on this list.
+    pub(crate) fn note_uav_dirty(&self) {
+        self.uav_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Records that a global UAV barrier has just synchronized prior shader
+    /// writes on this list.
+    pub(crate) fn note_uav_clean(&self) {
+        self.uav_dirty.store(false, Ordering::Release);
+    }
+
+    /// Returns whether a global UAV barrier is needed before reading shader-written
+    /// indirect argument buffers, clearing the dirty flag when returning `true`.
+    pub(crate) fn take_uav_dirty(&self) -> bool {
+        self.uav_dirty.swap(false, Ordering::AcqRel)
+    }
+
     /// Where the next batch of clamped records goes: a device-local buffer
     /// the list keeps from recording to recording, the batch's place in it
-    /// and the state the buffer is in. Every batch of a recording has a place
-    /// of its own: the executions before it may still read theirs.
+    /// and the state the buffer is in. Round-robins across 4 scratch buffers
+    /// so consecutive batches in a list avoid `INDIRECT_ARGUMENT -> UAV`
+    /// pipeline drain stalls waiting on earlier indirect draws.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
+        const RING: usize = 4;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
-        if buffer == args.0.len() {
+        let n = args.1 as usize;
+        let bank = n / (RING * BATCHES as usize);
+        let in_bank = n % (RING * BATCHES as usize);
+        let buf_idx = bank * RING + (in_bank % RING);
+        let slot = (in_bank / RING) as u32;
+        while args.0.len() <= buf_idx {
             let size = u64::from(BATCHES * JOBS * SLOT);
             let made = host()?.uav_buffer(size)?;
             name(&made, || format!("indirect batches {size:#x}"));
@@ -1305,15 +1368,26 @@ impl HostList {
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
-        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        let state = if slot == 0 {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        };
+        Some((args.0[buf_idx].clone(), slot * JOBS * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     pub(super) fn batches_common(&self) {
+        const RING: usize = 4;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let n = std::mem::take(&mut args.1) as usize;
+        if n == 0 {
+            return;
+        }
+        let bank = (n - 1) / (RING * BATCHES as usize);
+        let in_bank = (n - 1) % (RING * BATCHES as usize);
+        let used = (bank * RING + (in_bank + 1).min(RING)).min(args.0.len());
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))

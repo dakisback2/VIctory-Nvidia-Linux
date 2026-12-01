@@ -446,6 +446,18 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// Number of 64-lane console waves in the thread group (for `exchange` slot sizing).
+    exchange_waves: u32,
+    /// Upper bound on `self.s.lds_dwords` when allocating unique per-site exchange slots.
+    exchange_lds_cap: u32,
+    /// This thread's console wave index (`console_thread() >> 6`), made in the entry block.
+    exchange_wave: Option<V>,
+    /// Candidate trailing LDS-reuse barriers from unique-slot exchanges:
+    /// `(store_block, store_inst, barrier_block, barrier_inst)`.
+    trailing_exchange_barriers: Vec<(usize, u32, usize, u32)>,
+    /// DXIL `f32` values statically guaranteed to be finite and in `[+0.0, 1e18]`
+    /// (so `a * b` can never produce `NaN`, `Inf`, or `-0.0` in `legacy_mul`).
+    bounded_nonneg_f32: HashSet<V>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1335,6 +1347,7 @@ impl<'a> Lower<'a> {
             }
             _ => (HashSet::new(), HashSet::new(), HashSet::new(), HashMap::new()),
         };
+        let exchange_lds_cap = (s.lds_dwords + 1024).min(8192);
         Lower {
             s,
             x,
@@ -1435,6 +1448,14 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            exchange_waves: match x.native.io {
+                StageIo::Cs(cs) => cs.threads.iter().product::<u32>().div_ceil(64),
+                _ => 0,
+            },
+            exchange_lds_cap,
+            exchange_wave: None,
+            trailing_exchange_barriers: Vec::new(),
+            bounded_nonneg_f32: HashSet::new(),
             halves,
             ticket,
             wave_base: None,
@@ -1613,6 +1634,11 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if !self.trailing_exchange_barriers.is_empty() {
+            self.s
+                .m
+                .prune_exchange_barriers(&self.trailing_exchange_barriers);
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2370,6 +2396,7 @@ impl<'a> Lower<'a> {
         }
         if v.clamp {
             f = self.unary(7, f);
+            self.bounded_nonneg_f32.insert(f);
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");

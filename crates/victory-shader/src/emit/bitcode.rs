@@ -326,6 +326,147 @@ impl Module {
         }
     }
 
+    /// The raw IEEE-754 bits of an `f32` constant; `None` for anything else.
+    pub fn float_k(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Resizes an array global (e.g. thread-group shared memory) and updates
+    /// every `Op::Gep` indexing it.
+    pub fn resize_array_global(&mut self, g: V, new_len: u32) {
+        let V::Global(gi) = g else { return };
+        let (old_arr, space) = {
+            let glob = &self.globals[gi as usize];
+            (glob.ty, glob.space)
+        };
+        let TypeDef::Array(old_len, elem) = self.types[old_arr.0 as usize] else {
+            return;
+        };
+        if old_len == new_len {
+            return;
+        }
+        let new_arr = self.array(new_len, elem);
+        let new_ptr = self.ptr_in(new_arr, space);
+        self.globals[gi as usize].ty = new_arr;
+        self.globals[gi as usize].ptr = new_ptr;
+        for inst in &mut self.insts {
+            if let Op::Gep(ty, base, _) = &mut inst.op
+                && *base == g
+            {
+                *ty = new_arr;
+            }
+        }
+    }
+
+    /// Removes trailing LDS-reuse barriers from unique-slot wave64 half-wave
+    /// exchanges whenever no barrier-free CFG path can reach the site's store
+    /// again. Each candidate is `(store_block, store_inst, barrier_block, barrier_inst)`.
+    /// Only mandatory group-sync barriers (`mode & 1 != 0`, excluding all
+    /// candidates) terminate the reachability search, so all removable
+    /// barriers may be deleted simultaneously without invalidating each other.
+    pub fn prune_exchange_barriers(&mut self, candidates: &[(usize, u32, usize, u32)]) -> usize {
+        if candidates.is_empty() {
+            return 0;
+        }
+        let barrier_fn = self.func_ids.get("dx.op.barrier").copied();
+        let Some(barrier_fn) = barrier_fn else {
+            return 0;
+        };
+        let cand_set: std::collections::HashSet<u32> =
+            candidates.iter().map(|&(_, _, _, b)| b).collect();
+        let is_mandatory_sync = |inst_id: u32| -> bool {
+            if cand_set.contains(&inst_id) {
+                return false;
+            }
+            let Op::Call(f, args) = &self.insts[inst_id as usize].op else {
+                return false;
+            };
+            *f == barrier_fn
+                && args
+                    .get(1)
+                    .and_then(|&v| self.int_value(v))
+                    .is_some_and(|m| m & 1 != 0)
+        };
+        let n = self.blocks.len();
+        let mut to_remove: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut visited = vec![false; n];
+        let mut stack = Vec::new();
+        for &(_store_block, store_inst, barrier_block, barrier_inst) in candidates {
+            let Some(pos) = self.blocks[barrier_block]
+                .body
+                .iter()
+                .position(|&id| id == barrier_inst)
+            else {
+                continue;
+            };
+            let mut reachable = false;
+            let mut synced_in_block = false;
+            for &id in &self.blocks[barrier_block].body[pos + 1..] {
+                if id == store_inst {
+                    reachable = true;
+                    break;
+                }
+                if is_mandatory_sync(id) {
+                    synced_in_block = true;
+                    break;
+                }
+            }
+            if !reachable && !synced_in_block {
+                visited.fill(false);
+                stack.clear();
+                for &s in successors(self.blocks[barrier_block].term).iter() {
+                    if !visited[s] {
+                        visited[s] = true;
+                        stack.push(s);
+                    }
+                }
+                while let Some(b) = stack.pop() {
+                    let mut synced = false;
+                    for &id in &self.blocks[b].body {
+                        if id == store_inst {
+                            reachable = true;
+                            break;
+                        }
+                        if is_mandatory_sync(id) {
+                            synced = true;
+                            break;
+                        }
+                    }
+                    if reachable {
+                        break;
+                    }
+                    if !synced {
+                        for &s in successors(self.blocks[b].term).iter() {
+                            if !visited[s] {
+                                visited[s] = true;
+                                stack.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            if !reachable {
+                to_remove.insert(barrier_inst);
+            }
+        }
+        if to_remove.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        for block in &mut self.blocks {
+            let before = block.body.len();
+            block.body.retain(|id| !to_remove.contains(id));
+            removed += before - block.body.len();
+        }
+        removed
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -389,6 +530,14 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    /// Instruction ID of the most recently appended instruction in `block`.
+    pub fn last_inst(&self, block: usize) -> u32 {
+        *self.blocks[block]
+            .body
+            .last()
+            .expect("block has at least one instruction")
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -1372,6 +1521,85 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    #[test]
+    fn prune_exchange_barriers_respects_loops_and_mandatory_syncs() {
+        let make_barrier = |m: &mut Module| {
+            let void = m.void();
+            let i32_t = m.int(32);
+            let fty = m.func_ty(void, vec![i32_t, i32_t]);
+            let bfn = m.function("dx.op.barrier", fty, None, false);
+            let arr = m.array(4, i32_t);
+            let g = m.global("lds", arr, 3);
+            (bfn, g)
+        };
+
+        // Case 1: straight-line exchange — trailing barrier is unreachable from
+        // store and must be pruned.
+        let mut m = Module::default();
+        let (bfn, g) = make_barrier(&mut m);
+        let bb0 = m.new_block();
+        let zero = m.i32(0);
+        let ptr = m.element(bb0, g, zero);
+        m.store(bb0, ptr, zero);
+        let store_id = m.last_inst(bb0);
+        let op = m.i32(80);
+        let mode = m.i32(9);
+        m.call(bb0, bfn, vec![op, mode]); // mandatory read barrier
+        m.call(bb0, bfn, vec![op, mode]); // trailing reuse barrier
+        let trail_id = m.last_inst(bb0);
+        m.terminate(bb0, Term::Ret);
+        assert_eq!(m.prune_exchange_barriers(&[(bb0, store_id, bb0, trail_id)]), 1);
+        assert!(!m.blocks[bb0].body.contains(&trail_id));
+
+        // Case 2: loop with one exchange — read barrier precedes trailing barrier,
+        // so the back-edge reaches store without hitting a mandatory barrier -> MUST keep!
+        let mut m = Module::default();
+        let (bfn, g) = make_barrier(&mut m);
+        let entry = m.new_block();
+        let body = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(body));
+        let zero = m.i32(0);
+        let ptr = m.element(body, g, zero);
+        m.store(body, ptr, zero);
+        let store_id = m.last_inst(body);
+        let op = m.i32(80);
+        let mode = m.i32(9);
+        m.call(body, bfn, vec![op, mode]); // mandatory read barrier (before trail)
+        m.call(body, bfn, vec![op, mode]); // trailing reuse barrier
+        let trail_id = m.last_inst(body);
+        let cond = m.bool(true);
+        m.terminate(body, Term::CondBr(cond, body, exit));
+        m.terminate(exit, Term::Ret);
+        assert_eq!(m.prune_exchange_barriers(&[(body, store_id, body, trail_id)]), 0);
+        assert!(m.blocks[body].body.contains(&trail_id));
+
+        // Case 3: loop where a second mandatory barrier runs after the trailing
+        // barrier before the back-edge -> back-edge cannot reach store without
+        // passing a mandatory barrier -> trailing barrier MUST be pruned.
+        let mut m = Module::default();
+        let (bfn, g) = make_barrier(&mut m);
+        let entry = m.new_block();
+        let body = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(body));
+        let zero = m.i32(0);
+        let ptr = m.element(body, g, zero);
+        m.store(body, ptr, zero);
+        let store_id = m.last_inst(body);
+        let op = m.i32(80);
+        let mode = m.i32(9);
+        m.call(body, bfn, vec![op, mode]); // exchange 1 read barrier
+        m.call(body, bfn, vec![op, mode]); // exchange 1 trailing barrier
+        let trail1 = m.last_inst(body);
+        m.call(body, bfn, vec![op, mode]); // exchange 2 mandatory read barrier
+        let cond = m.bool(true);
+        m.terminate(body, Term::CondBr(cond, body, exit));
+        m.terminate(exit, Term::Ret);
+        assert_eq!(m.prune_exchange_barriers(&[(body, store_id, body, trail1)]), 1);
+        assert!(!m.blocks[body].body.contains(&trail1));
     }
 
     #[test]

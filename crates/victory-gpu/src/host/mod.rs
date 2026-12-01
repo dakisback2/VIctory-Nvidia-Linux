@@ -106,6 +106,9 @@ pub(crate) struct Host {
     /// Whether the host device supports anisotropic filtering with point mip
     /// sampling (`D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`).
     pub(crate) aniso_point_mip_supported: bool,
+    /// Whether the host device supports relaxed format casting via
+    /// `ID3D12Device10::CreateCommittedResource3` (`D3D12_OPTIONS12::RelaxedFormatCastingSupported`).
+    pub(crate) relaxed_format_casting: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1042,7 +1045,21 @@ fn create() -> windows::core::Result<Host> {
             )
             .is_ok()
             && options19.AnisoFilterWithPointMipSupported.as_bool();
-        tracing::info!(aniso_point_mip_supported, "host D3D12 device ready");
+        let mut options12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let relaxed_format_casting = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options12).cast(),
+                size_of_val(&options12) as u32,
+            )
+            .is_ok()
+            && options12.RelaxedFormatCastingSupported.as_bool()
+            && device.cast::<ID3D12Device10>().is_ok();
+        tracing::info!(
+            aniso_point_mip_supported,
+            relaxed_format_casting,
+            "host D3D12 device ready"
+        );
         Ok(Host {
             device,
             queue,
@@ -1061,6 +1078,7 @@ fn create() -> windows::core::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             aniso_point_mip_supported,
+            relaxed_format_casting,
         })
     }
 }

@@ -150,6 +150,7 @@ impl Host {
                 place_between: Mutex::default(),
                 place_cbv: Mutex::default(),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
+                uav_dirty: std::sync::atomic::AtomicBool::new(true),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
@@ -1605,7 +1606,32 @@ impl Host {
             settled += settling.elapsed();
         }
         let declared = declared_writes(runs);
+        #[cfg(feature = "diagnostics")]
+        let sync_cpu_t = std::time::Instant::now();
         let card = self.card_before(&declared, flown);
+        #[cfg(feature = "diagnostics")]
+        if timing() {
+            let cpu_ms = sync_cpu_t.elapsed().as_secs_f64() * 1e3;
+            if card.is_some() {
+                gpu_profile_add("card_before: cpu", cpu_ms);
+            }
+            if card.as_ref().is_some_and(|c| c.lists.iter().any(|(is_check, _)| !is_check)) {
+                let gpu_t = std::time::Instant::now();
+                *submitted += 1;
+                // SAFETY: fence and event are ours under the submission lock.
+                unsafe {
+                    if self.queue.Signal(&self.fence, *submitted).is_ok()
+                        && self.fence.SetEventOnCompletion(*submitted, self.event).is_ok()
+                    {
+                        let _ = self.wait_fence_event(self.event, |_| {});
+                    }
+                }
+                gpu_profile_add("card_before: gpu", gpu_t.elapsed().as_secs_f64() * 1e3);
+            }
+            if let Some(c) = &card {
+                gpu_profile_compare_ranges(&c.ranges);
+            }
+        }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -1688,6 +1714,17 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [lists];
+        #[cfg(feature = "diagnostics")]
+        let timing_freq = if timing() {
+            // SAFETY: a plain query.
+            unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1)
+        } else {
+            1
+        };
+        #[cfg(feature = "diagnostics")]
+        let separate_compare = timing() && !compare.is_empty();
+        #[cfg(not(feature = "diagnostics"))]
+        let separate_compare = false;
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -1695,7 +1732,7 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
-                if i + 1 == groups.len() && !compare.is_empty() {
+                if !separate_compare && i + 1 == groups.len() && !compare.is_empty() {
                     self.queue.ExecuteCommandLists(compare);
                 }
                 self.card_sent();
@@ -1728,16 +1765,35 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
-                // SAFETY: a plain query.
-                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
-                tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
-                for (ms, op) in runs[i].slowest(frequency, 6) {
-                    tracing::warn!("slow list command, {ms:.1} ms: {op}");
+            if timing() {
+                let wall_ms = started.elapsed().as_secs_f64() * 1e3;
+                let (stamped_ms, samples) = runs[i].timing_samples(timing_freq);
+                gpu_profile_samples(wall_ms, stamped_ms, &samples);
+                if started.elapsed() > std::time::Duration::from_millis(50) {
+                    let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
+                    for (ms, op) in runs[i].slowest(timing_freq, 6) {
+                        tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                    }
                 }
             }
             let _ = (i, started);
+        }
+        #[cfg(feature = "diagnostics")]
+        if separate_compare {
+            *submitted += 1;
+            let cmp_t = std::time::Instant::now();
+            // SAFETY: closed compare list; fence and event are ours.
+            unsafe {
+                self.queue.ExecuteCommandLists(compare);
+                self.card_sent();
+                if self.queue.Signal(&self.fence, *submitted).is_ok()
+                    && self.fence.SetEventOnCompletion(*submitted, self.event).is_ok()
+                {
+                    let _ = self.wait_fence_event(self.event, |_| {});
+                }
+            }
+            gpu_profile_add("card_after: compare", cmp_t.elapsed().as_secs_f64() * 1e3);
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -2098,5 +2154,194 @@ impl Host {
                 }
             })
             .as_ref()
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct GpuProfile {
+    frames: u64,
+    lists: u64,
+    list_wall_ms: f64,
+    list_stamped_ms: f64,
+    ops: std::collections::HashMap<String, (f64, u64)>,
+    /// Per shadow buffer `(start, len)`: `(pieces_compared, compare_calls)`.
+    compare_buffers: std::collections::HashMap<(u64, u64), (u64, u64)>,
+}
+
+#[cfg(feature = "diagnostics")]
+fn gpu_profile_compare_ranges(ranges: &[CardRange]) {
+    let mut guard = GPU_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let prof = guard.get_or_insert_with(Default::default);
+    for r in ranges.iter().filter(|r| r.compared) {
+        let key = r.shadow.span();
+        let e = prof.compare_buffers.entry(key).or_default();
+        e.0 += u64::from(r.span.pieces);
+        e.1 += 1;
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static GPU_PROFILE: Mutex<Option<GpuProfile>> = Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn normalize_gpu_op(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("dispatch ") {
+        let mut parts = rest.splitn(2, ' ');
+        let _dims = parts.next();
+        let name = parts.next().unwrap_or(rest);
+        return format!("dispatch {name}");
+    }
+    if let Some(rest) = raw.strip_prefix("mesh ") {
+        let mut parts = rest.splitn(2, ' ');
+        let _dims = parts.next();
+        let name = parts.next().unwrap_or(rest);
+        return format!("mesh {name}");
+    }
+    if let Some(rest) = raw.strip_prefix("draw ") {
+        let mut parts = rest.splitn(2, ' ');
+        let _dims = parts.next();
+        let name = parts.next().unwrap_or(rest);
+        return format!("draw {name}");
+    }
+    if let Some(rest) = raw.strip_prefix("indexed ") {
+        let mut parts = rest.splitn(2, ' ');
+        let _dims = parts.next();
+        let name = parts.next().unwrap_or(rest);
+        return format!("indexed {name}");
+    }
+    if let Some(rest) = raw.strip_prefix("indirect kind ") {
+        // "indirect kind <k> max <m> at <addr> <pipeline>"
+        let tokens: Vec<&str> = rest.splitn(6, ' ').collect();
+        if tokens.len() == 6 {
+            return format!("indirect(k{}) {}", tokens[0], tokens[5]);
+        }
+        return "indirect".into();
+    }
+    if raw.contains("VICTORY_CARD_STEPS") {
+        return "card_steps".into();
+    }
+    if raw.starts_with("hwrt ") || raw.starts_with("indirect clamp") {
+        return raw.to_owned();
+    }
+    if raw.starts_with("copy resource") {
+        return "copy_resource".into();
+    }
+    if raw.starts_with("alias copy") {
+        return "alias_copy".into();
+    }
+    if raw.starts_with("resolve ") {
+        return "resolve".into();
+    }
+    if raw.starts_with("copy ") {
+        return "copy_texture_region".into();
+    }
+    raw.chars().take(64).collect()
+}
+
+#[cfg(feature = "diagnostics")]
+fn gpu_profile_add(key: &str, ms: f64) {
+    let mut guard = GPU_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let prof = guard.get_or_insert_with(Default::default);
+    let entry = prof.ops.entry(key.to_owned()).or_default();
+    entry.0 += ms;
+    entry.1 += 1;
+}
+
+#[cfg(feature = "diagnostics")]
+fn gpu_profile_samples(wall_ms: f64, stamped_ms: f64, samples: &[(f64, String)]) {
+    let mut guard = GPU_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    let prof = guard.get_or_insert_with(Default::default);
+    prof.lists += 1;
+    prof.list_wall_ms += wall_ms;
+    prof.list_stamped_ms += stamped_ms;
+    for (ms, raw) in samples {
+        let key = normalize_gpu_op(raw);
+        let entry = prof.ops.entry(key).or_default();
+        entry.0 += *ms;
+        entry.1 += 1;
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn gpu_profile_frame() {
+    if !timing() {
+        return;
+    }
+    let mut guard = GPU_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(Default::default).frames += 1;
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn log_gpu_profile() {
+    if !timing() {
+        return;
+    }
+    let Some(prof) = GPU_PROFILE.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    if prof.frames == 0 {
+        return;
+    }
+    let f = prof.frames as f64;
+    let mut cats: std::collections::BTreeMap<&'static str, f64> = std::collections::BTreeMap::new();
+    let mut entries: Vec<(String, f64, u64)> = prof
+        .ops
+        .into_iter()
+        .map(|(k, (ms, n))| {
+            let cat = if k.starts_with("dispatch ") {
+                "dispatch"
+            } else if k.starts_with("mesh ") {
+                "mesh"
+            } else if k.starts_with("draw ") || k.starts_with("indexed ") {
+                "draw"
+            } else if k.starts_with("indirect(") {
+                "indirect_exec"
+            } else if k.starts_with("indirect clamp") {
+                "indirect_clamp"
+            } else if k.starts_with("hwrt ") {
+                "hwrt"
+            } else if k.starts_with("card_before") {
+                "card_before"
+            } else if k.starts_with("card_after") {
+                "card_after"
+            } else if k == "card_steps" {
+                "card_steps"
+            } else {
+                "copies_other"
+            };
+            *cats.entry(cat).or_default() += ms / f;
+            (k, ms / f, n)
+        })
+        .collect();
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let cat_str: Vec<String> = cats.into_iter().map(|(c, ms)| format!("{c}={ms:.2}ms")).collect();
+    tracing::info!(
+        "GPU_PROFILE ({} frames, {:.1} lists/f): list_wall={:.2}ms stamped={:.2}ms | {}",
+        prof.frames,
+        prof.lists as f64 / f,
+        prof.list_wall_ms / f,
+        prof.list_stamped_ms / f,
+        cat_str.join(", "),
+    );
+    for (rank, (name, ms, n)) in entries.into_iter().take(35).enumerate() {
+        let calls = n as f64 / f;
+        let avg_us = if n > 0 { ms * f * 1e3 / n as f64 } else { 0.0 };
+        tracing::info!("GPU_TOP #{:02}: {:6.2} ms/f ({:6.1} calls/f, {:7.1} us/call) {}", rank + 1, ms, calls, avg_us, name);
+    }
+    let mut cmp_bufs: Vec<((u64, u64), (u64, u64))> = prof.compare_buffers.into_iter().collect();
+    cmp_bufs.sort_by_key(|(_, (pieces, _))| std::cmp::Reverse(*pieces));
+    for (rank, ((start, len), (pieces, calls))) in cmp_bufs.into_iter().take(10).enumerate() {
+        let pieces_f = pieces as f64 / f;
+        let mb_f = pieces_f * 65536.0 / 1e6;
+        tracing::info!(
+            "GPU_CMP #{:02}: {:7.1} pieces/f ({:6.1} MB/f, {:5.1} calls/f) buf={:#x} size={:.1}MB",
+            rank + 1,
+            pieces_f,
+            mb_f,
+            calls as f64 / f,
+            start,
+            len as f64 / 1e6
+        );
     }
 }

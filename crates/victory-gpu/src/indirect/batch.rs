@@ -43,10 +43,13 @@ RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
-groupshared uint costs[64];
-groupshared uint fits[64];
-groupshared uint largest_asked;
-groupshared uint all_asked;
+groupshared uint costs[256];
+groupshared uint sum_costs[256];
+groupshared uint max_cost[256];
+groupshared uint mesh_max[256];
+groupshared uint mesh_sum[256];
+groupshared uint fits[256];
+groupshared uint fast_all_fit;
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -54,23 +57,22 @@ uint load(uint source, uint at) {
     return src3.Load(at);
 }
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint count = jobs.Load(0);
-    bool active = id.x < count;
+    uint count = min(jobs.Load(0), 256u);
+    if (count == 0u) {
+        return;
+    }
+    bool active = gi < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-    }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
-        job = jobs.Load4(16 + id.x * 16);
+        job = jobs.Load4(16 + gi * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
@@ -107,66 +109,98 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost *= job.x >> 16;
     }
     costs[gi] = cost;
+    sum_costs[gi] = cost;
+    max_cost[gi] = cost;
+    mesh_max[gi] = (active && kind > 2) ? asked : 0u;
+    mesh_sum[gi] = (active && kind > 2) ? min(asked, 1u << 24) : 0u;
     GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+    // Parallel tree reduction for total cost, max cost, and mesh diagnostics.
+    [unroll]
+    for (uint s = 128u; s >= 1u; s >>= 1u) {
+        if (gi < s) {
+            uint a = sum_costs[gi];
+            uint b = sum_costs[gi + s];
+            sum_costs[gi] = (a > BUDGET || b > BUDGET || (BUDGET + 1u - a) <= b) ? (BUDGET + 1u) : (a + b);
+            max_cost[gi] = max(max_cost[gi], max_cost[gi + s]);
+            mesh_max[gi] = max(mesh_max[gi], mesh_max[gi + s]);
+            mesh_sum[gi] = mesh_sum[gi] + mesh_sum[gi + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    uint first = id.x - gi;
-    uint n = count > first ? min(64u, count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+    if (gi == 0u) {
+        uint total = sum_costs[0];
+        uint all_ok = 0u;
+        if (total == 0u) {
+            all_ok = 1u;
+        } else {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            // Common fast path: entire batch fits within remaining budget in one atomic.
+            if (before < BUDGET && total <= BUDGET - before) {
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, before + total, prev);
+                if (prev == before) {
+                    all_ok = 1u;
+                    uint biggest = max_cost[0];
+                    if (biggest >= (1u << 22)) {
+                        uint told;
+                        budget.InterlockedMax(16, biggest, told);
+                    }
+                } else {
+                    before = prev;
                 }
             }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        uint refused = 0;
-        uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
+            if (all_ok == 0u) {
+                [allow_uav_condition]
+                while (before < BUDGET) {
+                    uint next = before;
+                    for (uint j = 0; j < count; j++) {
+                        uint c = costs[j];
+                        if (c > 0 && next < BUDGET) {
+                            next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                        }
+                    }
+                    if (next == before) break;
+                    uint prev;
+                    budget.InterlockedCompareExchange(0, before, next, prev);
+                    if (prev == before) break;
+                    before = prev;
+                }
+                uint at = before;
+                uint refused = 0;
+                uint biggest = 0;
+                for (uint k = 0; k < count; k++) {
+                    uint c = costs[k];
+                    uint fit = 1;
+                    if (c > 0) {
+                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                        at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                        refused += 1 - fit;
+                        biggest = max(biggest, c);
+                    }
+                    fits[k] = fit;
+                }
+                uint told;
+                if (refused > 0) {
+                    budget.InterlockedAdd(12, refused, told);
+                }
+                if (biggest >= (1u << 22)) {
+                    budget.InterlockedMax(16, biggest, told);
+                }
             }
-            fits[k] = fit;
         }
-        // Diagnostics: the records that run empty for want of budget, and
-        // the largest cost there was (small ones are not told).
-        uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
-        }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
+        fast_all_fit = all_ok;
+        if (mesh_sum[0] > 0u) {
+            uint was;
+            budget.InterlockedMax(4, mesh_max[0], was);
+            budget.InterlockedAdd(8, mesh_sum[0], was);
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0 && all_asked > 0) {
-        uint was;
-        budget.InterlockedMax(4, largest_asked, was);
-        budget.InterlockedAdd(8, all_asked, was);
-    }
     if (!active) {
         return;
     }
-    if (fits[gi] == 0) {
+    if (fast_all_fit == 0u && fits[gi] == 0u) {
         record[0] = 0;
         record[1] = 0;
         if (kind > 1) {
@@ -268,19 +302,34 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    need_uav_barrier: bool,
 ) {
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let mut pre = [
+        D3D12_RESOURCE_BARRIER::default(),
+        D3D12_RESOURCE_BARRIER::default(),
+    ];
+    let mut pre_n = 0usize;
+    if need_uav_barrier {
+        pre[pre_n] = uav_barrier();
+        pre_n += 1;
+    }
+    // Buffers in `COMMON` implicitly promote to `UNORDERED_ACCESS` in D3D12,
+    // so fresh ring buffers need no pre-transition barrier.
+    if before != D3D12_RESOURCE_STATE_COMMON {
+        pre[pre_n] = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        pre_n += 1;
+    }
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        if pre_n > 0 {
+            l.ResourceBarrier(&pre[..pre_n]);
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -289,7 +338,7 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        l.Dispatch(1, 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);

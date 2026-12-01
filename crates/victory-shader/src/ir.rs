@@ -778,6 +778,18 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    without_skips_for(p, deep, None)
+}
+
+/// As [`without_skips`], but when `needed_offsets` is `Some(offsets)`, removes
+/// only early-outs that can reach a block in `offsets` and pure skips whose
+/// skipped region contains a block in `offsets` — preserving all unrelated
+/// dynamic skip branches in the shader.
+pub(crate) fn without_skips_for(
+    p: &Program,
+    deep: bool,
+    needed_offsets: Option<&std::collections::HashSet<usize>>,
+) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
@@ -967,6 +979,21 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         Some(inside)
     };
+    let reaches_needed = |start: usize, needed: &std::collections::HashSet<usize>| -> bool {
+        let mut seen = vec![false; n];
+        let mut st = vec![start];
+        while let Some(x) = st.pop() {
+            if seen[x] {
+                continue;
+            }
+            if needed.contains(&p.blocks[x].offset) {
+                return true;
+            }
+            seen[x] = true;
+            st.extend(p.blocks[x].exit.successors());
+        }
+        false
+    };
     let mut blocks = p.blocks.clone();
     let mut any = false;
     for (b, block) in blocks.iter_mut().enumerate().take(n) {
@@ -976,7 +1003,16 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
             continue;
         }
-        if ends(taken) || skipped(b, taken, not_taken).is_some() {
+        let remove = if ends(taken) {
+            needed_offsets.is_none_or(|needed| reaches_needed(not_taken, needed))
+        } else if let Some(inside) = skipped(b, taken, not_taken) {
+            needed_offsets.is_none_or(|needed| {
+                (0..n).any(|x| inside[x] && needed.contains(&p.blocks[x].offset))
+            })
+        } else {
+            false
+        };
+        if remove {
             block.insts.pop();
             block.exit = Exit::Jump(not_taken);
             any = true;

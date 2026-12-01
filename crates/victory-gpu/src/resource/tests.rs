@@ -1993,3 +1993,187 @@ fn uav_barrier_on_two_plane_depth_covers_both_colour_and_plane_twins() {
     list.close();
     assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
 }
+
+/// Hardware test for zero-copy D3D12 relaxed format casting (`R32_UINT` UAV ->
+/// `R9G9B9E5_SHAREDEXP` SRV) via `ID3D12Device10::CreateCommittedResource3`.
+#[cfg(windows)]
+#[test]
+fn relaxed_format_casting_r32_uint_uav_to_r9g9b9e5_srv_zero_copy() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !host.relaxed_format_casting || !castable_alias_enabled() || !alias_enabled() {
+        eprintln!("relaxed_format_casting={} (skipping)", host.relaxed_format_casting);
+        return;
+    }
+    const R32_UINT: u32 = 42;
+    const R9G9B9E5: u32 = 67;
+    const UAV_FLAG: u32 = 0x4;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+
+    let mem = unsafe { VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!mem.is_null());
+    let addr = mem as u64;
+
+    let src_desc = ResourceDesc {
+        flags: UAV_FLAG,
+        ..texture(4, 4, R32_UINT, 1)
+    };
+    let mut source = std::ptr::null();
+    assert_eq!(
+        create_at_address(
+            std::ptr::null(),
+            addr,
+            &src_desc,
+            0,
+            std::ptr::null(),
+            &RESOURCE_IIDS[0],
+            &mut source,
+        ),
+        S_OK
+    );
+    let placed_desc = texture(4, 4, R9G9B9E5, 1);
+    let placed_words: [u32; 14] =
+        unsafe { std::ptr::from_ref(&placed_desc).cast::<[u32; 14]>().read_unaligned() };
+    let placed = texture_at(addr, &placed_words).unwrap();
+    assert_eq!(alias_of(placed), Some(source));
+
+    let src_copy = host_copy(source).unwrap();
+    let placed_copy = host_copy(placed).unwrap();
+    assert!(src_copy.castable_r9g9b9e5, "R32_UINT UAV source should be castable");
+    assert!(
+        std::sync::Arc::ptr_eq(&src_copy, &placed_copy),
+        "placed R9G9B9E5 alias should zero-copy share source HostTexture"
+    );
+
+    // Shader 1: write packed R9G9B9E5 value to R32_UINT UAV.
+    // R=256 (0.5 * 2^(16-15) = 1.0), G=128 (0.5), B=64 (0.25), E=16:
+    // packed = (16 << 27) | (64 << 18) | (128 << 9) | 256 = 0x8101_0100.
+    // Decoded: (1.0, 0.5, 0.25).
+    const WRITE_HLSL: &str = r#"
+#define RS "DescriptorTable(UAV(u0))"
+RWTexture2D<uint> dst : register(u0);
+[RootSignature(RS)]
+[numthreads(4, 4, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    dst[id.xy] = 0x81010100u;
+}
+"#;
+    // Shader 2: sample placed R9G9B9E5_SHAREDEXP SRV directly from the SAME resource.
+    const READ_HLSL: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0)"
+Texture2D<float4> src : register(t0);
+RWByteAddressBuffer out_buf : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    float4 v = src.Load(int3(2, 1, 0));
+    out_buf.Store4(0, asuint(v));
+}
+"#;
+    let w_code = crate::host::compile(WRITE_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+    let r_code = crate::host::compile(READ_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+    let make_pso = |code: &[u8]| -> (ID3D12RootSignature, ID3D12PipelineState) {
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, code).unwrap();
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&pso_desc).unwrap();
+            let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+            (root, pso)
+        }
+    };
+    let (w_root, w_pso) = make_pso(&w_code);
+    let (r_root, r_pso) = make_pso(&r_code);
+
+    let heap: ID3D12DescriptorHeap = unsafe {
+        host.device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    let cpu0 = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
+    let gpu0 = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+    let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 };
+
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+        },
+    };
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    unsafe {
+        host.device.CreateUnorderedAccessView(&src_copy.texture, None::<&ID3D12Resource>, Some(&uav_desc), cpu0);
+        host.device.CreateShaderResourceView(&placed_copy.texture, Some(&srv_desc), cpu1);
+    }
+
+    let out_buf = host.uav_buffer(256).unwrap();
+    let readback = host.read_back_buffer(256).unwrap();
+
+    let list = host.new_list().unwrap();
+    list.settle(&src_copy, UNORDERED_ACCESS);
+    unsafe {
+        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.list.SetComputeRootSignature(&w_root);
+        list.list.SetPipelineState(&w_pso);
+        list.list.SetComputeRootDescriptorTable(0, gpu0);
+        list.list.Dispatch(1, 1, 1);
+    }
+    list.settle(&src_copy, SHADER_RESOURCE);
+    unsafe {
+        list.list.SetComputeRootSignature(&r_root);
+        list.list.SetPipelineState(&r_pso);
+        list.list.SetComputeRootDescriptorTable(0, gpu1);
+        list.list.SetComputeRootUnorderedAccessView(1, out_buf.GetGPUVirtualAddress());
+        list.list.Dispatch(1, 1, 1);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &out_buf,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.list.CopyBufferRegion(&readback, 0, &out_buf, 0, 16);
+    }
+    list.close();
+    host.execute(&[&list]);
+
+    let mut mapped = std::ptr::null_mut();
+    let got: [f32; 4] = unsafe {
+        readback
+            .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut mapped))
+            .unwrap();
+        let vals = *mapped.cast::<[f32; 4]>();
+        readback.Unmap(0, None);
+        vals
+    };
+    assert!(
+        (got[0] - 1.0).abs() < 1e-4 && (got[1] - 0.5).abs() < 1e-4 && (got[2] - 0.25).abs() < 1e-4,
+        "expected (1.0, 0.5, 0.25) from zero-copy R9G9B9E5 cast SRV, got {got:?}"
+    );
+    eprintln!("RTX 5080 zero-copy relaxed format casting R32_UINT -> R9G9B9E5_SHAREDEXP verified: {got:?}");
+    assert_eq!(slot::<Release>(source, 0x10)(source), 0);
+}

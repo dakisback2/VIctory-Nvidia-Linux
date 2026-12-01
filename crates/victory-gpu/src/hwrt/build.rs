@@ -108,6 +108,16 @@ impl HwRtManager {
             };
 
             #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                if r.is_refit {
+                    "hwrt blas refit".into()
+                } else if r.is_rehydrate {
+                    "hwrt blas rehyd".into()
+                } else {
+                    "hwrt blas build".into()
+                }
+            });
+            #[cfg(feature = "diagnostics")]
             list.gpu_breadcrumb(
                 if r.is_refit {
                     "hwrt_refit"
@@ -915,6 +925,8 @@ impl HwRtManager {
                     },
                 };
                 #[cfg(feature = "diagnostics")]
+                list.note_op(|| "hwrt tlas remap".into());
+                #[cfg(feature = "diagnostics")]
                 list.gpu_breadcrumb("hwrt_remap", "remap", [n, cap, src_bias]);
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
@@ -964,6 +976,8 @@ impl HwRtManager {
             };
             list.keep(&dest_as.buffer);
 
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "hwrt tlas build".into());
             #[cfg(feature = "diagnostics")]
             list.gpu_breadcrumb(
                 "hwrt_tlas",
@@ -1148,6 +1162,8 @@ impl HwRtManager {
                     }),
                 },
             };
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "hwrt postbuild".into());
             #[cfg(feature = "diagnostics")]
             list.gpu_breadcrumb("hwrt_postbuild", "pb", [info_type, bytes as u32, dest_va as u32]);
             // SAFETY: open list, live buffers kept on list.

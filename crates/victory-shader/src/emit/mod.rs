@@ -608,6 +608,10 @@ pub fn emit(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let mut skip_seeds: std::collections::HashSet<usize> = lower::take_needs()
+            .into_iter()
+            .filter_map(|b| p.blocks.get(b).map(|blk| blk.offset))
+            .collect();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {
@@ -673,19 +677,73 @@ pub fn emit(
             };
             Some((p, st, io, res))
         };
-        let forms = [
-            ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
-            ("without skips", form("without skips", ir::without_skips(p, false))),
-        ];
-        for (name, f) in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                report(name, &again);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
+        let try_targeted_skips =
+            |label: &str, deep: bool, seeds: &mut std::collections::HashSet<usize>| -> Option<HostShader> {
+                if seeds.is_empty() {
+                    return None;
+                }
+                let mut needed = seeds.clone();
+                for _round in 0..16 {
+                    let Some((p2, st2, io2, res2)) =
+                        form(label, ir::without_skips_for(p, deep, Some(&needed)))
+                    else {
+                        break;
+                    };
+                    lower::take_needs();
+                    let again = emit_program(c, native, &p2, &st2, &io2, &res2);
+                    if done(&again) {
+                        report(label, &again);
+                        return again.ok().map(|(shader, _)| shader);
+                    }
+                    let before = needed.len();
+                    for b in lower::take_needs() {
+                        if let Some(blk) = p2.blocks.get(b) {
+                            needed.insert(blk.offset);
+                            seeds.insert(blk.offset);
+                        }
+                    }
+                    if needed.len() == before {
+                        report(label, &again);
+                        break;
+                    }
+                }
+                None
+            };
+        let early_form = form("without early-outs", ir::without_early_outs(p));
+        if let Some((p2, st2, io2, res2)) = &early_form {
+            lower::take_needs();
+            let again = emit_program(c, native, p2, st2, io2, res2);
+            report("without early-outs", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+            for b in lower::take_needs() {
+                if let Some(blk) = p2.blocks.get(b) {
+                    skip_seeds.insert(blk.offset);
                 }
             }
         }
+        if let Some(shader) = try_targeted_skips("without needed skips", false, &mut skip_seeds) {
+            return Ok(shader);
+        }
+        let skips_form = form("without skips", ir::without_skips(p, false));
+        if let Some((p2, st2, io2, res2)) = &skips_form {
+            lower::take_needs();
+            let again = emit_program(c, native, p2, st2, io2, res2);
+            report("without skips", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+            for b in lower::take_needs() {
+                if let Some(blk) = p2.blocks.get(b) {
+                    skip_seeds.insert(blk.offset);
+                }
+            }
+        }
+        let forms = [
+            ("without early-outs", early_form),
+            ("without skips", skips_form),
+        ];
         // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
@@ -720,6 +778,12 @@ pub fn emit(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
+                if deep_on
+                    && let Some(shader) =
+                        try_targeted_skips("without needed skips, scalars followed", true, &mut skip_seeds)
+                {
+                    return Ok(shader);
+                }
                 deep_form = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep_form {
                     let again = emit_program(c, native, p, st, io, res);

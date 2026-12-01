@@ -209,6 +209,9 @@ impl State {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
+        if !crate::host::dred_on() {
+            return text;
+        }
         // What it draws into (a dispatch writes through its views below).
         if !compute {
             let described = |t: usize| {

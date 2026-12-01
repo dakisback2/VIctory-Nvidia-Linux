@@ -149,6 +149,8 @@ impl Meter {
     pub(super) fn frame(&mut self, hwnd: HWND) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
+        #[cfg(feature = "diagnostics")]
+        super::submit::gpu_profile_frame();
         self.frames += 1;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -377,6 +379,7 @@ impl Meter {
                         *n as f64 / frames
                     );
                 }
+                super::submit::log_gpu_profile();
             }
         }
         if self.caption.is_none() {

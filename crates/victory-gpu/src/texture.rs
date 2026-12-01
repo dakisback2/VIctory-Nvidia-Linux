@@ -316,12 +316,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(placed_copy), Some(source_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    // Zero-copy relaxed format casting: `placed` shares `source`'s castable
+    // host resource directly, so no staging-buffer copy is needed.
+    if Arc::ptr_eq(&placed_copy, &source_copy) {
+        list.alias_synced_table(source as usize, placed);
+        return true;
+    }
+    let (to, from) = (&placed_copy.texture, &source_copy.texture);
     let Some(host) = host() else { return false };
     let Some(through) = alias_through(host, placed, source as usize, from, to) else {
         return false;
@@ -381,6 +388,12 @@ pub(crate) fn alias_sync(
     let Some(placed_copy) = crate::resource::host_copy(placed) else {
         return false;
     };
+    // Zero-copy relaxed format casting: `placed` IS `source_copy`; just ensure
+    // it is readable as a shader resource without any GPU copy.
+    if Arc::ptr_eq(&placed_copy, source_copy) {
+        list.settle(source_copy, SHADER_RESOURCE);
+        return true;
+    }
     let Some(host) = host() else { return false };
     let Some(through) = alias_through(
         host,

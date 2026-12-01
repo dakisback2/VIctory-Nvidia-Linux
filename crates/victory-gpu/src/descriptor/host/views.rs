@@ -718,7 +718,12 @@ pub(super) fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-pub(super) fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+pub(super) fn fits(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    castable_r9g9b9e5: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -753,6 +758,12 @@ pub(super) fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
         return !typeless;
+    }
+    // Relaxed format casting: `R32_UINT`/`R32_TYPELESS` UAV textures created
+    // with `pCastableFormats` including `R9G9B9E5_SHAREDEXP` (67) accept direct
+    // `R9G9B9E5_SHAREDEXP` SRVs without overwriting the view format.
+    if castable_r9g9b9e5 && !unordered && view == 67 && matches!(own, 39 | 42) {
+        return true;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -919,7 +930,51 @@ pub(super) fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if copy.castable_r9g9b9e5
+                    && crate::resource::texture_format(resource) == Some(67)
+                {
+                    match &mut desc {
+                        Some(d) if d.Format == DXGI_FORMAT_UNKNOWN => {
+                            d.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                        }
+                        None => {
+                            // SAFETY: a live texture.
+                            let td = unsafe { texture.GetDesc() };
+                            let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                ..Default::default()
+                            };
+                            match td.Dimension {
+                                D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                                    d.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+                                        MipLevels: u32::from(td.MipLevels),
+                                        ..Default::default()
+                                    };
+                                }
+                                D3D12_RESOURCE_DIMENSION_TEXTURE2D if td.DepthOrArraySize > 1 => {
+                                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                                    d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                                        MipLevels: u32::from(td.MipLevels),
+                                        ArraySize: u32::from(td.DepthOrArraySize),
+                                        ..Default::default()
+                                    };
+                                }
+                                _ => {
+                                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                                    d.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                                        MipLevels: u32::from(td.MipLevels),
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                            desc = Some(d);
+                        }
+                        _ => {}
+                    }
+                }
+                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.castable_r9g9b9e5) {
                     return None;
                 }
                 if copy.base > 0
@@ -1012,7 +1067,7 @@ pub(super) fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, false) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.

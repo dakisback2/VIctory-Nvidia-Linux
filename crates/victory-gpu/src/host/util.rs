@@ -62,6 +62,10 @@ pub(crate) struct HostList {
     /// Lock-free fast-path indicator that this recording contains at least one
     /// [`Step::Placed`] buffer copy.
     pub(super) has_placed: std::sync::atomic::AtomicBool,
+    /// Whether shaders or GPU writes may have run since the last global UAV
+    /// barrier on this list (initialized to `true` on reset so cross-list
+    /// writes without a barrier stay synchronized).
+    pub(super) uav_dirty: std::sync::atomic::AtomicBool,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     pub(super) coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -1177,11 +1181,9 @@ pub(super) static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// to 16 bytes; buffers are multiples of 64 KiB, and a piece flagged for a
 /// byte just outside the range costs a fetch that finds nothing.
 ///
-/// A piece's 64 threads walk it side by side, each every 64th 16 bytes, and
-/// one of them hashes their 64 hashes: 64 steps after one another. One thread
-/// walked the piece before, 4,096 steps; the passes took 24.8 ms of a frame's
-/// 82 on the card (capture replay1, 405 of them), most of it waiting for
-/// those steps.
+/// 256 threads walk a 64 KiB piece side by side with two independent hash
+/// accumulators (16 x uint4 per thread, coalesced across 8 warps), then combine
+/// their partial hashes in an 8-step parallel tree reduction.
 pub(crate) const CARD_COMPARE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer Span : register(b0) {
@@ -1197,9 +1199,10 @@ ByteAddressBuffer now : register(t0);
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
-groupshared uint4 parts[64];
+groupshared uint4 parts[256];
+static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint piece = first + id.x;
     uint lo = piece * 65536u;
@@ -1207,50 +1210,59 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
-    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint4 h0 = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint4 h1 = uint4(0x27D4EB2Fu, 0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u) + thread;
     uint at = lo + thread * 16u;
-    // Eight loads at once: one after the other, each waits for memory.
+    // Eight coalesced loads per iteration (32 KiB/iter across 256 threads)
+    // feeding two independent accumulators to hide multiply/memory latency.
     [loop]
-    for (; at + 7168u < hi; at += 8192u) {
+    for (; hi > 28672u && at < hi - 28672u; at += 32768u) {
         uint4 v0 = now.Load4(at + 0u);
-        uint4 v1 = now.Load4(at + 1024u);
-        uint4 v2 = now.Load4(at + 2048u);
-        uint4 v3 = now.Load4(at + 3072u);
-        uint4 v4 = now.Load4(at + 4096u);
-        uint4 v5 = now.Load4(at + 5120u);
-        uint4 v6 = now.Load4(at + 6144u);
-        uint4 v7 = now.Load4(at + 7168u);
-        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+        uint4 v1 = now.Load4(at + 4096u);
+        uint4 v2 = now.Load4(at + 8192u);
+        uint4 v3 = now.Load4(at + 12288u);
+        uint4 v4 = now.Load4(at + 16384u);
+        uint4 v5 = now.Load4(at + 20480u);
+        uint4 v6 = now.Load4(at + 24576u);
+        uint4 v7 = now.Load4(at + 28672u);
+        h0 = (h0 ^ v0) * MUL;
+        h1 = (h1 ^ v1) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+        h1 = h1.yzwx ^ (h1 >> 15);
+        h0 = (h0 ^ v2) * MUL;
+        h1 = (h1 ^ v3) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+        h1 = h1.yzwx ^ (h1 >> 15);
+        h0 = (h0 ^ v4) * MUL;
+        h1 = (h1 ^ v5) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+        h1 = h1.yzwx ^ (h1 >> 15);
+        h0 = (h0 ^ v6) * MUL;
+        h1 = (h1 ^ v7) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+        h1 = h1.yzwx ^ (h1 >> 15);
     }
     [loop]
-    for (; at < hi; at += 1024u) {
-        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+    for (; at < hi; at += 4096u) {
+        h0 = (h0 ^ now.Load4(at)) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
     }
+    uint4 h = (h0 ^ h1) * MUL;
+    h = h.yzwx ^ (h >> 15);
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
-    if (thread != 0u) return;
-    h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+    [unroll]
+    for (uint s = 128u; s > 1u; s >>= 1u) {
+        if (thread < s) {
+            h = (h ^ parts[thread + s]) * MUL;
+            h = h.yzwx ^ (h >> 15);
+            parts[thread] = h;
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (thread != 0u) return;
+    h = (h ^ parts[1]) * MUL;
+    h = h.yzwx ^ (h >> 15);
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
@@ -1268,32 +1280,53 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
     pub(super) const MUL: [u32; 4] = [0x0100_0193, 0x9E37_79B1, 0x85EB_CA77, 0xC2B2_AE3D];
-    pub(super) const SEED: [u32; 4] = [0x9E37_79B9, 0x85EB_CA6B, 0xC2B2_AE35, 0x27D4_EB2F];
+    pub(super) const SEED0: [u32; 4] = [0x9E37_79B9, 0x85EB_CA6B, 0xC2B2_AE35, 0x27D4_EB2F];
+    pub(super) const SEED1: [u32; 4] = [0x27D4_EB2F, 0x9E37_79B9, 0x85EB_CA6B, 0xC2B2_AE35];
     let step = |h: [u32; 4], v: [u32; 4]| -> [u32; 4] {
         let m: [u32; 4] = std::array::from_fn(|i| (h[i] ^ v[i]).wrapping_mul(MUL[i]));
         [m[1] ^ (m[0] >> 15), m[2] ^ (m[1] >> 15), m[3] ^ (m[2] >> 15), m[0] ^ (m[3] >> 15)]
     };
-    let mut parts = [[0u32; 4]; 64];
-    for (thread, part) in parts.iter_mut().enumerate() {
-        let mut h = SEED.map(|s| s.wrapping_add(thread as u32));
-        let mut at = thread * 16;
-        while at < bytes.len() {
-            let mut v = [0u32; 4];
-            for (i, w) in v.iter_mut().enumerate() {
-                let off = at + i * 4;
-                if off + 4 <= bytes.len() {
-                    *w = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-                }
+    let load4 = |off: usize| -> [u32; 4] {
+        let mut v = [0u32; 4];
+        for (i, w) in v.iter_mut().enumerate() {
+            let p = off + i * 4;
+            if p + 4 <= bytes.len() {
+                *w = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
             }
-            h = step(h, v);
-            at += 1024;
         }
-        *part = h;
+        v
+    };
+    let hi = (bytes.len() + 15) & !15;
+    let mut parts = [[0u32; 4]; 256];
+    for (thread, part) in parts.iter_mut().enumerate() {
+        let mut h0 = SEED0.map(|s| s.wrapping_add(thread as u32));
+        let mut h1 = SEED1.map(|s| s.wrapping_add(thread as u32));
+        let mut at = thread * 16;
+        while hi > 28672 && at < hi - 28672 {
+            h0 = step(h0, load4(at));
+            h1 = step(h1, load4(at + 4096));
+            h0 = step(h0, load4(at + 8192));
+            h1 = step(h1, load4(at + 12288));
+            h0 = step(h0, load4(at + 16384));
+            h1 = step(h1, load4(at + 20480));
+            h0 = step(h0, load4(at + 24576));
+            h1 = step(h1, load4(at + 28672));
+            at += 32768;
+        }
+        while at < hi {
+            h0 = step(h0, load4(at));
+            at += 4096;
+        }
+        *part = step(h0, h1);
     }
-    let mut h = parts[0];
-    for part in &parts[1..] {
-        h = step(h, *part);
+    let mut s = 128usize;
+    while s >= 1 {
+        for i in 0..s {
+            parts[i] = step(parts[i], parts[i + s]);
+        }
+        s >>= 1;
     }
+    let h = parts[0];
     let folded = h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7);
     folded & 0x7FFF_FFFF
 }

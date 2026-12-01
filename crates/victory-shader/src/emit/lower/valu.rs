@@ -147,6 +147,23 @@ impl<'a> Lower<'a> {
         };
         let op = *v.src.get(k).ok_or("a missing operand")?;
         let selected = Self::sdwa_src(inst, k);
+        if selected.is_none() && !(k == 0 && self.src0.is_some()) {
+            let const_bits = match op {
+                Operand::Scalar { code: NULL, .. } => Some(0u32),
+                Operand::Literal(bits) => Some(bits),
+                Operand::Const(c) => crate::resource::inline(c),
+                _ => None,
+            };
+            if let Some(mut bits) = const_bits {
+                if v.abs >> k & 1 != 0 {
+                    bits &= 0x7FFF_FFFF;
+                }
+                if v.neg >> k & 1 != 0 {
+                    bits ^= 0x8000_0000;
+                }
+                return Ok(self.s.m.f32(bits));
+            }
+        }
         let mut f = match op {
             _ if selected.is_some() => {
                 let (sel, sext) = selected.expect("checked");
@@ -238,6 +255,14 @@ impl<'a> Lower<'a> {
     pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // Fast exact paths where (-0.0, +0.0) cannot occur:
+        // 1. Both operands are identical (`v_max_f32 dst, x, x clamp` saturate idiom).
+        // 2. Either operand is a float constant with non-zero magnitude.
+        let nonzero_const =
+            |v: V| self.s.m.float_k(v).is_some_and(|bits| bits & 0x7FFF_FFFF != 0);
+        if a == b || nonzero_const(a) || nonzero_const(b) {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -477,9 +502,34 @@ impl<'a> Lower<'a> {
         self.as_float(r)
     }
 
+    /// Whether `v` is statically known to be finite and in `[+0.0, 1e18]`
+    /// (so multiplying two such values can never produce `NaN`, `Inf`, or `-0.0`).
+    fn is_bounded_nonneg_f32(&self, v: V) -> bool {
+        if self.bounded_nonneg_f32.contains(&v) {
+            return true;
+        }
+        // Positive/zero finite float <= 1e18 (0x5D6B_14E9).
+        self.s
+            .m
+            .float_k(v)
+            .is_some_and(|bits| bits & 0x8000_0000 == 0 && bits <= 0x5D6B_14E9)
+    }
+
     /// `0 × anything = 0`, as in D3D9.
     pub(super) fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        let zero_const = |v: V| self.s.m.float_k(v).is_some_and(|bits| bits & 0x7FFF_FFFF == 0);
+        if zero_const(a) || zero_const(b) {
+            return self.s.m.f32(0);
+        }
+        // Exact fast paths:
+        // 1. `x * x` matches IEEE `fmul` bit-for-bit for all 2^32 f32 values
+        //    (including `(-0)*(-0) = +0`, `Inf*Inf = Inf`, `NaN*NaN = NaN`).
+        // 2. Two values in `[+0.0, 1e18]` (e.g. `saturate` outputs, positive
+        //    constants, `UiToFp`) can never hit `0*Inf`, `0*NaN`, or `-0.0`.
+        if a == b || (self.is_bounded_nonneg_f32(a) && self.is_bounded_nonneg_f32(b)) {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
@@ -960,7 +1010,13 @@ impl<'a> Lower<'a> {
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let same = v.dpp.is_none()
+                    && v.sdwa.is_none()
+                    && v.src.first() == v.src.get(1)
+                    && (v.abs & 1) == ((v.abs >> 1) & 1)
+                    && (v.neg & 1) == ((v.neg >> 1) & 1);
+                let a = f(self, 0)?;
+                let bb = if same { a } else { f(self, 1)? };
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
@@ -1581,17 +1637,27 @@ impl<'a> Lower<'a> {
                     }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    let k = self.exchange_pair(slot);
+                    let (k, unique) = match self.alloc_exchange_slot(1) {
+                        Some((base, true)) => (self.exchange_slot_addr(base, 1), true),
+                        _ => (self.exchange_pair(slot), false),
+                    };
                     let at = self.begin_guarded(Some(is));
+                    let store_block = self.cur;
                     let lds = self.s.lds();
-                    let ptr = self.s.m.element(self.cur, lds, k);
-                    self.s.m.store(self.cur, ptr, a);
+                    let ptr = self.s.m.element(store_block, lds, k);
+                    self.s.m.store(store_block, ptr, a);
+                    let store_inst = self.s.m.last_inst(store_block);
                     self.end_guarded(at, &[]);
                     let c2 = self.cur;
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
                     self.group_sync(c2);
+                    if unique {
+                        let bar_inst = self.s.m.last_inst(c2);
+                        self.trailing_exchange_barriers
+                            .push((store_block, store_inst, c2, bar_inst));
+                    }
                     return int(self, r);
                 }
                 let r = self.safe_read_lane(a, lane);
@@ -1690,8 +1756,7 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves2(c, has, mine);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);

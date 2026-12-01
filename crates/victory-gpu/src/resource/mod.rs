@@ -39,7 +39,7 @@ pub(crate) use host::{card_accounting, copy_state, host_made, placed_known};
 pub(crate) use host::{
     HELD, KINDS, SWEPT_US, alias_of, aliases_of_addr, first_mip, has_aliases, has_target_at, held_only, host_copy, host_resource,
     host_transition, host_waits, is_resource, let_go_idle, made_copy, placed_bytes_from,
-    pool_reuse_room, read_from, room, room_for_bake, texture_memory, title_fills,
+    pool_reuse_room, read_from, room, room_for_bake, texture_format, texture_memory, title_fills,
     want_level,
 };
 pub(crate) use host::buffer_bytes;
@@ -405,6 +405,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Created via `CreateCommittedResource3` with `DXGI_FORMAT_R9G9B9E5_SHAREDEXP`
+    /// in its castable format list so placed `R9G9B9E5_SHAREDEXP` aliases can
+    /// view this texture directly without GPU staging-buffer copies.
+    pub(crate) castable_r9g9b9e5: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -452,6 +456,9 @@ struct Hosted {
     /// One or more placed format-alias views ([`ALIASES_OF`]) lie in this
     /// target/UAV texture's memory and must be synced when it is written.
     has_aliases: std::sync::atomic::AtomicBool,
+    /// `made` currently shares its target/UAV source's castable [`HostTexture`]
+    /// zero-copy; cleared if that source is replaced or released.
+    shared_alias: std::sync::atomic::AtomicBool,
 }
 
 
@@ -526,6 +533,7 @@ fn hand_out_resource_inner(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             has_aliases: std::sync::atomic::AtomicBool::new(false),
+            shared_alias: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -536,17 +544,23 @@ fn hand_out_resource_inner(
         textures().insert(at);
         crate::texback::replaced(data as usize);
         if !fills(&desc) {
-            {
+            let detached = {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(old) = targets.insert(data, at)
                     && old != at
                 {
-                    ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner()).remove(&old);
+                    let detached = ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner()).remove(&old);
                     self::resource(old as This)
                         .host
                         .has_aliases
                         .store(false, std::sync::atomic::Ordering::Release);
+                    detached
+                } else {
+                    None
                 }
+            };
+            if let Some(detached) = detached {
+                detach_shared_aliases(&detached);
             }
             if register_aliases {
                 register_source_aliases(at as This, data);
@@ -574,12 +588,17 @@ impl Drop for Resource {
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&address) {
-                    targets.remove(&at);
+                let detached = {
+                    let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                    let at = self.data() as u64;
+                    if targets.get(&at) == Some(&address) {
+                        targets.remove(&at);
+                    }
+                    ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner()).remove(&address)
+                };
+                if let Some(detached) = detached {
+                    detach_shared_aliases(&detached);
                 }
-                ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner()).remove(&address);
             }
             if self.host.placed.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut aliases = ALIASES_OF.lock().unwrap_or_else(|e| e.into_inner());

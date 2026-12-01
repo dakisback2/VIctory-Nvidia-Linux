@@ -413,6 +413,30 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// True if integer value `v` is guaranteed to have at least one bit set
+    /// within `keep_mask` (used to fold `(x | non_zero) & mask == 0` -> `false`).
+    fn int_nonzero(&self, v: V, keep_mask: u64) -> bool {
+        if let Some((_, k)) = self.int_k(v) {
+            return (k & keep_mask) != 0;
+        }
+        let V::Inst(i) = v else { return false };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Or, a, b) => {
+                self.int_nonzero(a, keep_mask) || self.int_nonzero(b, keep_mask)
+            }
+            Op::Bin(Bin::And, a, b) => {
+                if let Some((_, m)) = self.int_k(b) {
+                    self.int_nonzero(a, keep_mask & m)
+                } else if let Some((_, m)) = self.int_k(a) {
+                    self.int_nonzero(b, keep_mask & m)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
@@ -517,6 +541,14 @@ impl Module {
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
+                // `(x | k) & m == 0` / `(x | k) == 0` is always false when `(k & m) != 0`
+                // (e.g. `max_min` when one operand becomes a non-zero constant after folding).
+                if matches!(p, pred::EQ | pred::NE)
+                    && self.int_k(b).is_some_and(|k| k.1 == 0)
+                    && self.int_nonzero(a, !0)
+                {
+                    return Some(self.bool(p == pred::NE));
+                }
                 // A bit widened and tested again is the bit.
                 if p == pred::NE
                     && self.int_k(b).is_some_and(|k| k.1 == 0)
@@ -549,6 +581,39 @@ impl Module {
                 }
                 if t == f {
                     return Some(t);
+                }
+                // `max_min(x, x)` after CSE: `select((bitcast(x) & 0x7fffffff) == 0, x, FMax/FMin(x, x))`
+                // is identically `FMax/FMin(x, x)` (equal to `x` for both +0 and -0).
+                if let V::Inst(fi) = f
+                    && let Op::Call(fn_id, args) = &self.insts[fi as usize].op
+                    && self.funcs[*fn_id as usize].name == "dx.op.binary.f32"
+                    && args.len() == 3
+                    && self.int_k(args[0]).is_some_and(|(_, op)| op == 35 || op == 36)
+                    && args[1] == t
+                    && args[2] == t
+                    && let V::Inst(ci) = c
+                    && let Op::Cmp(pred::EQ, mag, z) = self.insts[ci as usize].op
+                    && self.int_k(z).is_some_and(|(_, k)| k == 0)
+                    && let V::Inst(mi) = mag
+                    && let Op::Bin(Bin::And, bits, mask_v) = self.insts[mi as usize].op
+                    && self.int_k(mask_v).is_some_and(|(_, k)| k == 0x7FFF_FFFF)
+                    && let V::Inst(bi) = bits
+                    && let Op::Cast(Cast::Bitcast, src) = self.insts[bi as usize].op
+                    && src == t
+                {
+                    return Some(f);
+                }
+                // `legacy_mul(x, x)` after CSE: `select(fcmp oeq x, 0.0, +0.0, x * x)` is `x * x`.
+                if self.float_k(t) == Some(0)
+                    && let V::Inst(fi) = f
+                    && let Op::Bin(Bin::Mul, a, b) = self.insts[fi as usize].op
+                    && a == b
+                    && let V::Inst(ci) = c
+                    && let Op::Cmp(pred::OEQ, x, z) = self.insts[ci as usize].op
+                    && x == a
+                    && self.float_k(z) == Some(0)
+                {
+                    return Some(f);
                 }
                 if self.int_bits(ty) == Some(1)
                     && self.int_k(t).is_some_and(|k| k.1 == 1)
@@ -2098,6 +2163,63 @@ mod tests {
         }
         g.k.m.terminate(g.cur, Term::Ret);
         g.k.m
+    }
+
+    #[test]
+    fn folds_nonzero_or_and_same_operand_float_guards() {
+        let mut m = Module::default();
+        let i32_t = m.int(32);
+        let f32_t = m.float();
+        let void = m.void();
+        let ty_rd_i = m.func_ty(i32_t, vec![]);
+        let ty_rd_f = m.func_ty(f32_t, vec![]);
+        let ty_fmax = m.func_ty(f32_t, vec![i32_t, f32_t, f32_t]);
+        let ty_wr_i = m.func_ty(void, vec![i32_t]);
+        let ty_wr_f = m.func_ty(void, vec![f32_t]);
+        let rd_i = m.function("rd_i", ty_rd_i, None, false);
+        let rd_f = m.function("rd_f", ty_rd_f, None, false);
+        let fmax = m.function("dx.op.binary.f32", ty_fmax, Some(Attr::ReadNone), false);
+        let wr_i = m.function("wr_i", ty_wr_i, None, false);
+        let wr_f = m.function("wr_f", ty_wr_f, None, false);
+        let bb = m.new_block();
+        let x = m.call(bb, rd_i, vec![]);
+        let one = m.i32(1);
+        let three = m.i32(3);
+        let seven = m.i32(7);
+        let nine = m.i32(9);
+        let op_fmax = m.i32(35);
+        let zero_i = m.i32(0);
+        let nz = m.bin(bb, Bin::Or, x, one);
+        let masked = m.bin(bb, Bin::And, nz, three);
+        let eq0 = m.cmp(bb, pred::EQ, masked, zero_i);
+        let sel_i = m.select(bb, eq0, seven, nine);
+        m.call(bb, wr_i, vec![sel_i]);
+
+        // Post-CSE `select((bitcast(f) & 0x7fffffff) == 0, f, FMax(f, f))` -> `FMax(f, f)`
+        let f = m.call(bb, rd_f, vec![]);
+        let zero_f = m.f32(0);
+        let f_bits = m.cast(bb, Cast::Bitcast, f, i32_t);
+        let mag_mask = m.i32(0x7FFF_FFFF);
+        let f_mag = m.bin(bb, Bin::And, f_bits, mag_mask);
+        let mag_eq0 = m.cmp(bb, pred::EQ, f_mag, zero_i);
+        let fm = m.call(bb, fmax, vec![op_fmax, f, f]);
+        let sel_max = m.select(bb, mag_eq0, f, fm);
+        m.call(bb, wr_f, vec![sel_max]);
+
+        // Post-CSE `select(f==0, +0.0, f*f)` -> `f*f`
+        let f_eq0 = m.cmp(bb, pred::OEQ, f, zero_f);
+        let sq = m.bin(bb, Bin::Mul, f, f);
+        let sel_sq = m.select(bb, f_eq0, zero_f, sq);
+        m.call(bb, wr_f, vec![sel_sq]);
+        m.terminate(bb, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        let selects = m.blocks[bb]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects, 0, "all three redundant selects should fold away");
     }
 
     #[test]
