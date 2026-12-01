@@ -216,43 +216,85 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    const COPY_CHUNK: usize = 256 << 10;
+    let mut copy_bytes = 0u64;
+    let mut copy_runs = 0u64;
+    let mut pair_words = 0u64;
+    let mut move_jobs: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+        copy_runs += copy.runs.len() as u64;
+        for &(a, to, n) in &copy.runs {
+            copy_bytes += n as u64;
+            let mut off = 0;
+            while off < n {
+                let len = (n - off).min(COPY_CHUNK);
+                move_jobs.push((from + a + off, memory.data + to as usize + off, len));
+                off += len;
             }
         }
-    }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+        pair_words += u64::from(copy.pairs.1);
+        if copy.pairs.1 > 0 {
+            // (80,000 runs of some words a frame: in pieces of work.)
+            let mut to = memory.data + copy.pairs.0 as usize;
+            for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+                let words: usize = chunk.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+                if words > 0 {
+                    work.push((from, chunk, to));
+                    to += words * 8;
                 }
             }
         }
+    }
+    // Group tiny consecutive move chunks into ~256 KiB batches so workers don't
+    // fight over `next` for hundreds of 1 KiB copies while large copies stay split.
+    let mut move_batches: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut m_start = 0usize;
+    let mut m_bytes = 0usize;
+    for (idx, &(_, _, len)) in move_jobs.iter().enumerate() {
+        m_bytes += len;
+        if m_bytes >= COPY_CHUNK {
+            move_batches.push(m_start..idx + 1);
+            m_start = idx + 1;
+            m_bytes = 0;
+        }
+    }
+    if m_start < move_jobs.len() {
+        move_batches.push(m_start..move_jobs.len());
+    }
+    let n_work = work.len();
+    let total_jobs = n_work + move_batches.len();
+    // Run scatter-pair packing and bulk copies together in one parallel wave on
+    // the `victory-under` pool (eliminates the second thread-pool barrier).
+    let run_job = |i: usize| {
+        if i < n_work {
+            let (from, ranges, to) = work[i];
+            let mut to = to as *mut [u32; 2];
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            }
+        } else {
+            for &(src, dst, len) in &move_jobs[move_batches[i - n_work].clone()] {
+                // SAFETY: non-overlapping CPU-side mapping and submission upload buffer.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        }
     };
-    crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    crate::land::each_under(total_jobs, &run_job);
+    STATS[0].fetch_add(copy_bytes, Ordering::Relaxed);
+    STATS[1].fetch_add(copy_runs, Ordering::Relaxed);
+    STATS[2].fetch_add(pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

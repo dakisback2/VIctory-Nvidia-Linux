@@ -36,6 +36,12 @@ pub(crate) use self::views::{
     Copied, KEPT_VIEWS, TWINS, buffer_copy, half_inexact, half_view, placed_texture, view_address,
 };
 
+/// Returns this thread's pre-allocated staging CPU descriptor handles `(primary, raw_twin)`
+/// for non-sampler views so batch writers resolve thread-local staging once per chunk.
+pub(crate) fn staged_view_slots() -> (Option<D3D12_CPU_DESCRIPTOR_HANDLE>, Option<D3D12_CPU_DESCRIPTOR_HANDLE>) {
+    (views::staged(false, 0), views::staged(false, 1))
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).

@@ -44,10 +44,10 @@ RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[1024];
-groupshared uint sum_costs[256];
-groupshared uint max_cost[256];
-groupshared uint mesh_max[256];
-groupshared uint mesh_sum[256];
+groupshared uint sum_costs[64];
+groupshared uint max_cost[64];
+groupshared uint mesh_max[64];
+groupshared uint mesh_sum[64];
 groupshared uint fits[1024];
 groupshared uint fast_all_fit;
 uint load(uint source, uint at) {
@@ -122,24 +122,38 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             dst_args.Store(job.z + s * 4, record[s]);
         }
     }
-    sum_costs[gi] = local_sum;
-    max_cost[gi] = local_max;
-    mesh_max[gi] = local_mesh_max;
-    mesh_sum[gi] = local_mesh_sum;
-    GroupMemoryBarrierWithGroupSync();
-    // Parallel tree reduction for total cost, max cost, and mesh diagnostics.
-    [unroll]
-    for (uint s = 128u; s >= 1u; s >>= 1u) {
-        if (gi < s) {
-            sum_costs[gi] = add_sat_budget(sum_costs[gi], sum_costs[gi + s]);
-            max_cost[gi] = max(max_cost[gi], max_cost[gi + s]);
-            mesh_max[gi] = max(mesh_max[gi], mesh_max[gi + s]);
-            mesh_sum[gi] = mesh_sum[gi] + mesh_sum[gi + s];
-        }
-        GroupMemoryBarrierWithGroupSync();
+    // SM 6.0 wave-level reduction (split-16-bit exact saturating sum prevents
+    // u32 overflow for up to 128-lane waves), collapsing 8 tree barriers to 1.
+    uint lo = WaveActiveSum(local_sum & 0xFFFFu);
+    uint hi = WaveActiveSum(local_sum >> 16u) + (lo >> 16u);
+    uint w_sum = (hi > (BUDGET >> 16u)) ? (BUDGET + 1u) : ((hi << 16u) | (lo & 0xFFFFu));
+    if (w_sum > BUDGET) {
+        w_sum = BUDGET + 1u;
     }
+    uint w_max = WaveActiveMax(local_max);
+    uint w_mesh_max = WaveActiveMax(local_mesh_max);
+    uint w_mesh_sum = WaveActiveSum(local_mesh_sum);
+    uint lane_count = WaveGetLaneCount();
+    uint wave_count = 256u / lane_count;
+    uint wave_id = gi / lane_count;
+    if (WaveIsFirstLane()) {
+        sum_costs[wave_id] = w_sum;
+        max_cost[wave_id] = w_max;
+        mesh_max[wave_id] = w_mesh_max;
+        mesh_sum[wave_id] = w_mesh_sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (gi == 0u) {
-        uint total = sum_costs[0];
+        uint total = 0u;
+        uint biggest_all = 0u;
+        uint m_max = 0u;
+        uint m_sum = 0u;
+        for (uint w = 0u; w < wave_count; w++) {
+            total = add_sat_budget(total, sum_costs[w]);
+            biggest_all = max(biggest_all, max_cost[w]);
+            m_max = max(m_max, mesh_max[w]);
+            m_sum += mesh_sum[w];
+        }
         uint all_ok = 0u;
         if (total == 0u) {
             all_ok = 1u;
@@ -152,10 +166,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 budget.InterlockedCompareExchange(0, before, before + total, prev);
                 if (prev == before) {
                     all_ok = 1u;
-                    uint biggest = max_cost[0];
-                    if (biggest >= (1u << 22)) {
+                    if (biggest_all >= (1u << 22)) {
                         uint told;
-                        budget.InterlockedMax(16, biggest, told);
+                        budget.InterlockedMax(16, biggest_all, told);
                     }
                 } else {
                     before = prev;
@@ -201,10 +214,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
         fast_all_fit = all_ok;
-        if (mesh_sum[0] > 0u) {
+        if (m_sum > 0u) {
             uint was;
-            budget.InterlockedMax(4, mesh_max[0], was);
-            budget.InterlockedAdd(8, mesh_sum[0], was);
+            budget.InterlockedMax(4, m_max, was);
+            budget.InterlockedAdd(8, m_sum, was);
         }
     }
     GroupMemoryBarrierWithGroupSync();

@@ -21,7 +21,7 @@ pub fn writing(at: usize, len: usize) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize, u32);
+pub struct KernelWrite(usize, usize, u64);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -181,7 +181,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
-    let mut mask = 0u32;
+    let mut mask = 0u64;
     for &(at, n) in &ranges {
         mask |= shards_in(at / BLOCK, (at + n).div_ceil(BLOCK));
     }
@@ -211,17 +211,17 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut mask = shards_in(first, last);
     for &other in &others {
-        mask |= 1u32 << guard_shard(other / BLOCK);
+        mask |= 1u64 << guard_shard(other / BLOCK);
     }
     loop {
         let mut set = GuardSet::lock(mask);
         // Pre-verify all alias shards of `[first, last)` and `others` are locked
         // before clearing `clean` or making anything writable.
-        let mut extra = 0u32;
+        let mut extra = 0u64;
         set.for_stripes_mut(first, last, |a, b, g| {
             for block in g.aliased.range(a..b) {
                 for alias in crate::views::pages_of(block * BLOCK) {
-                    let bit = 1u32 << guard_shard(alias / BLOCK);
+                    let bit = 1u64 << guard_shard(alias / BLOCK);
                     if mask & bit == 0 {
                         extra |= bit;
                     }
@@ -232,7 +232,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
             let ob = other / BLOCK;
             if set.shard(guard_shard(ob)).aliased.contains(ob) {
                 for alias in crate::views::pages_of(ob * BLOCK) {
-                    let bit = 1u32 << guard_shard(alias / BLOCK);
+                    let bit = 1u64 << guard_shard(alias / BLOCK);
                     if mask & bit == 0 {
                         extra |= bit;
                     }
@@ -257,7 +257,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
             if in_changing {
                 let ob = other / BLOCK;
                 let s = guard_shard(ob);
-                touched_mask |= 1u32 << s;
+                touched_mask |= 1u64 << s;
                 set.shard_mut(s).changing.push((ob, ob + 1));
             }
         }
@@ -306,7 +306,7 @@ pub(super) static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 thread_local! {
     /// This thread holds [`Remapping`]; and bitmask of shards where it put
     /// blocks in [`Guards::changing`].
-    static CHANGING: std::cell::Cell<(bool, u32)> = const { std::cell::Cell::new((false, 0)) };
+    static CHANGING: std::cell::Cell<(bool, u64)> = const { std::cell::Cell::new((false, 0)) };
 }
 
 /// For [`again_after_change`]: to be asked before what may fail.
@@ -505,7 +505,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     let (in_changing, mut touched_mask) = CHANGING.get();
     set.for_stripes_mut(first, last, |a, b, g| {
         if in_changing && len != 0 {
-            touched_mask |= 1u32 << guard_shard(a);
+            touched_mask |= 1u64 << guard_shard(a);
             match g.changing.last_mut() {
                 Some(before) if before.1 == a => before.1 = b,
                 _ => g.changing.push((a, b)),
@@ -576,7 +576,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
             return;
         }
     }
-    let mut set = GuardSet::lock(u32::MAX);
+    let mut set = GuardSet::lock(u64::MAX);
     if VIEW_BLOCKS.any(first, first + 1) || NON_WATCHED.any(first, first + 1) {
         let end = allocation_end(at, at).div_ceil(BLOCK).max(first + 1);
         VIEW_BLOCKS.clear_range(first, end);

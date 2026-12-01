@@ -135,9 +135,11 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let light_on = light();
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1)
             || PLACEHOLDERS.any(first, first + 1)
+            || VIEW_BLOCKS.any(first, first + 1)
             || {
                 let g = guard_lock_timed(guard_shard(first));
                 g.protected.contains(first) || g.absent.contains(first)
@@ -149,12 +151,19 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let rest = rest();
     let mut all_written = Vec::new();
     let mut all_clean = true;
-    // Process `[first, last)` one 16 MiB shard stripe at a time so concurrent
+    // Process `[first, last)` one 4 MiB shard stripe at a time so concurrent
     // refresh, landing, heap-sync, and VEH threads run `VirtualProtect` in
     // parallel across independent shards without global lock contention.
     let mut cur = first;
     while cur < last {
         let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
+        // Lock-free skip for clean/held stripes: every block with its bit in
+        // `PUBLISHED` is guaranteed clean or a known placeholder hole (`held`),
+        // so `guard()` has no work to do on `[cur, to)`.
+        if light_on && PUBLISHED.all(cur, to) {
+            cur = to;
+            continue;
+        }
         let s = guard_shard(cur);
         let mut g = guard_lock_timed(s);
         if g.clean.all(cur, to) {
@@ -230,10 +239,10 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         drop(g);
         if !deferred_aliases.is_empty() {
-            let mut mask = 1u32 << s;
+            let mut mask = 1u64 << s;
             for (_, others) in &deferred_aliases {
                 for &other in others {
-                    mask |= 1u32 << guard_shard(other / BLOCK);
+                    mask |= 1u64 << guard_shard(other / BLOCK);
                 }
             }
             let mut set = GuardSet::lock_timed(mask);
@@ -497,7 +506,7 @@ pub(super) fn uncommitted_end(block: usize) -> usize {
 /// aliased view lies in a shard not locked in `set`, returns `Err(extra_mask)`
 /// without mutating anything so the caller can re-lock the union in ascending
 /// shard order.
-pub(super) fn try_open_in_set(set: &mut GuardSet, start: usize, end: usize) -> Result<usize, u32> {
+pub(super) fn try_open_in_set(set: &mut GuardSet, start: usize, end: usize) -> Result<usize, u64> {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return Ok(0);
@@ -512,11 +521,11 @@ pub(super) fn try_open_in_set(set: &mut GuardSet, start: usize, end: usize) -> R
     });
     let mut alias_targets: Vec<(usize, Vec<usize>)> = Vec::new();
     if !aliased.is_empty() {
-        let mut extra = 0u32;
+        let mut extra = 0u64;
         for block in aliased {
             let others: Vec<usize> = crate::views::pages_of(block * BLOCK).into_iter().map(|o| o / BLOCK).collect();
             for &other in &others {
-                let bit = 1u32 << guard_shard(other);
+                let bit = 1u64 << guard_shard(other);
                 if set.mask() & bit == 0 {
                     extra |= bit;
                 }
@@ -598,7 +607,7 @@ pub(super) fn open_fault_block(at: usize) -> bool {
             return true;
         }
     }
-    let mut mask = 1u32 << s;
+    let mut mask = 1u64 << s;
     loop {
         let mut set = GuardSet::lock(mask);
         match try_open_in_set(&mut set, at, at + 1) {

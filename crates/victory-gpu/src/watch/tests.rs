@@ -1683,7 +1683,7 @@ mod many_askers_tests {
     }
 
     /// `shards_in` maps arbitrary block ranges (including wrap-around past
-    /// shard 31 and spans >= 32 stripes) to exact 32-bit shard masks, and
+    /// shard 63 and spans >= 64 stripes) to exact 64-bit shard masks, and
     /// concurrent threads guarding/faulting independent views across stripes
     /// never deadlock or lose writes.
     #[test]
@@ -1692,11 +1692,11 @@ mod many_askers_tests {
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
         let stripe = 1usize << STRIPE_SHIFT;
         assert_eq!(shards_in(5, 5), 0);
-        assert_eq!(shards_in(0, stripe), 1u32 << 0);
-        assert_eq!(shards_in(stripe - 1, stripe + 1), (1u32 << 0) | (1u32 << 1));
-        assert_eq!(shards_in(31 * stripe, 33 * stripe), (1u32 << 31) | (1u32 << 0));
-        assert_eq!(shards_in(0, 32 * stripe), u32::MAX);
-        assert_eq!(shards_in(7, 40 * stripe), u32::MAX);
+        assert_eq!(shards_in(0, stripe), 1u64 << 0);
+        assert_eq!(shards_in(stripe - 1, stripe + 1), (1u64 << 0) | (1u64 << 1));
+        assert_eq!(shards_in(63 * stripe, 65 * stripe), (1u64 << 63) | (1u64 << 0));
+        assert_eq!(shards_in(0, 64 * stripe), u64::MAX);
+        assert_eq!(shards_in(7, 72 * stripe), u64::MAX);
 
         // Concurrent guard + VEH write fault across 4 independent sections.
         let mut views = Vec::new();

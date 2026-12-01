@@ -732,6 +732,10 @@ pub(crate) fn constant_slots(
     if slots.is_empty() {
         return;
     }
+    let Some(host_dev) = crate::host::host() else {
+        return;
+    };
+    let (stage0, stage1) = host::staged_view_slots();
     let mut retired = Vec::new();
     {
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -751,7 +755,7 @@ pub(crate) fn constant_slots(
                     host
                 }
             };
-            host.constant_at_batched(index, buffer, buffer_gpu, gpu, size, &mut retired);
+            host.constant_at_prepared(host_dev, stage0, stage1, index, buffer, buffer_gpu, gpu, size, &mut retired);
         }
     }
     crate::host::retire_resources(retired);

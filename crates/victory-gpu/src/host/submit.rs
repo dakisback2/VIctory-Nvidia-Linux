@@ -224,9 +224,8 @@ impl Host {
     }
 
     pub(super) fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        // The system's compiler, else DXC: Wine's refuses the compare's
-        // `Load4`, and without it every frame snapshots the title's memory.
-        let code = compile(CARD_COMPARE, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+        // The system's compiler, else DXC: SM 6.0 wave intrinsics compile via DXC.
+        let code = compile(CARD_COMPARE, windows::core::s!("main"), windows::core::s!("cs_6_0"))?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
@@ -258,6 +257,7 @@ impl Host {
                 fetched: None,
                 taken: 0,
                 out: 0,
+                piece_lists: Vec::new(),
             })
         }
     }
@@ -311,6 +311,56 @@ impl Host {
             }
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
+        // Pre-compute joined piece runs for each dirty shadow so multi-run
+        // buffers are packed into one indirect piece-list dispatch instead of
+        // dozens of tiny per-run dispatches.
+        let mut sync_plan: Vec<(usize, Vec<crate::shadow::CardSpan>, u32)> = Vec::new();
+        let mut sync_list_u32s: usize = 0;
+        for (di, (shadow, ranges)) in dirty.iter().enumerate() {
+            if shadow.card_sides().is_none_or(|(_, before, _)| before.is_none()) {
+                continue;
+            }
+            let joins = rehash_runs() || send::own();
+            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                vec![shadow.card_run(0, usize::MAX)]
+            } else {
+                let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+                for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                    match runs.last_mut() {
+                        Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                        _ => runs.push(run),
+                    }
+                }
+                runs
+            };
+            let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+            let total_pieces: u32 = runs.iter().map(|r| r.pieces).sum();
+            if total_pieces == 0 {
+                continue;
+            }
+            if runs.len() >= 2 {
+                sync_list_u32s += total_pieces as usize;
+            }
+            sync_plan.push((di, runs, total_pieces));
+        }
+        // Estimate upload room for both `sync` re-hash indices (`4B` each) and
+        // `check` compare pairs (`8B` each) in one pooled upload buffer.
+        let mut piece_list: Option<(ID3D12Resource, usize, u64)> = None;
+        let mut piece_list_off: usize = 0;
+        let acquire_piece_list = |work: &mut CardWork, need: u64| -> Option<(ID3D12Resource, usize, u64)> {
+            if let Some(pos) = work.piece_lists.iter().position(|b| b.2 >= need) {
+                return Some(work.piece_lists.swap_remove(pos));
+            }
+            let alloc = need.max(256 << 10).next_power_of_two();
+            let (buf, ptr) = self.upload_buffer(alloc)?;
+            name(&buf, || "card compare piece list".into());
+            Some((buf, ptr as usize, alloc))
+        };
+        if sync_list_u32s > 0 {
+            // Reserve room for sync indices plus typical check pairs in one buffer.
+            let need = ((sync_list_u32s * 4) as u64 + (64 << 10)).next_multiple_of(16);
+            piece_list = acquire_piece_list(work, need);
+        }
         // The bytes as they are now, whatever later submissions put there.
         let own = if send::own() { send::take(self, &dirty) } else { None };
         if !dirty.is_empty() {
@@ -363,39 +413,43 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for (shadow, ranges) in &dirty {
+                    let list_gpu = piece_list.as_ref().map(|(b, _, _)| b.GetGPUVirtualAddress());
+                    if let Some(gpu) = list_gpu {
+                        list.SetComputeRootShaderResourceView(4, gpu);
+                    }
+                    for (di, runs, total_pieces) in &sync_plan {
+                        let shadow = &dirty[*di].0;
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
                         };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                        let buf_gpu = shadow.buffer.GetGPUVirtualAddress();
+                        list.SetComputeRootShaderResourceView(1, buf_gpu);
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
+                        if list_gpu.is_none() {
+                            list.SetComputeRootShaderResourceView(4, buf_gpu);
+                        }
+                        CARD_PASSES[1].fetch_add(u64::from(*total_pieces), Ordering::Relaxed);
+                        let need_bytes = *total_pieces as usize * 4;
+                        if runs.len() >= 2
+                            && let Some((_, ptr, cap)) = &piece_list
+                            && (piece_list_off + need_bytes) as u64 <= *cap
+                        {
+                            let byte_off = piece_list_off;
+                            let mut dst = (*ptr + byte_off) as *mut u32;
+                            for run in runs {
+                                for p in 0..run.pieces {
+                                    dst.write(run.first + p);
+                                    dst = dst.add(1);
                                 }
                             }
-                            runs
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                            piece_list_off += need_bytes;
+                            CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
+                            card_pass_list(list, byte_off as u32, runs[0].skew, size as u32, *total_pieces, 0);
+                        } else {
+                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            for run in runs {
+                                card_pass(list, run, size as u32, 0, 0);
+                            }
                         }
                     }
                     list.Close()?;
@@ -416,6 +470,7 @@ impl Host {
             lists: used,
             sent_as,
             sends: own.map(send::Own::memory),
+            piece_list: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -449,6 +504,41 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
+            // Group compared spans per shadow into disjoint-piece batches so
+            // multiple spans of one buffer run in a single GPU dispatch without
+            // two workgroups ever racing on the same `hashes[piece]`.
+            let mut check_batches: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut check_pair_count: usize = 0;
+            let mut i = 0;
+            while i < plan.ranges.len() {
+                if !plan.ranges[i].compared {
+                    i += 1;
+                    continue;
+                }
+                let shadow_ptr = Arc::as_ptr(&plan.ranges[i].shadow) as usize;
+                let mut group = vec![i];
+                let mut prev_end = plan.ranges[i].span.first + plan.ranges[i].span.pieces;
+                let mut j = i + 1;
+                while j < plan.ranges.len()
+                    && plan.ranges[j].compared
+                    && Arc::as_ptr(&plan.ranges[j].shadow) as usize == shadow_ptr
+                    && plan.ranges[j].span.first >= prev_end
+                {
+                    prev_end = plan.ranges[j].span.first + plan.ranges[j].span.pieces;
+                    group.push(j);
+                    j += 1;
+                }
+                if group.len() >= 2 {
+                    check_pair_count += group.iter().map(|&idx| plan.ranges[idx].span.pieces as usize).sum::<usize>();
+                }
+                check_batches.push((i, group));
+                i = j;
+            }
+            let check_aligned_off = piece_list_off.next_multiple_of(8);
+            let check_need = check_pair_count * 8;
+            if check_need > 0 && piece_list.is_none() {
+                piece_list = acquire_piece_list(work, check_need as u64);
+            }
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -460,27 +550,77 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // Per-resource UAV barriers for only the compared buffers so
+                    // unrelated graphics/RT pipelines aren't globally stalled.
+                    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(check_batches.len());
+                    let mut seen_bufs: Vec<*mut std::ffi::c_void> = Vec::with_capacity(check_batches.len());
+                    for &(first_idx, _) in &check_batches {
+                        let buf = &plan.ranges[first_idx].shadow.buffer;
+                        let raw = buf.as_raw();
+                        if !seen_bufs.contains(&raw) {
+                            seen_bufs.push(raw);
+                            uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        // SAFETY: borrowed pointer; `plan.ranges` keeps `buf` alive and the barrier never releases it.
+                                        pResource: std::mem::transmute_copy(buf),
+                                    }),
+                                },
+                            });
+                        }
+                    }
+                    if !uav_barriers.is_empty() {
+                        list.ResourceBarrier(&uav_barriers);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                    let list_gpu = piece_list.as_ref().map(|(b, _, _)| b.GetGPUVirtualAddress());
+                    if let Some(gpu) = list_gpu {
+                        list.SetComputeRootShaderResourceView(4, gpu);
+                    }
+                    let mode = if flown { 2 } else { 1 };
+                    let mut cur_off = check_aligned_off;
+                    for (first_idx, group) in &check_batches {
+                        let first_r = &plan.ranges[*first_idx];
+                        let (Some((_, Some(before), _)), size) =
+                            (first_r.shadow.card_sides(), first_r.shadow.card_hash_size())
+                        else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                        let buf_gpu = first_r.shadow.buffer.GetGPUVirtualAddress();
+                        list.SetComputeRootShaderResourceView(1, buf_gpu);
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        card_pass(list, &r.span, size as u32, r.at, if flown { 2 } else { 1 });
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        if list_gpu.is_none() {
+                            list.SetComputeRootShaderResourceView(4, buf_gpu);
+                        }
+                        let total_pieces: u32 = group.iter().map(|&idx| plan.ranges[idx].span.pieces).sum();
+                        let need_bytes = total_pieces as usize * 8;
+                        if group.len() >= 2
+                            && let Some((_, ptr, cap)) = &piece_list
+                            && (cur_off + need_bytes) as u64 <= *cap
+                        {
+                            let byte_off = cur_off;
+                            let mut dst = (*ptr + byte_off) as *mut [u32; 2];
+                            for &idx in group {
+                                let r = &plan.ranges[idx];
+                                for p in 0..r.span.pieces {
+                                    dst.write([r.span.first + p, (r.at + p) * 4]);
+                                    dst = dst.add(1);
+                                }
+                            }
+                            cur_off += need_bytes;
+                            card_pass_list(list, byte_off as u32, first_r.span.skew, size as u32, total_pieces, mode);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            for &idx in group {
+                                let r = &plan.ranges[idx];
+                                card_pass(list, &r.span, size as u32, r.at, mode);
+                                CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                     list.Close()?;
                     list.cast()
@@ -492,6 +632,7 @@ impl Host {
             }
             plan.lists.push((true, check));
         }
+        plan.piece_list = piece_list;
         work.out += 1;
         Some(plan)
     }
@@ -515,19 +656,30 @@ impl Host {
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(work) = work.as_mut() else {
-            return;
-        };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        let mut dropped_list = None;
+        {
+            let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(work) = guard.as_mut() else {
+                return;
+            };
+            for (check, list) in plan.lists {
+                if check { work.check.push(list) } else { work.sync.push(list) }
+            }
+            if let Some(list) = plan.piece_list {
+                if work.piece_lists.len() < 16 {
+                    work.piece_lists.push(list);
+                } else {
+                    dropped_list = Some(list);
+                }
+            }
+            work.out = work.out.saturating_sub(1);
+            // With the relay other plans may be on the card, their results
+            // not read yet: the area starts again only when none is out.
+            if !relay() || work.out == 0 {
+                work.taken = 0;
+            }
         }
-        work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !relay() || work.out == 0 {
-            work.taken = 0;
-        }
+        drop(dropped_list);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].

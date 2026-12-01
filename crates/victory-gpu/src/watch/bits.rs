@@ -452,9 +452,9 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// Number of striped guard shards covering the address space.
-pub(super) const GUARD_SHARDS: usize = 32;
-/// 256 blocks × 64 KiB = 16 MiB per contiguous stripe.
-pub(super) const STRIPE_SHIFT: usize = 8;
+pub(super) const GUARD_SHARDS: usize = 64;
+/// 64 blocks × 64 KiB = 4 MiB per contiguous stripe (one bitmap word per stripe).
+pub(super) const STRIPE_SHIFT: usize = 6;
 
 /// Which guard shard owns `block`.
 #[inline]
@@ -462,9 +462,9 @@ pub(super) const fn guard_shard(block: usize) -> usize {
     (block >> STRIPE_SHIFT) & (GUARD_SHARDS - 1)
 }
 
-/// 32-bit bitmask of guard shards intersecting `[first, last)`.
+/// 64-bit bitmask of guard shards intersecting `[first, last)`.
 #[inline]
-pub(super) fn shards_in(first: usize, last: usize) -> u32 {
+pub(super) fn shards_in(first: usize, last: usize) -> u64 {
     if first >= last {
         return 0;
     }
@@ -472,10 +472,10 @@ pub(super) fn shards_in(first: usize, last: usize) -> u32 {
     let last_stripe = (last - 1) >> STRIPE_SHIFT;
     let count = last_stripe - first_stripe + 1;
     if count >= GUARD_SHARDS {
-        return u32::MAX;
+        return u64::MAX;
     }
     let start_bit = (first_stripe & (GUARD_SHARDS - 1)) as u32;
-    let bits = (1u32 << count) - 1;
+    let bits = (1u64 << count) - 1;
     bits.rotate_left(start_bit)
 }
 
@@ -782,12 +782,12 @@ pub(super) fn guards_for(block: usize) -> std::sync::MutexGuard<'static, Guards>
 /// A set of guard shards locked strictly in ascending shard-index order
 /// (`0..GUARD_SHARDS`) so cross-shard operations are deadlock-free.
 pub(super) struct GuardSet {
-    mask: u32,
+    mask: u64,
     guards: [Option<std::sync::MutexGuard<'static, Guards>>; GUARD_SHARDS],
 }
 
 impl GuardSet {
-    pub(super) fn lock(mask: u32) -> Self {
+    pub(super) fn lock(mask: u64) -> Self {
         let mut guards = [const { None }; GUARD_SHARDS];
         let mut m = mask;
         while m != 0 {
@@ -798,7 +798,7 @@ impl GuardSet {
         GuardSet { mask, guards }
     }
 
-    pub(super) fn lock_timed(mask: u32) -> Self {
+    pub(super) fn lock_timed(mask: u64) -> Self {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let set = Self::lock(mask);
@@ -808,7 +808,7 @@ impl GuardSet {
     }
 
     #[inline]
-    pub(super) fn mask(&self) -> u32 {
+    pub(super) fn mask(&self) -> u64 {
         self.mask
     }
 

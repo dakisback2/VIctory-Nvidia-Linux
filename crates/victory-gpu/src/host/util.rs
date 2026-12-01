@@ -1166,6 +1166,9 @@ pub(super) struct CardWork {
     pub(super) taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     pub(super) out: u32,
+    /// Pooled upload buffers holding indirect piece lists (`uint` or `uint2`)
+    /// for batched `CARD_COMPARE` dispatches (`(buffer, mapping, byte_len)`).
+    pub(super) piece_lists: Vec<(ID3D12Resource, usize, u64)>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -1183,28 +1186,51 @@ pub(super) static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 ///
 /// 256 threads walk a 64 KiB piece side by side with two independent hash
 /// accumulators (16 x uint4 per thread, coalesced across 8 warps), then combine
-/// their partial hashes in an 8-step parallel tree reduction.
+/// their partial hashes using SM 6.0 wave intrinsics (1 barrier on wave32 GPUs,
+/// with an algebraically identical fallback for non-wave32 devices).
+///
+/// Mode bit 2 (`compare & 4`) selects indirect piece-list dispatch via `t1`:
+/// when `(compare & 3) == 0`, `piece_list` holds `uint piece` at `first + id.x * 4`;
+/// when `(compare & 3) != 0`, `piece_list` holds `uint2(piece, out_off_bytes)` at
+/// `first + id.x * 8`, allowing all disjoint dirty/declared pieces of a buffer to
+/// run in one GPU dispatch.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1), SRV(t1)"
 cbuffer Span : register(b0) {
-    uint first;    // the first piece
+    uint first;    // contiguous: first piece; indirect (compare & 4): byte offset into piece_list
     uint skew;     // where the copy starts in its piece 0
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
     uint pieces;
-    uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint out_at;   // contiguous: first piece's byte offset in `differs`
+    uint compare;  // bits 0..1: 0=store, 1=compare, 2=compare+store; bit 2 (4): indirect piece_list
 };
 ByteAddressBuffer now : register(t0);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
+ByteAddressBuffer piece_list : register(t1);
 groupshared uint4 parts[256];
 static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
 [RootSignature(RS)]
 [numthreads(256, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
-    uint piece = first + id.x;
+    uint mode = compare & 3u;
+    uint piece;
+    uint out_off;
+    if ((compare & 4u) != 0u) {
+        if (mode == 0u) {
+            piece = piece_list.Load(first + id.x * 4u);
+            out_off = 0u;
+        } else {
+            uint2 entry = piece_list.Load2(first + id.x * 8u);
+            piece = entry.x;
+            out_off = entry.y;
+        }
+    } else {
+        piece = first + id.x;
+        out_off = out_at + id.x * 4u;
+    }
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
@@ -1249,27 +1275,69 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     uint4 h = (h0 ^ h1) * MUL;
     h = h.yzwx ^ (h >> 15);
-    parts[thread] = h;
-    GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint s = 128u; s > 1u; s >>= 1u) {
-        if (thread < s) {
-            h = (h ^ parts[thread + s]) * MUL;
-            h = h.yzwx ^ (h >> 15);
+    if (WaveGetLaneCount() == 32u) {
+        uint lane = WaveGetLaneIndex();
+        uint warp = thread >> 5u;
+        [unroll]
+        for (uint s = 16u; s >= 1u; s >>= 1u) {
+            uint4 other = WaveReadLaneAt(h, lane ^ s);
+            if (lane < s) {
+                h = (h ^ other) * MUL;
+                h = h.yzwx ^ (h >> 15);
+            }
+        }
+        if (lane == 0u) {
+            parts[warp] = h;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (thread < 32u) {
+            h = thread < 8u ? parts[thread] : uint4(0u, 0u, 0u, 0u);
+            [unroll]
+            for (uint s = 4u; s >= 1u; s >>= 1u) {
+                uint4 other = WaveReadLaneAt(h, thread ^ s);
+                if (thread < s) {
+                    h = (h ^ other) * MUL;
+                    h = h.yzwx ^ (h >> 15);
+                }
+            }
+        }
+    } else {
+        parts[thread] = h;
+        GroupMemoryBarrierWithGroupSync();
+        uint base = thread & ~31u;
+        uint lane = thread & 31u;
+        [unroll]
+        for (uint s = 16u; s >= 1u; s >>= 1u) {
+            if (lane < s) {
+                h = (h ^ parts[base + lane + s]) * MUL;
+                h = h.yzwx ^ (h >> 15);
+                parts[base + lane] = h;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (thread < 8u) {
+            h = parts[thread * 32u];
             parts[thread] = h;
         }
         GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint s = 4u; s >= 1u; s >>= 1u) {
+            if (thread < s) {
+                h = (h ^ parts[thread + s]) * MUL;
+                h = h.yzwx ^ (h >> 15);
+                parts[thread] = h;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
     if (thread != 0u) return;
-    h = (h ^ parts[1]) * MUL;
-    h = h.yzwx ^ (h >> 15);
-    if (compare != 0u) {
+    if (mode != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
+        differs.Store(out_off, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
+        if (mode == 2u) hashes.Store4(piece * 16u, h);
     } else {
         hashes.Store4(piece * 16u, h);
     }
@@ -1319,14 +1387,26 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
         }
         *part = step(h0, h1);
     }
-    let mut s = 128usize;
+    let mut warps = [[0u32; 4]; 8];
+    for (w, warp_out) in warps.iter_mut().enumerate() {
+        let base = w * 32;
+        let mut s = 16usize;
+        while s >= 1 {
+            for i in 0..s {
+                parts[base + i] = step(parts[base + i], parts[base + i + s]);
+            }
+            s >>= 1;
+        }
+        *warp_out = parts[base];
+    }
+    let mut s = 4usize;
     while s >= 1 {
         for i in 0..s {
-            parts[i] = step(parts[i], parts[i + s]);
+            warps[i] = step(warps[i], warps[i + s]);
         }
         s >>= 1;
     }
-    let h = parts[0];
+    let h = warps[0];
     let folded = h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7);
     folded & 0x7FFF_FFFF
 }
@@ -1344,6 +1424,37 @@ pub(super) unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::s
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
         let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        // SAFETY: the caller's.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.Dispatch(n, 1, 1);
+        }
+        done += n;
+    }
+}
+
+/// Batched indirect pass of [`CARD_COMPARE`] over `pieces` entries stored in
+/// `piece_list` (`t1`) starting at byte offset `list_off`: `4` bytes per entry
+/// for `mode == 0` (re-hash) or `8` bytes per entry for `mode` in `1..=2`
+/// (compare).
+///
+/// # Safety
+/// The list is open with the compare's root signature, pipeline, buffers, and
+/// `t1` (`piece_list`) bound, and all `pieces` entries lie inside `piece_list`.
+pub(super) unsafe fn card_pass_list(
+    list: &ID3D12GraphicsCommandList,
+    list_off: u32,
+    skew: u32,
+    size: u32,
+    pieces: u32,
+    mode: u32,
+) {
+    pub(super) const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    let stride = if mode & 3 == 0 { 4u32 } else { 8u32 };
+    let mut done = 0;
+    while done < pieces {
+        let n = (pieces - done).min(MOST);
+        let constants = [list_off + done * stride, skew, size, n, 0, mode | 4];
         // SAFETY: the caller's.
         unsafe {
             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
@@ -1412,6 +1523,9 @@ pub(super) struct CardPlan {
     pub(super) sent_as: u64,
     /// With [`send`]: the memory its sends come from.
     pub(super) sends: Option<send::Memory>,
+    /// Upload buffer holding indirect piece lists for batched `CARD_COMPARE`
+    /// dispatches, returned to `CardWork::piece_lists` on `card_done`.
+    pub(super) piece_list: Option<(ID3D12Resource, usize, u64)>,
 }
 
 /// One piece of submission-time work, in recorded order.

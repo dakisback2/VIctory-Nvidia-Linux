@@ -313,8 +313,10 @@ fn rest() -> u32 {
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_indirect_vendor(device)), rest());
-    // The system's compiler, else DXC (Wine's compiler refuses the clamp).
-    let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))
+    // SM 6.0 wave intrinsics (used by `batch::SOURCE`) compile via DXC; legacy
+    // single-record `SOURCE` stays `cs_5_1`.
+    let target = if source.contains("Wave") { s!("cs_6_0") } else { s!("cs_5_1") };
+    let code = crate::host::compile(source, s!("main"), target)
         .inspect_err(|e| tracing::warn!(error = %e, "argument clamp did not compile"))?;
     // SAFETY: our own bytes; the root signature is inside the shader.
     unsafe {
@@ -811,8 +813,9 @@ void main() {
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
         // As every shader of ours: DXC where the system's compiler cannot be
-        // trusted (Wine).
-        let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))?;
+        // trusted (Wine) or SM 6.0 wave intrinsics are used.
+        let target = if source.contains("Wave") { s!("cs_6_0") } else { s!("cs_5_1") };
+        let code = crate::host::compile(source, s!("main"), target)?;
         // SAFETY: our own bytes; the root signature is inside the shader.
         unsafe {
             let bytes = code.as_slice();
@@ -868,6 +871,7 @@ void main() {
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootShaderResourceView(4, now_gpu);
                 warp.list.Dispatch(PIECES, 1, 1);
             }
             warp.submit_and_wait();
@@ -908,6 +912,99 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// Indirect piece-list mode (`compare & 4`) in `CARD_COMPARE` hashes and
+    /// compares disjoint piece sets in one dispatch, matching contiguous mode
+    /// and `piece_hash()` bit-for-bit.
+    #[test]
+    fn warp_card_compare_indirect_piece_list_matches_contiguous() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 5;
+        let size = PIECE * PIECES as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_plist, plist_ptr, plist_gpu) = warp.shared_buffer(256);
+        let content: Vec<u8> = (0..size).map(|i| (i * 19 + i / 131 + 7) as u8).collect();
+        // SAFETY: mappings hold `size` and 256 bytes respectively.
+        unsafe {
+            std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size);
+            // Re-hash disjoint pieces [0, 2, 4] via indirect list at byte offset 0.
+            let list_u32 = plist_ptr.cast::<u32>();
+            list_u32.add(0).write_volatile(0);
+            list_u32.add(1).write_volatile(2);
+            list_u32.add(2).write_volatile(4);
+            // Compare pairs for [0, 2, 4] writing to out slots [0, 2, 4] at byte offset 16.
+            let pairs = plist_ptr.add(16).cast::<[u32; 2]>();
+            pairs.add(0).write_volatile([0, 0]);
+            pairs.add(1).write_volatile([2, 2 * 4]);
+            pairs.add(2).write_volatile([4, 4 * 4]);
+            for p in 0..PIECES as usize {
+                differs_ptr.cast::<u32>().add(p).write_volatile(0xDEAD);
+            }
+            warp.list.SetComputeRootSignature(&compare.root);
+            warp.list.SetPipelineState(&compare.pso);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+            warp.list.SetComputeRootShaderResourceView(4, plist_gpu);
+            // Indirect re-hash (mode 0 | 4 = 4) over [0, 2, 4].
+            let c_hash = [0u32, 0, size as u32, 3, 0, 4];
+            warp.list.SetComputeRoot32BitConstants(0, 6, c_hash.as_ptr().cast(), 0);
+            warp.list.Dispatch(3, 1, 1);
+        }
+        warp.submit_and_wait();
+        // Flip a byte in piece 2 only; compare [0, 2, 4] with mode 2 | 4 = 6.
+        // SAFETY: inside `now` mapping.
+        unsafe {
+            now_ptr.add(2 * PIECE + 517).write_volatile(content[2 * PIECE + 517] ^ 0x55);
+            warp.list.SetComputeRootSignature(&compare.root);
+            warp.list.SetPipelineState(&compare.pso);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+            warp.list.SetComputeRootShaderResourceView(4, plist_gpu);
+            let c_cmp = [16u32, 0, size as u32, 3, 0, 6];
+            warp.list.SetComputeRoot32BitConstants(0, 6, c_cmp.as_ptr().cast(), 0);
+            warp.list.Dispatch(3, 1, 1);
+        }
+        warp.submit_and_wait();
+        // SAFETY: mappings are live and GPU work completed.
+        unsafe {
+            let d0 = differs_ptr.cast::<u32>().add(0).read_volatile();
+            let d1 = differs_ptr.cast::<u32>().add(1).read_volatile();
+            let d2 = differs_ptr.cast::<u32>().add(2).read_volatile();
+            let d3 = differs_ptr.cast::<u32>().add(3).read_volatile();
+            let d4 = differs_ptr.cast::<u32>().add(4).read_volatile();
+            assert_eq!(d1, 0xDEAD, "untouched slot 1");
+            assert_eq!(d3, 0xDEAD, "untouched slot 3");
+            assert_eq!([d0 & 1, d2 & 1, d4 & 1], [0, 1, 0]);
+            for (slot, piece) in [(d0, 0usize), (d2, 2), (d4, 4)] {
+                let bytes = std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE);
+                assert_eq!(slot >> 1, crate::host::piece_hash(bytes), "piece {piece}");
+            }
+            // Second compare with mode 6 sees piece 2 stored and flags all 0.
+            warp.list.SetComputeRootSignature(&compare.root);
+            warp.list.SetPipelineState(&compare.pso);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+            warp.list.SetComputeRootShaderResourceView(4, plist_gpu);
+            let c_cmp = [16u32, 0, size as u32, 3, 0, 6];
+            warp.list.SetComputeRoot32BitConstants(0, 6, c_cmp.as_ptr().cast(), 0);
+            warp.list.Dispatch(3, 1, 1);
+        }
+        warp.submit_and_wait();
+        // SAFETY: as above.
+        unsafe {
+            let flags = [0usize, 2, 4].map(|i| differs_ptr.cast::<u32>().add(i).read_volatile() & 1);
+            assert_eq!(flags, [0, 0, 0]);
+        }
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another
@@ -936,6 +1033,7 @@ void main() {
                     gpu.list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootShaderResourceView(4, now.GetGPUVirtualAddress());
                     for _ in 0..rounds {
                         for pass in 0..passes {
                             let first = if pieces * passes < 4096 { pass * pieces } else { 0 };

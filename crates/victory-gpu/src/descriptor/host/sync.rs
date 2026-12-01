@@ -267,22 +267,49 @@ impl HostHeap {
         size: u32,
         retired: &mut Vec<ID3D12Resource>,
     ) {
+        let Some(host) = host() else { return };
+        let stage0 = staged(false, 0);
+        let stage1 = staged(false, 1);
+        self.constant_at_prepared(host, stage0, stage1, index, buffer, buffer_gpu, gpu, size, retired);
+    }
+
+    /// Pre-resolved inner helper for [`HostHeap::constant_at_batched`] and
+    /// `descriptor::constant_slots`: avoids repeated per-slot `host()` and
+    /// thread-local `staged()` lookups, and skips `buffer.clone()` when the
+    /// slot already keeps `buffer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn constant_at_prepared(
+        &self,
+        host: &crate::host::Host,
+        stage0: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        stage1: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        use windows::core::Interface;
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
-        let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
-        // SAFETY: a slot of our heap; the memory is the caller's.
+        let dst = self.cpu(index);
+        // SAFETY: a slot of our heap (or thread-local stage heap); the memory is the caller's.
         unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
+            match stage0 {
+                Some(s0) => {
+                    host.device.CreateConstantBufferView(Some(&desc), s0);
+                    host.device.CopyDescriptorsSimple(1, dst, s0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+                None => host.device.CreateConstantBufferView(Some(&desc), dst),
+            }
         };
-        self.put(index);
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
-        if let Some(twin) = twin {
+        if desc.SizeInBytes > 0 && (index as usize) < self.twins.len() {
             let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
@@ -297,19 +324,40 @@ impl HostHeap {
                     },
                 },
             };
+            let twin_dst = self.cpu(self.raw + index);
             // SAFETY: as above, and a slot of our heaps.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            unsafe {
+                match stage1 {
+                    Some(s1) => {
+                        host.device.CreateShaderResourceView(buffer, Some(&raw), s1);
+                        host.device.CopyDescriptorsSimple(1, twin_dst, s1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                    None => host.device.CreateShaderResourceView(buffer, Some(&raw), twin_dst),
+                }
+            };
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.clear_twin(index);
         }
-        self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
-        // it any more. Deduplicate identical COM pointers inside `retired`:
-        // keeping one reference alive until the submission finishes suffices.
-        if let Some(old) = self.swap_kept(index, holds.then(|| buffer.clone())) {
-            use windows::core::Interface;
-            let raw = old.as_raw();
-            if !retired.iter().any(|r| r.as_raw() == raw) {
-                retired.push(old);
+        // it any more. Check COM pointer equality before cloning `buffer` so
+        // repeated writes to the same slot skip atomic `AddRef`/`Release`.
+        if let Some(slot_mutex) = self.kept.get(index as usize) {
+            let target_raw = holds.then(|| buffer.as_raw());
+            let old = {
+                let mut slot = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().map(Interface::as_raw) == target_raw {
+                    None
+                } else {
+                    std::mem::replace(&mut *slot, holds.then(|| buffer.clone()))
+                }
+            };
+            if let Some(old) = old {
+                let raw = old.as_raw();
+                if !retired.iter().any(|r| r.as_raw() == raw) {
+                    retired.push(old);
+                }
             }
         }
     }
