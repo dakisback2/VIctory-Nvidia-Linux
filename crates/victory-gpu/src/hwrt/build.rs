@@ -156,14 +156,16 @@ impl HwRtManager {
         // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
         // SAFETY: open list.
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        list.note_uav_clean();
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
+        let mut pb_items: Vec<(u64, &[(u64, u32)])> = Vec::new();
         for r in wave.drain(..) {
             if !r.postbuild.is_empty() {
-                self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.postbuild);
+                pb_items.push((r.dest_as.gpu_va, r.postbuild));
             }
             if r.is_refit {
                 refits += 1;
@@ -172,6 +174,9 @@ impl HwRtManager {
             } else {
                 builds += 1;
             }
+        }
+        if !pb_items.is_empty() {
+            self.emit_postbuild_batch(list, list4, &pb_items);
         }
         if builds > 0 {
             STATS[0].fetch_add(builds, Ordering::Relaxed);
@@ -219,9 +224,13 @@ impl HwRtManager {
             ..Default::default()
         };
         // Ensure prior skinning/compute writes to VBs/IBs and prior BLAS builds
-        // are visible to this batch.
-        // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        // are visible to this batch (skip when no UAV writes occurred since the
+        // last UAV barrier on this list).
+        if list.is_uav_dirty() {
+            // SAFETY: open list.
+            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+            list.note_uav_clean();
+        }
 
         const ALLOW_UPDATE: i32 =
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
@@ -910,7 +919,10 @@ impl HwRtManager {
                 };
 
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
-                let params: [u32; 4] = [n, cap - 1, src_bias, 0];
+                // Only record `g_stats` atomics on periodic log frames (1 of 600).
+                let next_tlas = STATS[2].load(Ordering::Relaxed) + 1;
+                let record_stats = u32::from(next_tlas <= 5 || next_tlas.is_multiple_of(600));
+                let params: [u32; 4] = [n, cap - 1, src_bias, record_stats];
                 let inst_to_read = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -930,7 +942,10 @@ impl HwRtManager {
                 list.gpu_breadcrumb("hwrt_remap", "remap", [n, cap, src_bias]);
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
-                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                    if list.is_uav_dirty() {
+                        list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                        list.note_uav_clean();
+                    }
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
@@ -1014,8 +1029,9 @@ impl HwRtManager {
                 } else {
                     list4.ResourceBarrier(&[uav_barrier]);
                 }
+                list.note_uav_clean();
             }
-            self.emit_postbuild(list, &list4, dest_as.gpu_va, &b.postbuild);
+            self.emit_postbuild_batch(list, &list4, &[(dest_as.gpu_va, &b.postbuild)]);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if tlas_n <= 5 || tlas_n.is_multiple_of(600) {
@@ -1100,14 +1116,55 @@ impl HwRtManager {
         }
     }
 
-    pub(super) fn emit_postbuild(
+    /// Batches postbuild info queries across one or more acceleration structures
+    /// at disjoint 16-byte offsets inside `pool.postbuild` so an entire BLAS
+    /// wave pays only one `UAV -> COPY_SOURCE` and one `COPY_SOURCE -> UAV`
+    /// barrier instead of `2N` barriers.
+    pub(super) fn emit_postbuild_batch(
         &self,
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
-        as_gpu_va: u64,
-        descs: &[(u64, u32)],
+        items: &[(u64, &[(u64, u32)])],
     ) {
-        if descs.is_empty() {
+        struct Entry {
+            as_gpu_va: u64,
+            pc_type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE,
+            bytes: u64,
+            dest_va: u64,
+            #[cfg(feature = "diagnostics")]
+            info_type: u32,
+            sh: Arc<crate::shadow::Shadow>,
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        for &(as_gpu_va, descs) in items {
+            for &(dest_va, info_type) in descs {
+                if dest_va == 0 || info_type == 0x10 {
+                    continue;
+                }
+                let (pc_type, bytes) = match info_type {
+                    0 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE, 8u64),
+                    2 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION, 16u64),
+                    3 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE, 8u64),
+                    _ => continue,
+                };
+                let Some(sh) = crate::shadow::find(dest_va, bytes) else {
+                    continue;
+                };
+                sh.refresh(list, dest_va, bytes);
+                sh.gpu_writes(list, dest_va, bytes);
+                list.keep(&sh.buffer);
+                entries.push(Entry {
+                    as_gpu_va,
+                    pc_type,
+                    bytes,
+                    dest_va,
+                    #[cfg(feature = "diagnostics")]
+                    info_type,
+                    sh,
+                });
+            }
+        }
+        if entries.is_empty() {
             return;
         }
         let pb_buf = {
@@ -1115,63 +1172,56 @@ impl HwRtManager {
             list.keep(&pool.postbuild);
             pool.postbuild.clone()
         };
-        for &(dest_va, info_type) in descs {
-            if dest_va == 0 || info_type == 0x10 {
-                continue;
+        // SAFETY: live resource kept on `list`.
+        let pb_base = unsafe { pb_buf.GetGPUVirtualAddress() };
+        const SLOTS: usize = 65536 / 16;
+        let to_src = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: non-owning borrow inside `ManuallyDrop`; `pb_buf` outlives the barrier call.
+                    pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        let to_uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: non-owning borrow inside `ManuallyDrop`; `pb_buf` outlives the barrier call.
+                    pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                }),
+            },
+        };
+        for chunk in entries.chunks(SLOTS) {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("hwrt postbuild ({})", chunk.len()));
+            #[cfg(feature = "diagnostics")]
+            if let Some(first) = chunk.first() {
+                list.gpu_breadcrumb("hwrt_postbuild", "pb", [first.info_type, chunk.len() as u32, first.dest_va as u32]);
             }
-            let (pc_type, bytes) = match info_type {
-                0 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE, 8u64),
-                2 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION, 16u64),
-                3 => (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE, 8u64),
-                _ => continue,
-            };
-            let Some(sh) = crate::shadow::find(dest_va, bytes) else {
-                continue;
-            };
-            sh.refresh(list, dest_va, bytes);
-            sh.gpu_writes(list, dest_va, bytes);
-            list.keep(&sh.buffer);
-            let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                // SAFETY: live resource.
-                DestBuffer: unsafe { pb_buf.GetGPUVirtualAddress() },
-                InfoType: pc_type,
-            };
-            let to_src = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        // SAFETY: non-owning borrow inside `ManuallyDrop`; `pb_buf` outlives the barrier call.
-                        pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    }),
-                },
-            };
-            let to_uav = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        // SAFETY: non-owning borrow inside `ManuallyDrop`; `pb_buf` outlives the barrier call.
-                        pResource: unsafe { std::mem::transmute_copy(&pb_buf) },
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    }),
-                },
-            };
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| "hwrt postbuild".into());
-            #[cfg(feature = "diagnostics")]
-            list.gpu_breadcrumb("hwrt_postbuild", "pb", [info_type, bytes as u32, dest_va as u32]);
-            // SAFETY: open list, live buffers kept on list.
+            // SAFETY: open list, live buffers kept on list; disjoint 16-byte slots inside `pb_buf`.
             unsafe {
-                list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
-                list4.ResourceBarrier(&[to_src]);
-                list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes);
-                list4.ResourceBarrier(&[to_uav]);
+                for (slot, e) in chunk.iter().enumerate() {
+                    let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: pb_base + (slot as u64) * 16,
+                        InfoType: e.pc_type,
+                    };
+                    list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[e.as_gpu_va]);
+                }
+                list4.ResourceBarrier(std::slice::from_ref(&to_src));
+                for (slot, e) in chunk.iter().enumerate() {
+                    list4.CopyBufferRegion(&e.sh.buffer, e.sh.offset(e.dest_va), &pb_buf, (slot as u64) * 16, e.bytes);
+                }
+                list4.ResourceBarrier(std::slice::from_ref(&to_uav));
             }
         }
     }

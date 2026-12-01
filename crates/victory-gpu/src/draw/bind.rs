@@ -21,6 +21,10 @@ impl State {
             }
             t => t,
         };
+        if self.host_topology == Some(host) {
+            return;
+        }
+        self.host_topology = Some(host);
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -172,31 +176,76 @@ impl State {
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
-    /// on the host list at once, and kept for [`State::replay`].
+    /// on the host list at once when changed, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        let same = self.host_viewports_set
+            && self.viewports.len() == viewports.len()
+            && self.viewports.iter().zip(viewports).all(|(a, b)| {
+                a.TopLeftX.to_bits() == b.TopLeftX.to_bits()
+                    && a.TopLeftY.to_bits() == b.TopLeftY.to_bits()
+                    && a.Width.to_bits() == b.Width.to_bits()
+                    && a.Height.to_bits() == b.Height.to_bits()
+                    && a.MinDepth.to_bits() == b.MinDepth.to_bits()
+                    && a.MaxDepth.to_bits() == b.MaxDepth.to_bits()
+            });
+        if same {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        self.host_viewports_set = true;
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        let same = self.host_scissors_set
+            && self.scissors.len() == rects.len()
+            && self.scissors.iter().zip(rects).all(|(a, b)| {
+                a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+            });
+        if same {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
+        self.host_scissors_set = true;
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
+        let next = factor.copied();
+        let same = self.host_blend_set
+            && match (self.blend, next) {
+                (Some(a), Some(b)) => a.map(f32::to_bits) == b.map(f32::to_bits),
+                (None, None) => true,
+                _ => false,
+            };
+        if same {
+            return;
+        }
+        self.blend = next;
+        self.host_blend_set = true;
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.host_stencil_set && self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
+        self.host_stencil_set = true;
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
+        let next = [min, max];
+        if self.host_depth_bounds_set
+            && self.depth_bounds.is_some_and(|a| a.map(f32::to_bits) == next.map(f32::to_bits))
+        {
+            return;
+        }
+        self.depth_bounds = Some(next);
+        self.host_depth_bounds_set = true;
         crate::draw::depth_bounds(list, min, max);
     }
 
@@ -217,6 +266,14 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_topology = None;
+        self.host_vertex_mask = 0;
+        self.host_index = None;
+        self.host_viewports_set = false;
+        self.host_scissors_set = false;
+        self.host_blend_set = false;
+        self.host_stencil_set = false;
+        self.host_depth_bounds_set = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -227,18 +284,23 @@ impl State {
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.host_viewports_set = true;
         }
         if !self.scissors.is_empty() {
             crate::draw::scissors(list, &self.scissors);
+            self.host_scissors_set = true;
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
+            self.host_blend_set = true;
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.host_stencil_set = true;
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.host_depth_bounds_set = true;
         }
     }
 
@@ -430,7 +492,10 @@ impl State {
         if self.depth != 0 {
             // A depth texture shaders also write: sync its twin (including the
             // depth plane pass) before binding so depth testing sees fresh data.
-            list.twin_use(self.depth as This, false, self.depth_state != DEPTH_READ);
+            // Only mark the colour twin behind if this draw can actually write
+            // depth or stencil (depth-test-only draws leave the depth texture unchanged).
+            let depth_writes = self.depth_state != DEPTH_READ && (p.writes_depth || p.writes_stencil);
+            list.twin_use(self.depth as This, false, depth_writes);
         }
         if list.take_plane_clobbered() {
             self.replay(list);
@@ -442,28 +507,37 @@ impl State {
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
+        let mut needs_vb = false;
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
                 continue;
             }
             count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
+            if v.address != 0 && v.size != 0
+                && let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size))
+            {
+                shadow.refresh(list, v.address, u64::from(v.size));
+                *view = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
             }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                StrideInBytes: v.stride,
-            };
+            let key = (view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
+            if self.host_vertex_mask & (1 << slot) == 0 || self.host_vertex[slot] != key {
+                needs_vb = true;
+            }
         }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
+        if count > 0 && needs_vb {
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
+            let cleared = 1u32.checked_shl(count as u32).map_or(u32::MAX, |b| b - 1);
+            self.host_vertex_mask &= !cleared;
+            for (slot, view) in views.iter().enumerate().take(count) {
+                if p.slots & (1 << slot) != 0 {
+                    self.host_vertex[slot] = (view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
+                    self.host_vertex_mask |= 1 << slot;
+                }
             }
         }
         if indexed {
@@ -477,12 +551,23 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            let key = (view.BufferLocation, view.SizeInBytes, view.Format.0);
+            if self.host_index != Some(key) {
+                self.host_index = Some(key);
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
         }
         const RENDER_TARGET: u32 = 0x4;
+        let mut target_states: [(This, u32); 9] = [(std::ptr::null_mut(), 0); 9];
+        let mut target_count = 0usize;
         for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            if target_count < 8 {
+                target_states[target_count] = (t as This, RENDER_TARGET);
+                target_count += 1;
+            } else {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
             list.note_alias_dirty(t as This);
         }
         if self.depth != 0 {
@@ -501,7 +586,11 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            target_states[target_count] = (self.depth as This, state);
+            target_count += 1;
+        }
+        if target_count > 0 {
+            crate::list::ensure_states(list, &target_states[..target_count]);
         }
         true
     }
@@ -606,8 +695,10 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            IMAGE_STORES.set(t.image_stores);
             let made = self.tables(list, &t.tables, &t.host.half_views, compute);
             STORES.set(true);
+            IMAGE_STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
@@ -842,7 +933,10 @@ impl State {
         // Target/UAV textures with placed format-alias views: mark them dirty
         // so barriers/syncs or list close push updated texels to bindless readers.
         list.aliases_written();
-        if p.stages.iter().any(|stage| stage.translated().stores) {
+        if p.stages.iter().any(|stage| {
+            let t = stage.translated();
+            t.stores || t.image_stores
+        }) {
             list.note_uav_dirty();
         }
         true

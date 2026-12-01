@@ -916,6 +916,44 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     }
 }
 
+/// Batched version of [`ensure_state`]: submits all needed texture transitions
+/// in a single `ResourceBarrier` call (flushing early if the same host texture
+/// appears more than once).
+#[cfg(windows)]
+pub(crate) fn ensure_states(list: &crate::host::HostList, items: &[(This, u32)]) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES as State,
+    };
+    use windows::core::Interface;
+    if items.is_empty() {
+        return;
+    }
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(items.len());
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(items.len());
+    for &(resource, state) in items {
+        if let Some((texture, before)) = list.transition(resource, state) {
+            let raw = texture.as_raw();
+            if seen.contains(&raw) {
+                // SAFETY: an open list and live textures.
+                unsafe { list.list.ResourceBarrier(&barriers) };
+                barriers.clear();
+                seen.clear();
+            }
+            seen.push(raw);
+            let after = crate::host::legal_state(texture, state);
+            barriers.push(crate::host::transition(
+                texture,
+                State(before as i32),
+                State(after as i32),
+            ));
+        }
+    }
+    if !barriers.is_empty() {
+        // SAFETY: an open list and live textures.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+    }
+}
+
 #[cfg(windows)]
 const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]
@@ -1017,9 +1055,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
-            // Depth textures shaders also write: what they wrote, first.
-            list.twin_use(dst, false, true);
-            list.twin_use(src, false, false);
+            // Depth textures shaders also write: whole-resource copy overwrites
+            // `dst` completely (skip copying stale twin data into `dst` first).
+            if !same {
+                list.twin_overwrite(dst);
+                list.twin_use(src, false, false);
+            } else {
+                list.twin_use(dst, false, true);
+                list.twin_use(src, false, false);
+            }
             crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1033,8 +1077,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
+            ensure_states(list, &[(dst, COPY_DEST), (src, COPY_SOURCE)]);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
@@ -1214,8 +1257,10 @@ extern "system" fn copy_texture_region(
             } else {
                 crate::texture::upload(list, dst.resource, to);
             }
-            // (Done before the title's copy writes over it.)
-            if list.used(dst.resource as usize) {
+            // (Done before the title's copy writes over it; only bounce to
+            // COPY_SOURCE on the early-return self-copy path so non-self copies
+            // stay in COPY_DEST without a redundant double transition.)
+            if same && list.used(dst.resource as usize) {
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
         }
@@ -1377,8 +1422,7 @@ extern "system" fn resolve(
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
+        ensure_states(list, &[(dst, RESOLVE_DEST), (src, RESOLVE_SOURCE)]);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
@@ -1500,9 +1544,27 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
-        // A depth texture shaders also write: what they wrote, first (the
-        // clear may be of one slice or of some rectangles).
-        list.twin_use(record.resource, false, true);
+        // A depth texture shaders also write: skip copying stale twin data into
+        // `depth` when this clear overwrites the entire single-subresource
+        // texture and every plane represented by its twin.
+        let whole_clear = rects.is_none()
+            && crate::resource::twin(record.resource).is_some_and(|twin| {
+                // SAFETY: live host texture.
+                let desc = unsafe { texture.GetDesc() };
+                if desc.MipLevels != 1 || desc.DepthOrArraySize != 1 {
+                    return false;
+                }
+                if twin.through.is_some() {
+                    (flags & 2 != 0) && (twin.plane.is_none() || (flags & 1 != 0))
+                } else {
+                    flags & 1 != 0
+                }
+            });
+        if whole_clear {
+            list.twin_overwrite(record.resource);
+        } else {
+            list.twin_use(record.resource, false, true);
+        }
         ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

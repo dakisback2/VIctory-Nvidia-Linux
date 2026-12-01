@@ -552,6 +552,10 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            #[cfg(feature = "diagnostics")]
+            let capture_wanted = crate::capture::wanted(frame);
+            #[cfg(not(feature = "diagnostics"))]
+            let capture_wanted = false;
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -600,7 +604,11 @@ impl Host {
                     post.push(transition(
                         &back,
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        if capture_wanted {
+                            D3D12_RESOURCE_STATE_COPY_SOURCE
+                        } else {
+                            D3D12_RESOURCE_STATE_PRESENT
+                        },
                     ));
                     list.ResourceBarrier(&post);
                     true
@@ -624,21 +632,10 @@ impl Host {
                 list.CopyResource(&back, texture);
             }
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = capture_wanted
                 .then(|| {
                     if composed {
-                        list.ResourceBarrier(&[transition(
-                            &back,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        )]);
-                        let res = crate::capture::read_back(&self.device, list, &back);
-                        list.ResourceBarrier(&[transition(
-                            &back,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        )]);
-                        res
+                        crate::capture::read_back(&self.device, list, &back)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
                     }
@@ -659,11 +656,13 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
-                list.ResourceBarrier(&[transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                )]);
+                if capture_wanted {
+                    list.ResourceBarrier(&[transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    )]);
+                }
             } else {
                 let mut post = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {

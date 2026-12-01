@@ -516,7 +516,7 @@ cbuffer Params : register(b0) {
     uint num_instances;
     uint table_mask;
     uint src_bias;
-    uint _pad;
+    uint record_stats;
 };
 ByteAddressBuffer g_src : register(t0);
 ByteAddressBuffer g_table : register(t1);
@@ -533,17 +533,11 @@ uint hash_u64(uint lo, uint hi) {
     return h;
 }
 
-groupshared uint gs_matched;
-
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
-    if (gtid == 0) {
-        gs_matched = 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
+void remap(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
+    bool found = false;
     if (idx < num_instances) {
         uint src_off = src_bias + idx * 64;
         uint dst_off = idx * 64;
@@ -557,7 +551,6 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         uint c_hi = d3.w;
         uint h_lo = 0;
         uint h_hi = 0;
-        bool found = false;
 
         if ((c_lo | c_hi) != 0) {
             uint slot = hash_u64(c_lo, c_hi) & table_mask;
@@ -580,14 +573,12 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         if (found) {
             d3.z = h_lo;
             d3.w = h_hi;
-            uint dummy;
-            InterlockedAdd(gs_matched, 1, dummy);
         } else {
             // Mask off InstanceMask (high 8 bits of dword 12 = d3.x) and clear VA.
             d3.x &= 0x00FFFFFFu;
             d3.z = 0;
             d3.w = 0;
-            if ((c_lo | c_hi) != 0) {
+            if (record_stats != 0u && (c_lo | c_hi) != 0) {
                 uint prev;
                 g_stats.InterlockedAdd(4, 1, prev);
                 if (prev == 0) {
@@ -602,10 +593,12 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         g_dst.Store4(dst_off + 48, d3);
     }
 
-    GroupMemoryBarrierWithGroupSync();
-    if (gtid == 0 && gs_matched != 0) {
-        uint dummy;
-        g_stats.InterlockedAdd(0, gs_matched, dummy);
+    if (record_stats != 0u) {
+        uint wave_matched = WaveActiveCountBits(found);
+        if (WaveIsFirstLane() && wave_matched != 0u) {
+            uint dummy;
+            g_stats.InterlockedAdd(0, wave_matched, dummy);
+        }
     }
 }
 "#;

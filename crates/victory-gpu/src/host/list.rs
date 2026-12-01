@@ -271,6 +271,85 @@ impl HostList {
         }
     }
 
+    /// Batched version of [`HostList::settle`]: acquires `self.states` once
+    /// and submits all needed texture transitions in a single `ResourceBarrier`
+    /// call (flushing early if the same texture appears twice).
+    pub(super) fn settle_many(&self, items: &[(&std::sync::Arc<crate::resource::HostTexture>, u32)]) {
+        if items.is_empty() {
+            return;
+        }
+        self.changed_something();
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(items.len());
+        let mut seen: Vec<usize> = Vec::with_capacity(items.len());
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        for &(copy, raw_wanted) in items {
+            let wanted = legal_for(copy.flags(), raw_wanted);
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            let before = match states.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((wanted, wanted, copy.clone()));
+                    None
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                    (before != wanted).then_some(before)
+                }
+            };
+            if let Some(before) = before {
+                if seen.contains(&key) {
+                    // SAFETY: an open list and live textures kept in `states`.
+                    unsafe { self.list.ResourceBarrier(&barriers) };
+                    barriers.clear();
+                    seen.clear();
+                }
+                seen.push(key);
+                barriers.push(transition(
+                    &copy.texture,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATES(wanted as i32),
+                ));
+            }
+        }
+        drop(states);
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live textures.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+    }
+
+    /// Whole-resource overwrite of depth texture `resource` (e.g. `CopyResource`
+    /// or full-plane `ClearDepthStencilView`): skips copying stale colour-twin
+    /// data into `depth` since every texel is about to be overwritten, and
+    /// marks the colour twin behind `depth`.
+    pub(crate) fn twin_overwrite(&self, resource: crate::object::This) -> bool {
+        let Some(twin) = crate::resource::twin(resource) else {
+            return false;
+        };
+        let Some(depth) = crate::resource::host_copy(resource) else {
+            return false;
+        };
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let u = twins
+            .entry(std::sync::Arc::as_ptr(&twin) as usize)
+            .or_insert_with(|| TwinUse {
+                depth: depth.clone(),
+                twin: twin.clone(),
+                needs: [false; 2],
+                behind: [None; 2],
+                writing: false,
+                late: false,
+            });
+        // `depth` is completely overwritten: do not request a prelude sync into
+        // `depth` (unless an earlier read in this list already set `needs[0]`),
+        // clear any pending inline `twin -> depth` / `pass_plane`, and mark the
+        // colour twin behind `depth`.
+        u.behind[0] = Some(false);
+        u.late = false;
+        u.behind[1] = Some(true);
+        self.changed_something();
+        true
+    }
+
     /// A use of title texture `resource` about to be recorded, if it is a
     /// depth texture with a colour twin (false if it is not): of the twin
     /// (`colour`: unordered access) or of the depth texture (depth target,
@@ -344,7 +423,12 @@ impl HostList {
                 self.plane_clobbered.store(true, Ordering::Relaxed);
             }
         } else if colour {
-            self.settle(&twin.colour, UNORDERED_ACCESS);
+            if let Some(plane) = &twin.plane {
+                self.settle_many(&[(&twin.colour, UNORDERED_ACCESS), (plane, UNORDERED_ACCESS)]);
+            } else {
+                self.settle(&twin.colour, UNORDERED_ACCESS);
+            }
+            return true;
         }
         // The depth plane's twin is written through unordered access too.
         if colour && let Some(plane) = &twin.plane {
@@ -367,8 +451,7 @@ impl HostList {
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
-        self.settle(depth, DEPTH_WRITE);
-        self.settle(plane, PIXEL_SHADER_RESOURCE);
+        self.settle_many(&[(depth, DEPTH_WRITE), (plane, PIXEL_SHADER_RESOURCE)]);
         record_plane_pass(&self.list, &depth.texture, &plane.texture);
         self.settle(plane, UNORDERED_ACCESS);
     }
@@ -390,8 +473,7 @@ impl HostList {
         } else {
             (&twin.colour, depth)
         };
-        self.settle(from, COPY_SOURCE);
-        self.settle(to, COPY_DEST);
+        self.settle_many(&[(from, COPY_SOURCE), (to, COPY_DEST)]);
         record_twin_copy(&self.list, &depth.texture, twin, colour);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
@@ -403,6 +485,9 @@ impl HostList {
     /// (in a captured frame of the title no table names a shadow
     /// map for reading but the pass that fills the next one).
     pub(super) fn twins_to_depth(&self) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
@@ -422,10 +507,13 @@ impl HostList {
             if *copy {
                 self.twin_copy(depth, twin, false);
             }
-            // Nothing of the title's is recorded after this: the pass may
-            // leave its own pipeline and target set.
-            self.pass_plane(depth, twin);
-            self.settle(depth, SHADER_RESOURCE);
+            if let Some(plane) = &twin.plane {
+                self.settle_many(&[(depth, DEPTH_WRITE), (plane, PIXEL_SHADER_RESOURCE)]);
+                record_plane_pass(&self.list, &depth.texture, &plane.texture);
+                self.settle_many(&[(plane, UNORDERED_ACCESS), (depth, SHADER_RESOURCE)]);
+            } else {
+                self.settle(depth, SHADER_RESOURCE);
+            }
         }
     }
 

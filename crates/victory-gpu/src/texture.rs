@@ -280,10 +280,9 @@ fn record_alias_copy(
     #[cfg(not(feature = "diagnostics"))]
     let _ = (source, placed);
     // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
+    // the footprints and rests in the common state between copies
+    // (implicitly promotes `COMMON -> COPY_DEST` on first copy).
     unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);

@@ -296,7 +296,7 @@ fn create_default_buffer(
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
-        let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_5_1"))?;
+        let code = crate::host::compile(REMAP_HLSL, s!("remap"), s!("cs_6_0"))?;
         // SAFETY: compiled shader carries its own root signature.
         let (remap_root, remap_pso) = unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
@@ -317,7 +317,7 @@ impl HwRtManager {
         let empty_tlas = Self::build_empty_tlas(device, &device5)?;
         let postbuild = create_default_buffer(
             device,
-            4096,
+            65536,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )?;

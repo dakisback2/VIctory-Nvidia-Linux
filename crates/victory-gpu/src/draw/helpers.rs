@@ -292,14 +292,19 @@ pub(super) fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            let img_writes = IMAGE_STORES.get() || !write_skip();
             #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(*resource as This);
-            // Some compute-written textures are also read by the title CPU.
-            list.texture_written(*resource as This);
-            // Targets with placed format-alias views must sync after writes.
-            list.alias_writing(*resource as This);
+            if img_writes {
+                crate::capture::note_target(*resource as This);
+            }
+            if img_writes {
+                // Some compute-written textures are also read by the title CPU.
+                list.texture_written(*resource as This);
+                // Targets with placed format-alias views must sync after writes.
+                list.alias_writing(*resource as This);
+            }
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true) {
+            if !list.twin_use(*resource as This, true, img_writes) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
         }
