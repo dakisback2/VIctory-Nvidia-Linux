@@ -434,6 +434,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Per-list MRU of recent indirect argument buffers (prioritized ahead of
+    /// global `ARGUMENT_COPIES` so parallel thin workers don't evict each other).
+    recent_args: Vec<std::sync::Weak<crate::shadow::Shadow>>,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.

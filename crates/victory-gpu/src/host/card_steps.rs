@@ -1111,27 +1111,104 @@ enum To {
     Buffer(ID3D12Resource),
 }
 
-/// Records a level of what [`stage`] describes into `list` (open): `reads`
+/// SM 6.0 compute shader replacing thousands of individual 4B-aligned
+/// `CopyBufferRegion` fills into `between` with one dispatch per unique source
+/// buffer. One wave32 threadgroup processes one `(src_off, dst_off, len)` job
+/// with coalesced 16-byte `Load4`/`Store4` loops (512 B/iter) and a 4-byte tail.
+const BATCH_COPY: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), UAV(u0), SRV(t0), SRV(t1)"
+cbuffer Base : register(b0) { uint base_off; };
+RWByteAddressBuffer dst : register(u0);
+ByteAddressBuffer src : register(t0);
+ByteAddressBuffer jobs : register(t1);
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    uint4 job = jobs.Load4(base_off + gid.x * 16u);
+    uint src_off = job.x;
+    uint dst_off = job.y;
+    uint len = job.z;
+    uint vec_end = len & ~15u;
+    for (uint i = tid * 16u; i < vec_end; i += 512u) {
+        dst.Store4(dst_off + i, src.Load4(src_off + i));
+    }
+    uint tail = vec_end + tid * 4u;
+    if (tail < len) {
+        dst.Store(dst_off + tail, src.Load(src_off + tail));
+    }
+}
+"#;
+
+struct BatchCopy {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 root signatures and pipeline state objects are immutable and
+// free-threaded.
+unsafe impl Send for BatchCopy {}
+// SAFETY: D3D12 root signatures and pipeline state objects are immutable and
+// free-threaded.
+unsafe impl Sync for BatchCopy {}
+
+fn batch_copy_pass(host: &Host) -> Option<&'static BatchCopy> {
+    static PASS: OnceLock<Option<BatchCopy>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = compile(BATCH_COPY, windows::core::s!("main"), windows::core::s!("cs_6_0")).ok()?;
+        let bytes = code.as_slice();
+        // SAFETY: `bytes` is DXC-compiled bytecode with an embedded root signature.
+        let made: windows::core::Result<BatchCopy> = unsafe {
+            (|| {
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes)?;
+                let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                #[cfg(feature = "diagnostics")]
+                name(&pso, || "card steps batch copy".into());
+                Ok(BatchCopy { root, pso })
+            })()
+        };
+        match made {
+            Ok(pass) => Some(pass),
+            Err(e) => {
+                tracing::warn!(error = %e, "card steps batch copy shader could not be built; falling back to CopyBufferRegion");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Records a level of what [`stage`] describes into `own.list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
 /// `between`, bytes). `between` is left readable as constants (and must be
 /// so, unless this is the `first` level), the others in the common state,
 /// as the submission's lists expect them.
 fn record(
+    host: &Host,
     first: bool,
-    list: &ID3D12GraphicsCommandList,
+    own: &HostList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
     writes: &[(&ID3D12Resource, u64, u64, u64)],
 ) {
+    let list = &own.list;
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
-    for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
+    for (all, out) in [(reads, &mut sources), (writes, &mut dests)] {
         for &(buffer, ..) in all {
-            if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
-                list.push(buffer);
+            if !out.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+                out.push(buffer);
             }
         }
     }
@@ -1140,31 +1217,147 @@ fn record(
         | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
         | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    let mut barriers = vec![transition(between, dest, constants)];
-    barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
+
+    // Partition 4B-aligned reads suitable for the `BATCH_COPY` compute pass
+    // from any unaligned or >4 GiB reads that use `CopyBufferRegion`.
+    let is_compute = |&(_, off, at, len): &(&ID3D12Resource, u64, u64, u64)| {
+        off & 3 == 0
+            && at & 3 == 0
+            && len & 3 == 0
+            && off.checked_add(len).is_some_and(|e| e <= u64::from(u32::MAX))
+            && at.checked_add(len).is_some_and(|e| e <= u64::from(u32::MAX))
+    };
+    let compute_count = reads.iter().filter(|r| is_compute(r)).count();
+    let compute_pass = (compute_count >= 4)
+        .then(|| batch_copy_pass(host))
+        .flatten()
+        .and_then(|pass| own.scratch_at((compute_count * 16) as u64).map(|scratch| (pass, scratch)));
+
+    // Per-resource UAV barriers for only the buffers touched by this level
+    // (both sources for RAW and dests for WAW) instead of a global NULL stall.
+    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    if first {
+        let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(sources.len() + dests.len());
+        for &buf in sources.iter().chain(dests.iter()) {
+            let raw = buf.as_raw();
+            if !seen.contains(&raw) {
+                seen.push(raw);
+                uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: borrowed pointer; caller keeps `buf` alive through execution and barrier never releases it.
+                            pResource: unsafe { std::mem::transmute_copy(buf) },
+                        }),
+                    },
+                });
+            }
+        }
+    }
+
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
     unsafe {
-        if first {
-            // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+        if let Some((pass, (job_buf, job_off, job_ptr))) = compute_pass {
+            let mut groups: Vec<(&ID3D12Resource, u32, u32)> = Vec::with_capacity(sources.len());
+            let mut copy_reads: Vec<(&ID3D12Resource, u64, u64, u64)> = Vec::new();
+            let mut copy_sources: Vec<*mut std::ffi::c_void> = Vec::new();
+            let mut compute_sources: Vec<*mut std::ffi::c_void> = Vec::with_capacity(sources.len());
+            let mut dst_jobs = job_ptr.cast::<[u32; 4]>();
+            let mut written_jobs: u32 = 0;
+            for &src_buf in &sources {
+                let raw = src_buf.as_raw();
+                let group_start = written_jobs;
+                for &r in reads {
+                    if r.0.as_raw() != raw {
+                        continue;
+                    }
+                    if is_compute(&r) {
+                        dst_jobs.write([r.1 as u32, r.2 as u32, r.3 as u32, 0]);
+                        dst_jobs = dst_jobs.add(1);
+                        written_jobs += 1;
+                    } else {
+                        copy_reads.push(r);
+                        if !copy_sources.contains(&raw) {
+                            copy_sources.push(raw);
+                        }
+                    }
+                }
+                let group_cnt = written_jobs - group_start;
+                if group_cnt > 0 {
+                    compute_sources.push(raw);
+                    groups.push((src_buf, group_start * 16, group_cnt));
+                }
+            }
+            if first {
+                if !uav_barriers.is_empty() {
+                    list.ResourceBarrier(&uav_barriers);
+                }
+            } else {
+                list.ResourceBarrier(&[transition(between, constants, uav)]);
+            }
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRootUnorderedAccessView(1, between.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(3, job_buf.GetGPUVirtualAddress() + job_off);
+            const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+            for &(src_buf, group_off, group_cnt) in &groups {
+                list.SetComputeRootShaderResourceView(2, src_buf.GetGPUVirtualAddress());
+                let mut done_jobs = 0u32;
+                while done_jobs < group_cnt {
+                    let n = (group_cnt - done_jobs).min(MOST);
+                    let base = group_off + done_jobs * 16;
+                    list.SetComputeRoot32BitConstants(0, 1, (&raw const base).cast(), 0);
+                    list.Dispatch(n, 1, 1);
+                    done_jobs += n;
+                }
+            }
+            if !copy_reads.is_empty() {
+                let mut mid = Vec::with_capacity(1 + copy_sources.len());
+                mid.push(transition(between, uav, dest));
+                for &src_buf in &sources {
+                    let raw = src_buf.as_raw();
+                    if copy_sources.contains(&raw) && compute_sources.contains(&raw) {
+                        mid.push(transition(src_buf, srv, source));
+                    }
+                }
+                list.ResourceBarrier(&mid);
+                for &(buffer, offset, at, len) in &copy_reads {
+                    list.CopyBufferRegion(between, at, buffer, offset, len);
+                }
+                let mut barriers = Vec::with_capacity(1 + sources.len());
+                barriers.push(transition(between, dest, constants));
+                for &b in &sources {
+                    let from_state = if copy_sources.contains(&b.as_raw()) { source } else { srv };
+                    barriers.push(transition(b, from_state, if both(b) { dest } else { common }));
+                }
+                list.ResourceBarrier(&barriers);
+            } else {
+                let mut barriers = Vec::with_capacity(1 + sources.len());
+                barriers.push(transition(between, uav, constants));
+                for &b in &sources {
+                    barriers.push(transition(b, srv, if both(b) { dest } else { common }));
+                }
+                list.ResourceBarrier(&barriers);
+            }
         } else {
-            list.ResourceBarrier(&[transition(between, constants, dest)]);
+            let mut barriers = vec![transition(between, dest, constants)];
+            barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
+            if first {
+                if !uav_barriers.is_empty() {
+                    list.ResourceBarrier(&uav_barriers);
+                }
+            } else {
+                list.ResourceBarrier(&[transition(between, constants, dest)]);
+            }
+            for &(buffer, offset, at, len) in reads {
+                list.CopyBufferRegion(between, at, buffer, offset, len);
+            }
+            list.ResourceBarrier(&barriers);
         }
-        for &(buffer, offset, at, len) in reads {
-            list.CopyBufferRegion(between, at, buffer, offset, len);
-        }
-        list.ResourceBarrier(&barriers);
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
@@ -1769,7 +1962,7 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            record(self, level == 0, &own.list, &own.between, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -2199,14 +2392,15 @@ mod tests {
         let own = host.own_list().unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
+            host,
             true,
-            &own.list.list,
+            &own.list,
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(host, false, &own.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -2235,6 +2429,85 @@ mod tests {
         POOL.lock().unwrap().push(own);
         let own = host.own_list().unwrap();
         own.list.close();
+    }
+
+    #[test]
+    fn batch_copy_matches_exact_bytes() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        const SIZE: usize = 1 << 16;
+        let (src0, src0_ptr) = host.shared_buffer(SIZE as u64).unwrap();
+        let (src1, src1_ptr) = host.shared_buffer(SIZE as u64).unwrap();
+        let (dst, dst_ptr) = host.shared_buffer(SIZE as u64).unwrap();
+        // SAFETY: mappings of `SIZE` bytes.
+        let (s0, s1, d) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(src0_ptr, SIZE),
+                std::slice::from_raw_parts_mut(src1_ptr, SIZE),
+                std::slice::from_raw_parts_mut(dst_ptr, SIZE),
+            )
+        };
+        for i in 0..SIZE {
+            s0[i] = ((i.wrapping_mul(37)) ^ (i >> 5) ^ 0xA5) as u8;
+            s1[i] = ((i.wrapping_mul(73)) ^ (i >> 3) ^ 0x5A) as u8;
+            d[i] = 0xCC;
+        }
+        let own = host.own_list().unwrap();
+        // Mix of 4B, 12B, 16B, 20B, 512B, 524B, 4096B aligned reads across two
+        // sources plus one unaligned read to exercise both `BATCH_COPY` and the
+        // mixed fallback path.
+        let reads: [(&ID3D12Resource, u64, u64, u64); 8] = [
+            (&src0, 4, 0, 4),
+            (&src1, 12, 256, 12),
+            (&src0, 32, 512, 16),
+            (&src1, 64, 768, 20),
+            (&src0, 1024, 1024, 512),
+            (&src1, 2048, 2048, 524),
+            (&src0, 8192, 4096, 4096),
+            (&src1, 5001, 10240, 7),
+        ];
+        let writes: [(&ID3D12Resource, u64, u64, u64); 8] = [
+            (&dst, 0, 0, 4),
+            (&dst, 256, 256, 12),
+            (&dst, 512, 512, 16),
+            (&dst, 768, 768, 20),
+            (&dst, 1024, 1024, 512),
+            (&dst, 2048, 2048, 524),
+            (&dst, 4096, 4096, 4096),
+            (&dst, 10240, 10240, 7),
+        ];
+        record(host, true, &own.list, &own.between, &reads, &writes);
+        // Second level exercising pure aligned `BATCH_COPY` after `constants -> UAV`.
+        let reads2: [(&ID3D12Resource, u64, u64, u64); 4] = [
+            (&dst, 1024, 16384, 512),
+            (&dst, 2048, 17408, 524),
+            (&src0, 4096, 18432, 256),
+            (&src1, 12288, 18944, 1024),
+        ];
+        let writes2: [(&ID3D12Resource, u64, u64, u64); 4] = [
+            (&dst, 20480, 16384, 512),
+            (&dst, 21504, 17408, 524),
+            (&dst, 22528, 18432, 256),
+            (&dst, 23040, 18944, 1024),
+        ];
+        record(host, false, &own.list, &own.between, &reads2, &writes2);
+        own.list.close();
+        host.execute(&[&own.list]);
+        assert_eq!(host.log_messages(), None);
+        assert_eq!(&d[0..4], &s0[4..8]);
+        assert_eq!(&d[256..268], &s1[12..24]);
+        assert_eq!(&d[512..528], &s0[32..48]);
+        assert_eq!(&d[768..788], &s1[64..84]);
+        assert_eq!(&d[1024..1536], &s0[1024..1536]);
+        assert_eq!(&d[2048..2572], &s1[2048..2572]);
+        assert_eq!(&d[4096..8192], &s0[8192..12288]);
+        assert_eq!(&d[10240..10247], &s1[5001..5008]);
+        assert_eq!(&d[20480..20992], &s0[1024..1536]);
+        assert_eq!(&d[21504..22028], &s1[2048..2572]);
+        assert_eq!(&d[22528..22784], &s0[4096..4352]);
+        assert_eq!(&d[23040..24064], &s1[12288..13312]);
+        POOL.lock().unwrap().push(own);
     }
 
     /// The whole way, in a process of its own with the relay on:

@@ -149,6 +149,10 @@ struct Card {
     /// Weak self-handle registered into `DIRTY_CARDED` on the first dirty write
     /// so `card_dirty()` visits only touched card shadows rather than all `CARDED`.
     self_weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// Per-piece dirty-hash bitset (`1` = `before` hash is stale and must be
+    /// recomputed before `CARD_COMPARE` inspects that piece). Lazily hashed
+    /// only for pieces actually declared by a submission.
+    pending_rehash: Mutex<Vec<u64>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }

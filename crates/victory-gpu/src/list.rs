@@ -822,9 +822,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        if count > 0 {
-            with_state(this, |_, state| state.synced());
-        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         // Flush any dirty format-aliased targets before transitions out of
@@ -832,6 +829,30 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // `ResourceDescriptorHeap[]` readers.
         const BEGIN_ONLY: u32 = 1;
         const WRITE_STATES: u32 = 0x4 | 0x8 | 0x400;
+        const BUFFER_WRITE_STATES: u32 = 0x8 | 0x100 | 0x400;
+        let is_buffer_sync = |b: &Barrier| -> bool {
+            if b.first.is_null() || crate::resource::buffer_bytes(b.first).is_none() {
+                return false;
+            }
+            match b.kind {
+                2 => true,
+                0 if b.flags & BEGIN_ONLY == 0 => {
+                    let before = (b.second >> 32) as u32;
+                    let after = b.last as u32;
+                    before == 0
+                        || after == 0
+                        || (before & BUFFER_WRITE_STATES) != 0
+                        || (after & BUFFER_WRITE_STATES) != 0
+                }
+                _ => false,
+            }
+        };
+        let needs_buf_sync = barriers.iter().any(|b| {
+            b.kind == 1 || (b.kind == 2 && b.first.is_null()) || is_buffer_sync(b)
+        });
+        if needs_buf_sync {
+            with_state(this, |_, state| state.synced());
+        }
         for b in barriers {
             match b.kind {
                 0 if b.flags & BEGIN_ONLY == 0 => {
@@ -855,14 +876,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             push_host_barriers(list, b, &mut host);
         }
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        // a barrier on one waits for earlier shader writes (skipping BEGIN_ONLY
+        // split halves, read-to-read buffer transitions, and already-clean lists).
+        let already_global_uav = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+        if !already_global_uav && list.is_uav_dirty() && barriers.iter().any(is_buffer_sync) {
             host.push(UAV_BARRIER);
         }
         if !host.is_empty() {
-            let has_global_uav = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+            let has_global_uav = already_global_uav || host.iter().any(|b| b.kind == 2 && b.first.is_null());
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -920,8 +941,8 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
-        with_state(this, |_, state| state.copied());
+    if let Some(dst_id) = list.place_copy(to as usize, from as usize, len) {
+        with_state(this, |_, state| state.copied(Some(dst_id)));
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1506,8 +1527,8 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
-        if list.place_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.copied());
+        if let Some(dst_id) = list.place_copy(dst as usize, src as usize, len) {
+            with_state(this, |_, state| state.copied(Some(dst_id)));
             return;
         }
         list.defer(move || {
@@ -1640,11 +1661,13 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                     );
                 }
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
-            list.note_uav_clean();
+            if list.is_uav_dirty() {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                list.note_uav_clean();
+            }
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2210,11 +2233,13 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
         list.flush_aliases();
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-        list.note_uav_clean();
+        if list.is_uav_dirty() {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            list.note_uav_clean();
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count);

@@ -2,7 +2,9 @@ use super::*;
 
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
-pub(super) const BATCHES: u32 = 2;
+/// Batches per indirect scratch buffer (`1` gives each batch its own fresh
+/// `COMMON` 32 KiB buffer, eliminating `INDIRECT_ARGUMENT -> UAV` ring stalls).
+pub(super) const BATCHES: u32 = 1;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
@@ -1159,6 +1161,10 @@ pub(super) struct CardWork {
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     pub(super) differs: (ID3D12Resource, usize, u64),
+    /// Device-local VRAM staging buffer written by `CARD_COMPARE` and copied
+    /// to `differs` in one coalesced DMA transfer (eliminating scattered 4-byte
+    /// PCIe writes from GPU workgroups).
+    pub(super) differs_vram: ID3D12Resource,
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     pub(super) fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
@@ -1334,10 +1340,129 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     if (mode != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_off, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
+        bool changed = any(h != hashes.Load4(piece * 16u));
+        differs.Store(out_off, (folded << 1u) | (changed ? 1u : 0u));
         // With the copy-back on its own thread: the next compare of the
-        // piece finds what is written from here on.
-        if (mode == 2u) hashes.Store4(piece * 16u, h);
+        // piece finds what is written from here on; skip writing back unchanged
+        // hashes (>95% of pieces) to cut VRAM write traffic.
+        if (mode == 2u && changed) hashes.Store4(piece * 16u, h);
+    } else {
+        hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
+/// Wave32-specialized [`CARD_COMPARE`] for fixed-32-lane GPUs (e.g. NVIDIA):
+/// allocates only 128 B LDS (`parts[8]`) instead of 4 KiB (`parts[256]`) and
+/// omits the non-wave32 fallback branch for higher CTA occupancy.
+pub(super) const CARD_COMPARE_WAVE32: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1), SRV(t1)"
+cbuffer Span : register(b0) {
+    uint first;
+    uint skew;
+    uint size;
+    uint pieces;
+    uint out_at;
+    uint compare;
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+ByteAddressBuffer piece_list : register(t1);
+groupshared uint4 parts[8];
+static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint mode = compare & 3u;
+    uint piece;
+    uint out_off;
+    if ((compare & 4u) != 0u) {
+        if (mode == 0u) {
+            piece = piece_list.Load(first + id.x * 4u);
+            out_off = 0u;
+        } else {
+            uint2 entry = piece_list.Load2(first + id.x * 8u);
+            piece = entry.x;
+            out_off = entry.y;
+        }
+    } else {
+        piece = first + id.x;
+        out_off = out_at + id.x * 4u;
+    }
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h0 = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint4 h1 = uint4(0x27D4EB2Fu, 0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u) + thread;
+    uint at = lo + thread * 16u;
+    [loop]
+    for (; hi > 28672u && at < hi - 28672u; at += 32768u) {
+        uint4 v0 = now.Load4(at + 0u);
+        uint4 v1 = now.Load4(at + 4096u);
+        uint4 v2 = now.Load4(at + 8192u);
+        uint4 v3 = now.Load4(at + 12288u);
+        uint4 v4 = now.Load4(at + 16384u);
+        uint4 v5 = now.Load4(at + 20480u);
+        uint4 v6 = now.Load4(at + 24576u);
+        uint4 v7 = now.Load4(at + 28672u);
+        h0 = (h0 ^ v0) * MUL;
+        h1 = (h1 ^ v1) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+        h1 = h1.yzwx ^ (h1 >> 15);
+        h0 = (h0 ^ v2) * MUL;
+        h1 = (h1 ^ v3) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+        h1 = h1.yzwx ^ (h1 >> 15);
+        h0 = (h0 ^ v4) * MUL;
+        h1 = (h1 ^ v5) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+        h1 = h1.yzwx ^ (h1 >> 15);
+        h0 = (h0 ^ v6) * MUL;
+        h1 = (h1 ^ v7) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+        h1 = h1.yzwx ^ (h1 >> 15);
+    }
+    [loop]
+    for (; at < hi; at += 4096u) {
+        h0 = (h0 ^ now.Load4(at)) * MUL;
+        h0 = h0.yzwx ^ (h0 >> 15);
+    }
+    uint4 h = (h0 ^ h1) * MUL;
+    h = h.yzwx ^ (h >> 15);
+    uint lane = WaveGetLaneIndex();
+    uint warp = thread >> 5u;
+    [unroll]
+    for (uint s = 16u; s >= 1u; s >>= 1u) {
+        uint4 other = WaveReadLaneAt(h, lane ^ s);
+        if (lane < s) {
+            h = (h ^ other) * MUL;
+            h = h.yzwx ^ (h >> 15);
+        }
+    }
+    if (lane == 0u) {
+        parts[warp] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 32u) {
+        h = thread < 8u ? parts[thread] : uint4(0u, 0u, 0u, 0u);
+        [unroll]
+        for (uint s = 4u; s >= 1u; s >>= 1u) {
+            uint4 other = WaveReadLaneAt(h, thread ^ s);
+            if (thread < s) {
+                h = (h ^ other) * MUL;
+                h = h.yzwx ^ (h >> 15);
+            }
+        }
+    }
+    if (thread != 0u) return;
+    if (mode != 0u) {
+        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+        bool changed = any(h != hashes.Load4(piece * 16u));
+        differs.Store(out_off, (folded << 1u) | (changed ? 1u : 0u));
+        if (mode == 2u && changed) hashes.Store4(piece * 16u, h);
     } else {
         hashes.Store4(piece * 16u, h);
     }

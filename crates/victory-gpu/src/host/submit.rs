@@ -225,13 +225,30 @@ impl Host {
 
     pub(super) fn make_card_work(&self) -> windows::core::Result<CardWork> {
         // The system's compiler, else DXC: SM 6.0 wave intrinsics compile via DXC.
-        let code = compile(CARD_COMPARE, windows::core::s!("main"), windows::core::s!("cs_6_0"))?;
+        // Pick the 128 B LDS wave32 shader on fixed-32-lane GPUs (e.g. NVIDIA).
+        let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: plain feature query into a stack struct of the exact size.
+        let wave32 = unsafe {
+            self.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut opts1).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                )
+                .is_ok()
+        } && opts1.WaveOps.as_bool()
+            && opts1.WaveLaneCountMin == 32
+            && opts1.WaveLaneCountMax == 32;
+        let shader = if wave32 { CARD_COMPARE_WAVE32 } else { CARD_COMPARE };
+        let code = compile(shader, windows::core::s!("main"), windows::core::s!("cs_6_0"))?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
+        let differs_vram = self.uav_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        name(&differs_vram, || "card compare results vram".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
         unsafe {
@@ -254,6 +271,7 @@ impl Host {
                 root,
                 pso,
                 differs: (differs, data as usize, RESULTS),
+                differs_vram,
                 fetched: None,
                 taken: 0,
                 out: 0,
@@ -289,64 +307,59 @@ impl Host {
             }
             None => 0,
         };
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let dirty = crate::shadow::card_dirty(sent_as);
         if declared.is_empty() && dirty.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
-        // its bytes from before, whole.
-        let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+        // its "before" hash table allocated with every piece marked pending
+        // re-hash; pieces are hashed lazily only when declared for compare.
         for shadow in declared.iter().map(|d| &d.0) {
-            if shadow.card_make_before(|size| {
+            shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
-            }) {
-                whole.push(shadow.clone());
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Arc::new(Vec::new())));
-                }
+            });
+        }
+        // Mark CPU-dirty pieces as needing lazy re-hash before their next
+        // compare; pieces not declared by this submission wait until a future
+        // submission actually declares them.
+        for (shadow, ranges) in &dirty {
+            if !ranges.is_empty() && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some()) {
+                shadow.mark_pending_rehash_ranges(ranges);
             }
         }
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
-        // Pre-compute joined piece runs for each dirty shadow so multi-run
-        // buffers are packed into one indirect piece-list dispatch instead of
-        // dozens of tiny per-run dispatches. `ranges` is already sorted and
-        // disjoint (`card_dirty` -> `joined`), so `run.first` is monotonic and
-        // overlapping/touching spans merge in one linear pass without sorting.
-        let mut sync_plan: Vec<(usize, Vec<crate::shadow::CardSpan>, u32)> = Vec::new();
-        let mut sync_list_u32s: usize = 0;
-        for (di, (shadow, ranges)) in dirty.iter().enumerate() {
+        // Take pending re-hash pieces only for shadows and ranges this
+        // submission is actually about to compare.
+        let mut sync_plan: Vec<(Arc<crate::shadow::Shadow>, Vec<u32>, u32)> = Vec::new();
+        for (shadow, ranges) in &declared {
             if shadow.card_sides().is_none_or(|(_, before, _)| before.is_none()) {
                 continue;
             }
-            let joins = rehash_runs() || send::own();
-            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                vec![shadow.card_run(0, usize::MAX)]
-            } else {
-                let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                    match runs.last_mut() {
-                        Some(last) if joins && run.first <= last.first + last.pieces => {
-                            last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                            last.to = last.to.max(run.to);
-                        }
-                        _ => runs.push(run),
-                    }
-                }
-                runs
-            };
-            let total_pieces: u32 = runs.iter().map(|r| r.pieces).sum();
-            if total_pieces == 0 {
+            let pieces = shadow.take_pending_rehash_for(ranges);
+            if pieces.is_empty() {
                 continue;
             }
-            if runs.len() >= 2 {
-                sync_list_u32s += total_pieces as usize;
+            if let Some((_, existing, _)) = sync_plan.iter_mut().find(|(s, ..)| Arc::ptr_eq(s, shadow)) {
+                existing.extend(pieces);
+                existing.sort_unstable();
+                existing.dedup();
+            } else {
+                let skew = shadow.card_run(0, 1).skew;
+                sync_plan.push((shadow.clone(), pieces, skew));
             }
-            sync_plan.push((di, runs, total_pieces));
         }
+        let mut sync_list_u32s: usize = 0;
+        for (_, pieces, _) in &sync_plan {
+            let contiguous = pieces.len() <= 1 || pieces[pieces.len() - 1] - pieces[0] + 1 == pieces.len() as u32;
+            if !contiguous {
+                sync_list_u32s += pieces.len();
+            }
+        }
+        let rehashed_ptrs: Vec<*mut std::ffi::c_void> = sync_plan.iter().map(|(s, ..)| s.buffer.as_raw()).collect();
+        let mut used: Vec<(bool, Prelude)> = Vec::new();
         // Estimate upload room for both `sync` re-hash indices (`4B` each) and
         // `check` compare pairs (`8B` each) in one pooled upload buffer.
         let mut piece_list: Option<(ID3D12Resource, usize, u64)> = None;
@@ -366,8 +379,8 @@ impl Host {
             piece_list = acquire_piece_list(work, need);
         }
         // The bytes as they are now, whatever later submissions put there.
-        let own = if send::own() { send::take(self, &dirty) } else { None };
-        if !dirty.is_empty() {
+        let own = if !dirty.is_empty() && send::own() { send::take(self, &dirty) } else { None };
+        if !dirty.is_empty() || !sync_plan.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -385,11 +398,11 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
-                        own.record(self, list, &dirty);
+                        own.record(self, list, &dirty, &rehashed_ptrs);
                         crate::shadow::CARD_STATS[0].fetch_add(own.total_bytes(), Ordering::Relaxed);
                     }
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
+                        let Some((staging, _, _)) = shadow.card_sides() else {
                             continue;
                         };
                         if own.is_none() {
@@ -400,9 +413,9 @@ impl Host {
                             crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
+                            if rehashed_ptrs.contains(&raw) && !transitioned.contains(&raw) {
                                 transitioned.push(raw);
                                 sent.push(transition(
                                     &shadow.buffer,
@@ -415,45 +428,70 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    let list_gpu = piece_list.as_ref().map(|(b, _, _)| b.GetGPUVirtualAddress());
-                    if let Some(gpu) = list_gpu {
-                        list.SetComputeRootShaderResourceView(4, gpu);
-                    }
-                    for (di, runs, total_pieces) in &sync_plan {
-                        let shadow = &dirty[*di].0;
-                        let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        let buf_gpu = shadow.buffer.GetGPUVirtualAddress();
-                        list.SetComputeRootShaderResourceView(1, buf_gpu);
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        if list_gpu.is_none() {
-                            list.SetComputeRootShaderResourceView(4, buf_gpu);
+                    if !sync_plan.is_empty() {
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs_vram.GetGPUVirtualAddress());
+                        let list_gpu = piece_list.as_ref().map(|(b, _, _)| b.GetGPUVirtualAddress());
+                        if let Some(gpu) = list_gpu {
+                            list.SetComputeRootShaderResourceView(4, gpu);
                         }
-                        CARD_PASSES[1].fetch_add(u64::from(*total_pieces), Ordering::Relaxed);
-                        let need_bytes = *total_pieces as usize * 4;
-                        if runs.len() >= 2
-                            && let Some((_, ptr, cap)) = &piece_list
-                            && (piece_list_off + need_bytes) as u64 <= *cap
-                        {
-                            let byte_off = piece_list_off;
-                            let mut dst = (*ptr + byte_off) as *mut u32;
-                            for run in runs {
-                                for p in 0..run.pieces {
-                                    dst.write(run.first + p);
+                        for (shadow, pieces, skew) in &sync_plan {
+                            let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
+                                continue;
+                            };
+                            let total_pieces = pieces.len() as u32;
+                            let buf_gpu = shadow.buffer.GetGPUVirtualAddress();
+                            list.SetComputeRootShaderResourceView(1, buf_gpu);
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            if list_gpu.is_none() {
+                                list.SetComputeRootShaderResourceView(4, buf_gpu);
+                            }
+                            CARD_PASSES[1].fetch_add(u64::from(total_pieces), Ordering::Relaxed);
+                            let contiguous = pieces.len() <= 1 || pieces[pieces.len() - 1] - pieces[0] + 1 == total_pieces;
+                            let need_bytes = pieces.len() * 4;
+                            if contiguous {
+                                let span = crate::shadow::CardSpan {
+                                    first: pieces[0],
+                                    pieces: total_pieces,
+                                    skew: *skew,
+                                    from: 0,
+                                    to: 0,
+                                };
+                                CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
+                                card_pass(list, &span, size as u32, 0, 0);
+                            } else if let Some((_, ptr, cap)) = &piece_list
+                                && (piece_list_off + need_bytes) as u64 <= *cap
+                            {
+                                let byte_off = piece_list_off;
+                                let mut dst = (*ptr + byte_off) as *mut u32;
+                                for &p in pieces {
+                                    dst.write(p);
                                     dst = dst.add(1);
                                 }
-                            }
-                            piece_list_off += need_bytes;
-                            CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
-                            card_pass_list(list, byte_off as u32, runs[0].skew, size as u32, *total_pieces, 0);
-                        } else {
-                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                            for run in runs {
-                                card_pass(list, run, size as u32, 0, 0);
+                                piece_list_off += need_bytes;
+                                CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
+                                card_pass_list(list, byte_off as u32, *skew, size as u32, total_pieces, 0);
+                            } else {
+                                // Fallback without upload piece list: dispatch contiguous runs.
+                                let mut i = 0;
+                                while i < pieces.len() {
+                                    let start_p = pieces[i];
+                                    let mut len = 1u32;
+                                    while i + (len as usize) < pieces.len() && pieces[i + len as usize] == start_p + len {
+                                        len += 1;
+                                    }
+                                    let span = crate::shadow::CardSpan {
+                                        first: start_p,
+                                        pieces: len,
+                                        skew: *skew,
+                                        from: 0,
+                                        to: 0,
+                                    };
+                                    CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
+                                    card_pass(list, &span, size as u32, 0, 0);
+                                    i += len as usize;
+                                }
                             }
                         }
                     }
@@ -468,18 +506,29 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
+        let mut synced: Vec<Arc<crate::shadow::Shadow>> = dirty.into_iter().map(|(shadow, _)| shadow).collect();
+        for (shadow, ..) in sync_plan {
+            if !synced.iter().any(|s| Arc::ptr_eq(s, &shadow)) {
+                synced.push(shadow);
+            }
+        }
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: synced,
             lists: used,
             sent_as,
             sends: own.map(send::Own::memory),
             piece_list: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        // results go behind those of plans still in the air. Deduplicate
+        // shared boundary 64 KiB pieces between adjacent spans of one shadow
+        // so `CARD_COMPARE` never hashes the same piece twice or races on
+        // `hashes[piece]`.
+        let check_start_at = work.taken;
+        let mut at = check_start_at;
+        let mut skip_first: Vec<bool> = Vec::new();
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -491,20 +540,40 @@ impl Host {
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let mut prev_last: Option<(u32, u32)> = None;
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let dup_first = twin && prev_last.is_some_and(|(last_p, _)| last_p == span.first);
+                let new_slots = if dup_first { span.pieces - 1 } else { span.pieces };
+                let compared = twin && u64::from(at + new_slots) * 4 <= work.differs.2;
+                let slot_at = if compared && dup_first {
+                    prev_last.unwrap().1
+                } else {
+                    at
+                };
+                if compared {
+                    if new_slots > 0 {
+                        prev_last = Some((span.first + span.pieces - 1, at + new_slots - 1));
+                    }
+                    at += new_slots;
+                    skip_first.push(dup_first);
+                } else {
+                    if twin {
+                        for p in 0..span.pieces {
+                            shadow.mark_pending_rehash_piece(span.first + p);
+                        }
+                    }
+                    prev_last = None;
+                    skip_first.push(false);
+                }
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     span,
-                    at,
+                    at: slot_at,
                     compared,
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         work.taken = at;
@@ -512,29 +581,43 @@ impl Host {
             // Group compared spans per shadow into disjoint-piece batches so
             // multiple spans of one buffer run in a single GPU dispatch without
             // two workgroups ever racing on the same `hashes[piece]`.
+            let emit_span = |idx: usize| -> (u32, u32, u32) {
+                let r = &plan.ranges[idx];
+                let skip = u32::from(skip_first[idx]);
+                (r.span.first + skip, r.span.pieces - skip, r.at + skip)
+            };
             let mut check_batches: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut check_pair_count: usize = 0;
             let mut i = 0;
             while i < plan.ranges.len() {
-                if !plan.ranges[i].compared {
+                let (_, cnt_i, _) = emit_span(i);
+                if !plan.ranges[i].compared || cnt_i == 0 {
                     i += 1;
                     continue;
                 }
                 let shadow_ptr = Arc::as_ptr(&plan.ranges[i].shadow) as usize;
+                let (first_i, cnt_i, _) = emit_span(i);
                 let mut group = vec![i];
-                let mut prev_end = plan.ranges[i].span.first + plan.ranges[i].span.pieces;
+                let mut prev_end = first_i + cnt_i;
                 let mut j = i + 1;
                 while j < plan.ranges.len()
                     && plan.ranges[j].compared
                     && Arc::as_ptr(&plan.ranges[j].shadow) as usize == shadow_ptr
-                    && plan.ranges[j].span.first >= prev_end
                 {
-                    prev_end = plan.ranges[j].span.first + plan.ranges[j].span.pieces;
+                    let (first_j, cnt_j, _) = emit_span(j);
+                    if cnt_j == 0 {
+                        j += 1;
+                        continue;
+                    }
+                    if first_j < prev_end {
+                        break;
+                    }
+                    prev_end = first_j + cnt_j;
                     group.push(j);
                     j += 1;
                 }
                 if group.len() >= 2 {
-                    check_pair_count += group.iter().map(|&idx| plan.ranges[idx].span.pieces as usize).sum::<usize>();
+                    check_pair_count += group.iter().map(|&idx| emit_span(idx).1 as usize).sum::<usize>();
                 }
                 check_batches.push((i, group));
                 i = j;
@@ -581,7 +664,7 @@ impl Host {
                     }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, work.differs_vram.GetGPUVirtualAddress());
                     let list_gpu = piece_list.as_ref().map(|(b, _, _)| b.GetGPUVirtualAddress());
                     if let Some(gpu) = list_gpu {
                         list.SetComputeRootShaderResourceView(4, gpu);
@@ -601,7 +684,7 @@ impl Host {
                         if list_gpu.is_none() {
                             list.SetComputeRootShaderResourceView(4, buf_gpu);
                         }
-                        let total_pieces: u32 = group.iter().map(|&idx| plan.ranges[idx].span.pieces).sum();
+                        let total_pieces: u32 = group.iter().map(|&idx| emit_span(idx).1).sum();
                         let need_bytes = total_pieces as usize * 8;
                         if group.len() >= 2
                             && let Some((_, ptr, cap)) = &piece_list
@@ -610,9 +693,9 @@ impl Host {
                             let byte_off = cur_off;
                             let mut dst = (*ptr + byte_off) as *mut [u32; 2];
                             for &idx in group {
-                                let r = &plan.ranges[idx];
-                                for p in 0..r.span.pieces {
-                                    dst.write([r.span.first + p, (r.at + p) * 4]);
+                                let (efirst, ecnt, eat) = emit_span(idx);
+                                for p in 0..ecnt {
+                                    dst.write([efirst + p, (eat + p) * 4]);
                                     dst = dst.add(1);
                                 }
                             }
@@ -622,10 +705,35 @@ impl Host {
                         } else {
                             for &idx in group {
                                 let r = &plan.ranges[idx];
-                                card_pass(list, &r.span, size as u32, r.at, mode);
+                                let (efirst, ecnt, eat) = emit_span(idx);
+                                let sub = crate::shadow::CardSpan {
+                                    first: efirst,
+                                    pieces: ecnt,
+                                    skew: r.span.skew,
+                                    from: r.span.from,
+                                    to: r.span.to,
+                                };
+                                card_pass(list, &sub, size as u32, eat, mode);
                                 CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                             }
                         }
+                    }
+                    // Copy this submission's VRAM results to CPU-readable `work.differs`
+                    // in one coalesced DMA instead of PCIe shader UAV writes.
+                    if at > check_start_at {
+                        let byte_off = u64::from(check_start_at) * 4;
+                        let byte_len = u64::from(at - check_start_at) * 4;
+                        list.ResourceBarrier(&[transition(
+                            &work.differs_vram,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        list.CopyBufferRegion(&work.differs.0, byte_off, &work.differs_vram, byte_off, byte_len);
+                        list.ResourceBarrier(&[transition(
+                            &work.differs_vram,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
                     }
                     list.Close()?;
                     list.cast()
@@ -1165,6 +1273,11 @@ impl Host {
             for p in 0..r.span.pieces {
                 if r.compared && differs[(r.at + p) as usize] & 1 == 0 {
                     continue;
+                }
+                if r.compared {
+                    // Non-relay `mode == 1` compare does not update `before`, so
+                    // mark differing pieces pending re-hash before their next compare.
+                    r.shadow.mark_pending_rehash_piece(r.span.first + p);
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {

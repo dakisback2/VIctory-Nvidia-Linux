@@ -1257,13 +1257,9 @@ impl HostList {
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // common state at the start of every recording (implicitly promoted to
+        // `COPY_DEST` by `WriteBufferImmediate` in D3D12).
         unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -1341,6 +1337,12 @@ impl HostList {
     /// writes on this list.
     pub(crate) fn note_uav_clean(&self) {
         self.uav_dirty.store(false, Ordering::Release);
+    }
+
+    /// Returns whether shader or GPU writes may be unsynchronized since the
+    /// last global UAV barrier on this list.
+    pub(crate) fn is_uav_dirty(&self) -> bool {
+        self.uav_dirty.load(Ordering::Acquire)
     }
 
     /// Returns whether a global UAV barrier is needed before reading shader-written

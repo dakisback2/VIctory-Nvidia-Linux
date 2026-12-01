@@ -238,6 +238,7 @@ pub(super) fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                     touched: Default::default(),
                     self_weak: std::sync::OnceLock::new(),
+                    pending_rehash: Mutex::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -466,6 +467,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         self_weak: std::sync::OnceLock::new(),
+        pending_rehash: Mutex::default(),
         size: len,
     });
     let shadow = Arc::new(shadow);
@@ -565,6 +567,7 @@ pub(super) fn loose_inner(address: u64, end: u64, unsized_ask: bool, any: bool, 
                 sent: Mutex::default(),
                 touched: Default::default(),
                 self_weak: std::sync::OnceLock::new(),
+                pending_rehash: Mutex::default(),
                 size: len,
             };
             (on_card, Some(card))

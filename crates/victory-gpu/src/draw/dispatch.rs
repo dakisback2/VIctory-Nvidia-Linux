@@ -113,12 +113,15 @@ impl State {
         list.gpu_breadcrumb("dispatch", &p.name, [x, y, z]);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
-        self.buffers_written();
+        if p.stages.iter().any(|stage| stage.translated().stores) {
+            self.buffers_written();
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
         {
+            self.buffers_written();
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
@@ -1051,14 +1054,49 @@ impl State {
     /// if its shaders can store to buffers).
     pub(super) fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            self.buffers_written();
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
-    pub(crate) fn copied(&mut self) {
+    /// If `dst_id` is known, only invalidates an open batch that actually binds
+    /// that shadow buffer as an argument source.
+    pub(crate) fn copied(&mut self, dst_id: Option<u64>) {
         self.window = None;
+        if let Some(b) = &self.batch
+            && dst_id.is_some_and(|id| !b.table.has_source(id))
+        {
+            return;
+        }
         self.batch = None;
+    }
+
+    /// Per-list recent argument buffers prioritized ahead of global
+    /// `ARGUMENT_COPIES`, avoiding cross-worker MRU thrashing across thin threads.
+    fn recent_argument_copies(&mut self, first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
+        let cap = crate::indirect::batch::SOURCES;
+        let first_id = first.id();
+        let mut live: Vec<std::sync::Arc<crate::shadow::Shadow>> = self
+            .recent_args
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|s| s.id() != first_id)
+            .collect();
+        self.recent_args = std::iter::once(first)
+            .chain(&live)
+            .take(cap)
+            .map(std::sync::Arc::downgrade)
+            .collect();
+        let mut out: Vec<(u64, ID3D12Resource)> = live.drain(..).map(|s| (s.id(), s.buffer.clone())).collect();
+        for (id, buf) in argument_copies(first) {
+            if out.len() + 1 >= cap {
+                break;
+            }
+            if id != first_id && !out.iter().any(|(existing, _)| *existing == id) {
+                out.push((id, buf));
+            }
+        }
+        out
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -1095,7 +1133,8 @@ impl State {
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let recent = self.recent_argument_copies(args);
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &recent)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -1310,7 +1349,9 @@ impl State {
             )
         };
         if kind == DISPATCH {
-            self.buffers_written();
+            if p.stages.iter().any(|stage| stage.translated().stores) {
+                self.buffers_written();
+            }
         } else {
             self.drew(Some(p));
         }
@@ -1323,6 +1364,7 @@ impl State {
                 && crate::ambient::on()
                 && self.ambient(list, p, role)
             {
+                self.buffers_written();
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }

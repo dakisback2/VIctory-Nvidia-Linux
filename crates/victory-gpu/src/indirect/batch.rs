@@ -23,22 +23,34 @@ pub(crate) const JOBS: u32 = 1024;
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
-/// The source buffers a pass can read.
-pub(crate) const SOURCES: usize = 4;
+/// The source buffers a pass can read (bits 0..3 of the job's first word).
+pub(crate) const SOURCES: usize = 16;
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
-#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), SRV(t9), SRV(t10), SRV(t11), SRV(t12), SRV(t13), SRV(t14), SRV(t15), SRV(t16), UAV(u0), UAV(u1)"
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
-// The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
+ByteAddressBuffer src4 : register(t4);
+ByteAddressBuffer src5 : register(t5);
+ByteAddressBuffer src6 : register(t6);
+ByteAddressBuffer src7 : register(t7);
+ByteAddressBuffer src8 : register(t8);
+ByteAddressBuffer src9 : register(t9);
+ByteAddressBuffer src10 : register(t10);
+ByteAddressBuffer src11 : register(t11);
+ByteAddressBuffer src12 : register(t12);
+ByteAddressBuffer src13 : register(t13);
+ByteAddressBuffer src14 : register(t14);
+ByteAddressBuffer src15 : register(t15);
+// The count, 12 bytes of nothing, then per job: source (bits 0-3), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
 // record's offset in the source; its place in the scratch buffer; nothing.
-ByteAddressBuffer jobs : register(t4);
+ByteAddressBuffer jobs : register(t16);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
@@ -50,11 +62,53 @@ groupshared uint mesh_max[64];
 groupshared uint mesh_sum[64];
 groupshared uint fits[1024];
 groupshared uint fast_all_fit;
-uint load(uint source, uint at) {
-    if (source == 0) return src0.Load(at);
-    if (source == 1) return src1.Load(at);
-    if (source == 2) return src2.Load(at);
-    return src3.Load(at);
+uint load1(uint source, uint at) {
+    if (source < 8u) {
+        if (source < 4u) {
+            if (source < 2u) return source == 0u ? src0.Load(at) : src1.Load(at);
+            return source == 2u ? src2.Load(at) : src3.Load(at);
+        }
+        if (source < 6u) return source == 4u ? src4.Load(at) : src5.Load(at);
+        return source == 6u ? src6.Load(at) : src7.Load(at);
+    }
+    if (source < 12u) {
+        if (source < 10u) return source == 8u ? src8.Load(at) : src9.Load(at);
+        return source == 10u ? src10.Load(at) : src11.Load(at);
+    }
+    if (source < 14u) return source == 12u ? src12.Load(at) : src13.Load(at);
+    return source == 14u ? src14.Load(at) : src15.Load(at);
+}
+uint3 load3(uint source, uint at) {
+    if (source < 8u) {
+        if (source < 4u) {
+            if (source < 2u) return source == 0u ? src0.Load3(at) : src1.Load3(at);
+            return source == 2u ? src2.Load3(at) : src3.Load3(at);
+        }
+        if (source < 6u) return source == 4u ? src4.Load3(at) : src5.Load3(at);
+        return source == 6u ? src6.Load3(at) : src7.Load3(at);
+    }
+    if (source < 12u) {
+        if (source < 10u) return source == 8u ? src8.Load3(at) : src9.Load3(at);
+        return source == 10u ? src10.Load3(at) : src11.Load3(at);
+    }
+    if (source < 14u) return source == 12u ? src12.Load3(at) : src13.Load3(at);
+    return source == 14u ? src14.Load3(at) : src15.Load3(at);
+}
+uint4 load4(uint source, uint at) {
+    if (source < 8u) {
+        if (source < 4u) {
+            if (source < 2u) return source == 0u ? src0.Load4(at) : src1.Load4(at);
+            return source == 2u ? src2.Load4(at) : src3.Load4(at);
+        }
+        if (source < 6u) return source == 4u ? src4.Load4(at) : src5.Load4(at);
+        return source == 6u ? src6.Load4(at) : src7.Load4(at);
+    }
+    if (source < 12u) {
+        if (source < 10u) return source == 8u ? src8.Load4(at) : src9.Load4(at);
+        return source == 10u ? src10.Load4(at) : src11.Load4(at);
+    }
+    if (source < 14u) return source == 12u ? src12.Load4(at) : src13.Load4(at);
+    return source == 14u ? src14.Load4(at) : src15.Load4(at);
 }
 uint add_sat_budget(uint a, uint b) {
     return (a > BUDGET || b > BUDGET || (BUDGET + 1u - a) <= b) ? (BUDGET + 1u) : (a + b);
@@ -74,22 +128,34 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // optimistically; budget overflow (rare slow path) zeroes rejected slots.
     for (uint slot = gi; slot < count; slot += 256u) {
         uint4 job = jobs.Load4(16 + slot * 16);
-        uint kind = (job.x >> 4) & 15;
-        uint words = min((job.x >> 8) & 15, 5);
+        uint src_id = job.x & 15u;
+        uint kind = (job.x >> 4) & 15u;
+        uint words = min((job.x >> 8) & 15u, 5u);
         uint record[5] = {0, 0, 0, 0, 0};
-        for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 3, job.y + w * 4);
+        if (words == 3u) {
+            uint3 r3 = load3(src_id, job.y);
+            record[0] = r3.x; record[1] = r3.y; record[2] = r3.z;
+        } else if (words >= 4u) {
+            uint4 r4 = load4(src_id, job.y);
+            record[0] = r4.x; record[1] = r4.y; record[2] = r4.z; record[3] = r4.w;
+            if (words == 5u) {
+                record[4] = load1(src_id, job.y + 16u);
+            }
+        } else {
+            for (uint w = 0u; w < words; w++) {
+                record[w] = load1(src_id, job.y + w * 4u);
+            }
         }
         uint cost = 0u;
         uint asked = 0u;
-        if (kind <= 1) {
+        if (kind <= 1u) {
             if (record[0] >= 1u << 23) {
                 record[0] = 0;
                 record[1] = 0;
             }
             record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
             cost = record[0] * record[1];
-        } else if (kind == 2) {
+        } else if (kind == 2u) {
             uint3 g = uint3(record[0], record[1], record[2]);
             g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
@@ -114,12 +180,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         costs[slot] = cost;
         local_sum = add_sat_budget(local_sum, cost);
         local_max = max(local_max, cost);
-        if (kind > 2) {
+        if (kind > 2u) {
             local_mesh_max = max(local_mesh_max, asked);
             local_mesh_sum += min(asked, 1u << 24);
         }
-        for (uint s = 0; s < words; s++) {
-            dst_args.Store(job.z + s * 4, record[s]);
+        if (words == 3u) {
+            dst_args.Store3(job.z, uint3(record[0], record[1], record[2]));
+        } else if (words >= 4u) {
+            dst_args.Store4(job.z, uint4(record[0], record[1], record[2], record[3]));
+            if (words == 5u) {
+                dst_args.Store(job.z + 16u, record[4]);
+            }
+        } else {
+            for (uint s = 0u; s < words; s++) {
+                dst_args.Store(job.z + s * 4u, record[s]);
+            }
         }
     }
     // SM 6.0 wave-level reduction (split-16-bit exact saturating sum prevents
@@ -276,6 +351,11 @@ impl Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
         Table { at: at as usize, base, sources, ..Table::default() }
+    }
+
+    /// Whether this batch reads argument records from host copy `id`.
+    pub(crate) fn has_source(&self, id: u64) -> bool {
+        id != 0 && self.sources.contains(&id)
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`

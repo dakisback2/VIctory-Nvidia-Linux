@@ -1350,8 +1350,112 @@ impl Shadow {
         *before = make(card.size);
         if before.is_some() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            let total_pieces = (card.size / PIECE as u64 + 2) as usize;
+            let mut bits = card.pending_rehash.lock().unwrap_or_else(|e| e.into_inner());
+            bits.clear();
+            bits.resize(total_pieces.div_ceil(64), u64::MAX);
+            let rem = total_pieces % 64;
+            if rem != 0
+                && let Some(last) = bits.last_mut()
+            {
+                *last = (1u64 << rem) - 1;
+            }
         }
         before.is_some()
+    }
+
+    /// Marks every 64 KiB piece touched by CPU-dirty offset `ranges` as needing
+    /// re-hash before it is next compared by `CARD_COMPARE`.
+    pub(crate) fn mark_pending_rehash_ranges(&self, ranges: &[(usize, usize)]) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let mut bits = card.pending_rehash.lock().unwrap_or_else(|e| e.into_inner());
+        if bits.is_empty() {
+            return;
+        }
+        let max_piece = bits.len() * 64;
+        let start = self.start as usize;
+        let len = self.len as usize;
+        let base_piece = start / PIECE;
+        let mut last_marked = usize::MAX;
+        for &(from, to) in ranges {
+            let to = to.min(len);
+            let from = from.min(to.saturating_sub(1));
+            if from >= to {
+                continue;
+            }
+            let p_lo = (start + from) / PIECE - base_piece;
+            let p_hi = (start + to - 1) / PIECE - base_piece;
+            if p_lo == p_hi && p_lo == last_marked {
+                continue;
+            }
+            for p in p_lo..=p_hi {
+                if p < max_piece {
+                    bits[p / 64] |= 1u64 << (p % 64);
+                }
+            }
+            last_marked = p_hi;
+        }
+    }
+
+    /// Marks a single 64 KiB `piece` as needing re-hash (used on non-relay
+    /// `mode == 1` compare when a shader changed a piece without updating `before`).
+    pub(crate) fn mark_pending_rehash_piece(&self, piece: u32) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let mut bits = card.pending_rehash.lock().unwrap_or_else(|e| e.into_inner());
+        let p = piece as usize;
+        if p / 64 < bits.len() {
+            bits[p / 64] |= 1u64 << (p % 64);
+        }
+    }
+
+    /// Takes (and clears) the sorted unique 64 KiB piece indices in
+    /// `pending_rehash` that intersect `declared` title-address ranges.
+    pub(crate) fn take_pending_rehash_for(&self, declared: &[(usize, usize)]) -> Vec<u32> {
+        let Some(card) = &self.card else {
+            return Vec::new();
+        };
+        let mut bits = card.pending_rehash.lock().unwrap_or_else(|e| e.into_inner());
+        if bits.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &(addr, end) in declared {
+            let Some(span) = self.card_span(addr, end) else {
+                continue;
+            };
+            let first = span.first as usize;
+            let last = first + span.pieces as usize;
+            let mut p = first;
+            while p < last {
+                let word_idx = p / 64;
+                let Some(word) = bits.get_mut(word_idx) else {
+                    break;
+                };
+                if *word == 0 {
+                    p = (word_idx + 1) * 64;
+                    continue;
+                }
+                let bit = p % 64;
+                let end_bit = (last - word_idx * 64).min(64);
+                let mask = if end_bit == 64 { !0u64 } else { (1u64 << end_bit) - 1 } & !((1u64 << bit) - 1);
+                let mut hit = *word & mask;
+                if hit != 0 {
+                    *word &= !hit;
+                    while hit != 0 {
+                        let tz = hit.trailing_zeros() as usize;
+                        out.push((word_idx * 64 + tz) as u32);
+                        hit &= hit - 1;
+                    }
+                }
+                p = word_idx * 64 + end_bit;
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// The declared range `[address, end)` as the compare on the card
@@ -1520,6 +1624,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 self_weak: std::sync::OnceLock::new(),
+                pending_rehash: Mutex::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }

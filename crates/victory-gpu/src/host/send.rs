@@ -320,8 +320,9 @@ impl Own {
         self.total_bytes
     }
 
-    /// Records the sends into `list`, starting from the common state. Those
-    /// with a "before" are left readable by compute shaders.
+    /// Records the sends into `list`, starting from the common state. Shadows
+    /// whose buffer raw pointer is in `rehashed` are left readable by compute
+    /// shaders; all other buffers decay back to `COMMON` at list submission end.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -330,6 +331,7 @@ impl Own {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
+        rehashed: &[*mut std::ffi::c_void],
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -347,7 +349,7 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let hashed = rehashed.contains(&shadow.buffer.as_raw());
             if let Some(was) = state
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)

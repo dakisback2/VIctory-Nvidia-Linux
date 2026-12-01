@@ -761,6 +761,7 @@ mod land_tests {
             sent: Mutex::default(),
             touched: Default::default(),
             self_weak: std::sync::OnceLock::new(),
+            pending_rehash: Mutex::default(),
             size: len as u64,
         });
         Some(shadow)
