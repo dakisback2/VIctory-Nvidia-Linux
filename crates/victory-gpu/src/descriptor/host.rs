@@ -1272,12 +1272,45 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bytes per element and typed integer format bits of a buffer view, decoded
-/// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
-fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
+/// Integer format flags (`VIEW_INTEGER` / `VIEW_SIGNED`) for a host DXGI format.
+fn integer_format_kind(format: u32) -> u32 {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+/// Host DXGI format of a non-buffer texture view, if known.
+fn texture_view_format(view: &View) -> Option<u32> {
+    const BUFFER: u32 = 1;
+    let (resource, explicit) = match view {
+        View::Shader(r, desc) if desc.is_none_or(|d| d[1] != BUFFER) => (*r, desc.map_or(0, |d| d[0])),
+        View::Unordered(r, _, desc) if desc.is_none_or(|d| d[1] != BUFFER) => {
+            (*r, desc.map_or(0, |d| d[0]))
+        }
+        View::Placed(_, resource, desc) if resource[0] != BUFFER => {
+            let fmt = if desc[0] != 0 { desc[0] } else { resource[8] };
+            return (fmt != 0).then(|| crate::resource::pc_format(fmt));
+        }
+        _ => return None,
+    };
+    if explicit != 0 {
+        return Some(crate::resource::pc_format(explicit));
+    }
+    let tex = crate::resource::host_resource(resource as crate::object::This)?;
+    // SAFETY: live host resource.
+    let fmt = unsafe { tex.GetDesc().Format.0 as u32 };
+    (fmt != 0).then_some(fmt)
+}
+
+/// Bytes per element (buffers only) and typed integer format bits (buffers and
+/// textures) of a view, decoded in a single pass; `(None, 0)` if neither applies.
+fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     let Some((stride, raw, format)) = view_elements(view) else {
-        return (None, 0);
+        let kind = texture_view_format(view).map_or(0, integer_format_kind);
+        return (None, kind);
     };
     let bytes = if stride > 0 {
         stride
@@ -1287,11 +1320,7 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     };
     let kind = if stride == 0 && !raw {
-        match format {
-            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
-            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
-            _ => 0,
-        }
+        integer_format_kind(format)
     } else {
         0
     };
@@ -4934,17 +4963,18 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            desc.Filter = crate::sampler::filter_for_host(desc.Filter, host.aniso_point_mip_supported);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, host.aniso_point_mip_supported);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -5905,6 +5935,41 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+    }
+
+    /// Texture views of integer formats (e.g. R32_UINT RGB9E5/bitmask UAVs,
+    /// R16_UINT/R8_UINT depth-stencil twins) are marked in `SLOT_STRIDES`
+    /// without being treated as buffers (`view_stride == None`), while float
+    /// and normalized texture views stay unmarked (`0`) for `nan_guard`.
+    #[test]
+    fn integer_texture_views_are_marked_in_the_table_of_strides() {
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        let tex_uav = |format| View::Unordered(0, 0, Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let tex_srv = |format| View::Shader(0, Some([format, 4, 5768, 0, 1, 0, 0, 0, 0, 0]));
+        let placed_tex = |res_fmt, view_fmt| {
+            let mut res = [0u32; 14];
+            res[0] = 3; // TEXTURE2D
+            res[8] = res_fmt;
+            let mut desc = [0u32; 16];
+            desc[0] = view_fmt;
+            desc[1] = 4; // TEXTURE2D
+            View::Placed(true, res, desc)
+        };
+        assert_eq!(view_stride(&tex_uav(42)), None, "texture UAV has no buffer stride");
+        assert_eq!(view_kind(&tex_uav(42)), VIEW_INTEGER, "R32_UINT");
+        assert_eq!(view_kind(&tex_uav(57)), VIEW_INTEGER, "R16_UINT");
+        assert_eq!(view_kind(&tex_uav(62)), VIEW_INTEGER, "R8_UINT");
+        assert_eq!(view_kind(&tex_uav(12)), VIEW_INTEGER, "R16G16B16A16_UINT");
+        assert_eq!(view_kind(&tex_uav(43)), VIEW_INTEGER | VIEW_SIGNED, "R32_SINT");
+        assert_eq!(view_kind(&tex_uav(26)), 0, "R11G11B10_FLOAT");
+        assert_eq!(view_kind(&tex_uav(10)), 0, "R16G16B16A16_FLOAT");
+        assert_eq!(view_kind(&tex_uav(41)), 0, "R32_FLOAT");
+        assert_eq!(view_kind(&tex_uav(28)), 0, "R8G8B8A8_UNORM");
+        assert_eq!(view_kind(&tex_uav(67)), 0, "R9G9B9E5_SHAREDEXP");
+        assert_eq!(view_kind(&tex_srv(42)), VIEW_INTEGER, "R32_UINT SRV");
+        assert_eq!(view_kind(&placed_tex(42, 0)), VIEW_INTEGER, "placed texture inherits resource format");
+        assert_eq!(view_kind(&placed_tex(39, 42)), VIEW_INTEGER, "placed typeless viewed as R32_UINT");
+        assert_eq!(view_kind(&placed_tex(39, 41)), 0, "placed typeless viewed as R32_FLOAT");
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in

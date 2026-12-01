@@ -491,7 +491,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
+    let st = structure::structure_for(&p, native.stage == HwStage::Ps);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
@@ -930,7 +930,7 @@ pub fn emit(
         return original;
     }
     let p = ir::thread_edges(p, &edges)?;
-    let st = structure::structure(&p)?;
+    let st = structure::structure_for(&p, native.stage == HwStage::Ps)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
@@ -3009,7 +3009,7 @@ mod barycentric_tests {
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
         let res = resource::track(&p, &native.layout, native.stage, None)?;
         let io = io::raise(&p, &native)?;
-        let st = structure::structure(&p)?;
+        let st = structure::structure_for(&p, true)?;
         emit(&c, &native, &p, &st, &io, &res)
     }
 

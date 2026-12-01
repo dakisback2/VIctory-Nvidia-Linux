@@ -61,6 +61,9 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Whether the host device supports anisotropic filtering with point mip
+    /// sampling (`D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`).
+    pub(crate) aniso_point_mip_supported: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -984,7 +987,17 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        tracing::info!("host D3D12 device ready");
+        let mut options19 = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // Older runtimes may not recognize OPTIONS19; that means no support.
+        let aniso_point_mip_supported = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options19).cast(),
+                size_of_val(&options19) as u32,
+            )
+            .is_ok()
+            && options19.AnisoFilterWithPointMipSupported.as_bool();
+        tracing::info!(aniso_point_mip_supported, "host D3D12 device ready");
         Ok(Host {
             device,
             queue,
@@ -1002,6 +1015,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            aniso_point_mip_supported,
         })
     }
 }
@@ -7306,6 +7320,8 @@ impl HostList {
     fn prelude(&self) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        const DEPTH_WRITE: u32 = 0x10;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
@@ -7327,34 +7343,65 @@ impl HostList {
         }
         drop(twins);
         // A copy runs with its textures in the copy states: each moves
-        // there from its real state, and from there to the state the list
-        // starts with (back to its real state if the list does not use it).
+        // there from its real state, and (after any depth-plane pass for
+        // twin -> depth syncs on 2-plane depth+stencil textures) from there
+        // to the state the list starts with (or back to its real state if
+        // the list does not track it).
         let mut to_copy = Vec::new();
+        let mut to_plane = Vec::new();
         let mut barriers = Vec::new();
         let mut copying = std::collections::HashMap::new();
         for (depth, twin, colour) in &syncs {
+            let has_plane = !*colour && twin.plane.is_some();
             let (from, to) = if *colour {
                 (depth, &twin.colour)
             } else {
                 (&twin.colour, depth)
             };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+            for (texture, state, final_state) in [
+                (from, COPY_SOURCE, COPY_SOURCE),
+                (to, COPY_DEST, if has_plane { DEPTH_WRITE } else { COPY_DEST }),
+            ] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
                 let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
+                copying.insert(key, final_state);
                 if real != state {
                     to_copy.push(transition(
                         &texture.texture,
                         host_state(real),
                         host_state(state),
                     ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
-                    }
+                }
+                if !states.contains_key(&key) && final_state != real {
+                    barriers.push(transition(
+                        &texture.texture,
+                        host_state(final_state),
+                        host_state(real),
+                    ));
+                }
+            }
+            if has_plane && let Some(plane) = &twin.plane {
+                to_plane.push(transition(
+                    &depth.texture,
+                    host_state(COPY_DEST),
+                    host_state(DEPTH_WRITE),
+                ));
+                let key = std::sync::Arc::as_ptr(plane) as usize;
+                let real = plane.state.load(Ordering::Relaxed);
+                copying.insert(key, PIXEL_SHADER_RESOURCE);
+                if real != PIXEL_SHADER_RESOURCE {
+                    to_plane.push(transition(
+                        &plane.texture,
+                        host_state(real),
+                        host_state(PIXEL_SHADER_RESOURCE),
+                    ));
+                }
+                if !states.contains_key(&key) && PIXEL_SHADER_RESOURCE != real {
+                    barriers.push(transition(
+                        &plane.texture,
+                        host_state(PIXEL_SHADER_RESOURCE),
+                        host_state(real),
+                    ));
                 }
             }
         }
@@ -7384,6 +7431,14 @@ impl HostList {
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                if !to_plane.is_empty() {
+                    list.ResourceBarrier(&to_plane);
+                }
+                for (depth, twin, colour) in &syncs {
+                    if !*colour && let Some(plane) = &twin.plane {
+                        record_plane_pass(list, &depth.texture, &plane.texture);
+                    }
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);

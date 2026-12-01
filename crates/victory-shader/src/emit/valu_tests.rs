@@ -3084,3 +3084,173 @@ fn mirror_haze_sdwa_xad_brev_omod_dpp_match_rdna2() {
         },
     );
 }
+
+/// Hardware RTX/D3D12 regression test for GTA 6 pixel shader `43e24028` pattern:
+/// `s_mov_b32 s6, exec_lo; s_wqm_b32 exec_lo, exec_lo; s_andn2_b32 s0, exec_lo, s6`
+/// followed by `v_cndmask_b32` + quad DPP sum must detect helper lanes on silhouette
+/// triangle edges (>0) while reporting 0 on fully covered interior 2x2 quads.
+#[cfg(windows)]
+#[test]
+fn pixel_wqm_andn2_detects_helper_lanes_on_gpu() {
+    use super::bitcode::{Attr, Term};
+    use super::container::{self, SigElement};
+    use super::host::{Draw, Host};
+    use super::{Container, FourCC};
+
+    let cnd = 128 | (129 << 9) | (0 << 18); // src0=0, src1=1, src2=s0
+    let words: [u32; 15] = [
+        0xBE86_037E, // s_mov_b32 s6, exec_lo
+        0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+        0x8A00_067E, // s_andn2_b32 s0, exec_lo, s6  (helper lanes!)
+        0xD501_0000,
+        cnd,         // v_cndmask_b32 v0, 0, 1, s0   (v0 = isHelperLane ? 1 : 0)
+        0x4A00_00FA,
+        0xFF08_B100, // v_add_nc_u32_dpp v0, v0, v0 quad_perm:[1,0,3,2] bound_ctrl:1
+        0x4A00_00FA,
+        0xFF08_4E00, // v_add_nc_u32_dpp v0, v0, v0 quad_perm:[2,3,0,1] bound_ctrl:1
+        0x7E02_0D00, // v_cvt_f32_u32 v1, v0
+        0x7E04_02F2, // v_mov_b32 v2, 1.0  (covered-pixel sentinel in G/B/A)
+        0x877E_067E, // s_and_b32 exec_lo, exec_lo, s6 (Exact mode before export)
+        0xF800_180F,
+        0x0202_0201, // exp mrt0 v1, v2, v2, v2 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let target = SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 15,
+        half: false,
+    };
+    let osg1 = container::signature(&[target], false);
+    let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+    let c = Container::parse(&bytes).unwrap();
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure_for(&p, true).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let ps = super::emit(&c, &native, &p, &st, &io, &res).expect("emit PS");
+
+    // Simple passthrough VS: reads POSITION (float4) and emits SV_Position.
+    let vs = {
+        let mut s = super::shader::Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let undef = s.m.undef(s.t.i32);
+        for col in 0..4u8 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), undef];
+            let v = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &args);
+            let sargs = [s.m.i32(0), s.m.i32(0), s.m.i8(col), v];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &sargs);
+        }
+        s.inputs = vec![SigElement {
+            name: "POSITION".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        }];
+        s.outputs = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        }];
+        s.m.terminate(b, Term::Ret);
+        super::HostShader {
+            stage: HwStage::Vs,
+            dxil: s.finish(),
+            user_data: vec![],
+            samplers: vec![],
+            static_samplers: vec![],
+            root_cbvs: vec![],
+            root_srvs: vec![],
+            root_uavs: vec![],
+            root_indexed_views: vec![],
+            half_views: vec![],
+            tlas_srvs: vec![],
+        }
+    };
+    if let Ok(mut v) =
+        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+    {
+        v.validate(&mut ps.dxil.clone()).expect("PS DXIL validation");
+        v.validate(&mut vs.dxil.clone()).expect("VS DXIL validation");
+    }
+
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no hardware D3D12 device; skipped");
+        return;
+    };
+    let (root, pso) = host.pipeline(&vs, &ps).expect("pipeline");
+    // Upper-left half-screen triangle on 4x4 target:
+    // - Quad (0..2, 0..2) is 4/4 covered -> 0 helper lanes.
+    // - Quads (2..4, 0..2) and (0..2, 2..4) straddle the diagonal -> >0 helper lanes.
+    // - Quad (2..4, 2..4) is uncovered -> sentinel G == 0.0.
+    let verts: [f32; 12] = [
+        -1.0,  1.0, 0.0, 1.0,
+         1.0,  1.0, 0.0, 1.0,
+        -1.0, -1.0, 0.0, 1.0,
+    ];
+    let pixels = host
+        .draw(
+            &root,
+            &pso,
+            &Draw {
+                roots: vec![],
+                textures: &[],
+                samplers: &[],
+                vertices: &verts,
+                stride: 16,
+                size: (4, 4),
+                mesh_groups: 0,
+            },
+        )
+        .expect("draw");
+    // Verify rasterization coverage sentinel first.
+    assert_eq!(pixels[0][1], 1.0, "pixel (0,0) must be covered: {pixels:?}");
+    assert_eq!(pixels[2][1], 1.0, "pixel (2,0) must be covered: {pixels:?}");
+    assert_eq!(pixels[8][1], 1.0, "pixel (0,2) must be covered: {pixels:?}");
+    assert_eq!(pixels[15][1], 0.0, "pixel (3,3) must be uncovered: {pixels:?}");
+    // (0,0) is in the fully-covered interior quad (0 helper lanes).
+    assert_eq!(pixels[0][0], 0.0, "interior quad (0,0) must have 0 helper lanes: {pixels:?}");
+    // (2,0) and (0,2) are covered pixels in partially-covered silhouette quads.
+    assert!(
+        pixels[2][0] >= 1.0 && pixels[2][0] <= 3.0,
+        "silhouette quad (2,0) must report 1..3 helper lanes via s_wqm+s_andn2: {pixels:?}"
+    );
+    assert!(
+        pixels[8][0] >= 1.0 && pixels[8][0] <= 3.0,
+        "silhouette quad (0,2) must report 1..3 helper lanes via s_wqm+s_andn2: {pixels:?}"
+    );
+}

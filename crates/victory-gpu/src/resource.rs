@@ -5413,4 +5413,237 @@ void main() {
         assert_eq!(slot::<Release>(source, 0x10)(source), 0);
         assert!(aliases_of_addr(source as usize).is_empty());
     }
+
+    /// Cross-list twin reconciliation in `HostList::prelude()` must run
+    /// `record_plane_pass` (not only `record_twin_copy`) when a prior list left
+    /// a 2-plane depth+stencil twin ahead of `depth` and the next list reads `depth`.
+    #[cfg(windows)]
+    #[test]
+    fn prelude_syncs_depth_plane_twin_across_lists() {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        const DEPTH_WRITE: u32 = 0x10;
+        const COPY_SOURCE: u32 = 0x800;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: 6, // ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+            ..texture(4, 4, 118, 1) // D16_UNORM_S8_UINT -> R24G8 depth + R16 plane twin
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                DEPTH_WRITE,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth,
+            ),
+            S_OK
+        );
+        let host_depth = host_resource(depth).unwrap();
+        let Some(tw) = twin(depth) else {
+            return;
+        };
+        let Some(plane) = twin_plane_resource(depth) else {
+            return;
+        };
+
+        // Upload known class value 128 into every texel of `twin.plane` (R16 typeless).
+        let class: u16 = 128;
+        let mut pattern = vec![0u8; 1024];
+        for row in 0..4usize {
+            for col in 0..4usize {
+                let at = row * 256 + col * 2;
+                pattern[at..at + 2].copy_from_slice(&class.to_le_bytes());
+            }
+        }
+        let (upload, data) = host.upload_buffer(1024).unwrap();
+        // SAFETY: mapped 1024-byte upload buffer.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024) };
+        let readback: ID3D12Resource = {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let bdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made = None;
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &bdesc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+            }
+            made.unwrap()
+        };
+
+        let whole = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let rows = |buffer: &ID3D12Resource, format: i32| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(format),
+                        Width: 4,
+                        Height: 4,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+
+        // List 1: clear `depth` to 0.0 and populate `twin.plane` with class=128.
+        let prep = host.new_list().unwrap();
+        let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let dsv = host.dsv(host_depth, Some(&dsv_desc));
+        let moved = crate::host::transition;
+        unsafe {
+            prep.list.ClearDepthStencilView(
+                dsv,
+                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                0.0,
+                0,
+                None,
+            );
+            prep.list.ResourceBarrier(&[moved(
+                plane,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            prep.list.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, 53), None);
+            prep.list.ResourceBarrier(&[moved(
+                plane,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        prep.close();
+        host.execute(&[&prep]);
+
+        // Simulate a prior list leaving `depth` behind `twin` (bit 0 = 1).
+        tw.behind.store(1, Ordering::Relaxed);
+
+        // List 2: uses `depth` directly (`needs[0] = true`), so `prelude()`
+        // must copy `twin.colour` AND run `record_plane_pass(depth, plane)`.
+        let reader = host.new_list().unwrap();
+        assert!(reader.twin_use(depth, false, false));
+        crate::list::ensure_state(&reader, depth, COPY_SOURCE);
+        unsafe {
+            reader
+                .list
+                .CopyTextureRegion(&rows(&readback, 44), 0, 0, 0, &whole(host_depth), None);
+        }
+        reader.close();
+        host.execute(&[&reader]);
+
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut mapped))
+                .unwrap();
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 1024);
+            let expected_z = ((f32::from(class) * f32::from_bits(0x3780_0080)) * 16_777_215.0)
+                .round() as u32;
+            for row in 0..4usize {
+                for col in 0..4usize {
+                    let at = row * 256 + col * 4;
+                    let word = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                    let z24 = word & 0x00FF_FFFF;
+                    assert!(
+                        z24.abs_diff(expected_z) <= 1,
+                        "prelude must sync depth plane via record_plane_pass at ({col},{row}): got z24={z24:#x}, expected ~{expected_z:#x}"
+                    );
+                }
+            }
+            readback.Unmap(0, None);
+        }
+
+        assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
+    }
+
+    /// A resource-specific UAV barrier on a 2-plane depth+stencil texture must
+    /// emit UAV barriers on both `twin.colour` (stencil) and `twin.plane` (depth).
+    #[cfg(windows)]
+    #[test]
+    fn uav_barrier_on_two_plane_depth_covers_both_colour_and_plane_twins() {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: 6, // ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+            ..texture(4, 4, 118, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                0x10, // DEPTH_WRITE
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth,
+            ),
+            S_OK
+        );
+        let Some(colour) = twin_resource(depth) else {
+            return;
+        };
+        let Some(plane) = twin_plane_resource(depth) else {
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let uav = crate::list::Barrier {
+            kind: 2,
+            flags: 0,
+            first: depth,
+            second: 0,
+            last: 0,
+        };
+        let mut out = Vec::new();
+        crate::list::push_host_barriers(&list, &uav, &mut out);
+        assert_eq!(out.len(), 2, "expected UAV barriers for both stencil and depth twins");
+        assert_eq!(out[0].kind, 2);
+        assert_eq!(out[1].kind, 2);
+        assert_eq!(out[0].first, colour.as_raw().cast_const().cast());
+        assert_eq!(out[1].first, plane.as_raw().cast_const().cast());
+        list.close();
+        assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
+    }
 }

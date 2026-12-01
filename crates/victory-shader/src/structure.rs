@@ -44,6 +44,8 @@ pub enum Atom {
     Phi(Value),
     /// `s_wqm` result: some lane of the quad is in the source mask.
     Quad(Value),
+    /// Pixel shader entry EXEC: this lane is a covered (non-helper) pixel.
+    Live,
     /// A mask the pass cannot see into (loaded, built from scalars, an
     /// EXEC write it does not follow): the lane's bit of the register pair
     /// this value is a dword of.
@@ -554,6 +556,8 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// Source lane boolean of each `s_wqm` that produced an [`Atom::Quad`].
+    pub quad_src: HashMap<Value, Bool>,
 }
 
 impl Structured {
@@ -568,7 +572,14 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_wide(program, &HashSet::new())
+    structure_for(program, false)
+}
+
+/// Builds the per-lane form of `program`. For pixel shaders (`pixel == true`)
+/// that use `s_wqm`, entry `EXEC` is distinguished from whole-quad `EXEC` via
+/// [`Atom::Live`] (`!isHelperLane()`).
+pub fn structure_for(program: &Program, pixel: bool) -> Result<Structured, ShaderError> {
+    structure_wide_for(program, &HashSet::new(), pixel)
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has
@@ -580,7 +591,15 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
-    let mut l = Lanes::new(program)?;
+    structure_wide_for(program, wide, false)
+}
+
+fn structure_wide_for(
+    program: &Program,
+    wide: &HashSet<usize>,
+    pixel: bool,
+) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, pixel)?;
     l.wide = wide.clone();
     loop {
         let execs = l.masks_in_order();
@@ -648,15 +667,22 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// Pixel shader mode: when the program uses `s_wqm`, entry `EXEC` is
+    /// [`Atom::Live`] (`!isHelperLane()`) rather than `Bool::TRUE`.
+    pixel: bool,
+    /// Entry `Atom::Live` boolean in the current pass, if enabled.
+    live: Option<Bool>,
+    /// Source lane boolean of each `s_wqm` that produced an [`Atom::Quad`].
+    quad_src: HashMap<Value, Bool>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
-/// incoming mask held (or failed) on its edge.
+/// incoming mask matched `value` on its edge.
 struct Join {
     block: usize,
     /// The phi value naming the join.
     id: Value,
-    value: bool,
+    value: Bool,
     derived: bool,
     args: Vec<Key>,
 }
@@ -682,7 +708,7 @@ struct SopMasks {
 const MAX_ROUNDS: usize = 256;
 
 impl<'a> Lanes<'a> {
-    fn new(p: &'a Program) -> Result<Self, ShaderError> {
+    fn new(p: &'a Program, pixel: bool) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
         let order = crate::ir::reverse_postorder(blocks);
         let mut index = vec![usize::MAX; blocks.len()];
@@ -728,6 +754,9 @@ impl<'a> Lanes<'a> {
             wide: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            pixel,
+            live: None,
+            quad_src: HashMap::new(),
         })
     }
 
@@ -745,12 +774,20 @@ impl<'a> Lanes<'a> {
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
         self.active.clear();
+        self.live = None;
+        self.quad_src.clear();
     }
 
     /// Lane masks, branch conditions and forward-edge knowledge, block by
     /// block in reverse postorder; returns EXEC at each instruction reading it.
     fn masks_in_order(&mut self) -> Vec<Vec<Option<Bool>>> {
         let p = self.p;
+        let has_wqm = self.pixel
+            && p.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| matches!(i.name(), "s_wqm_b32" | "s_wqm_b64"))
+            });
         let input = |reg| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
         if let Some(lo) = input(Reg::S(EXEC)) {
             let hi = if p.wave64 {
@@ -758,7 +795,14 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            let entry_exec = if has_wqm {
+                let live = self.b.atom(Atom::Live, 0);
+                self.live = Some(live);
+                live
+            } else {
+                Bool::TRUE
+            };
+            self.masks.insert((lo, hi), entry_exec);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
@@ -840,7 +884,7 @@ impl<'a> Lanes<'a> {
                 for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
                     let (q, taken) = self.incoming[block][n];
                     let e = self.edge(cond[q], q, taken);
-                    let (mut m, d) = self.mask(a);
+                    let (m, d) = self.mask(a);
                     if !was_derived
                         && d
                         && !self.derived_phis.contains(&id)
@@ -848,10 +892,15 @@ impl<'a> Lanes<'a> {
                     {
                         new_derived.push(id);
                     }
-                    if !value {
-                        m = self.b.not(m);
-                    }
-                    if !failed && !self.b.implies(e, m) {
+                    let same = if value == Bool::TRUE {
+                        m
+                    } else if value == Bool::FALSE {
+                        self.b.not(m)
+                    } else {
+                        let diff = self.b.xor(m, value);
+                        self.b.not(diff)
+                    };
+                    if !failed && !self.b.implies(e, same) {
                         wrong.push(id);
                         failed = true;
                     }
@@ -899,6 +948,7 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
+        let live = self.live;
         let guards: Vec<Vec<Option<Bool>>> = blocks
             .iter()
             .enumerate()
@@ -906,6 +956,7 @@ impl<'a> Lanes<'a> {
                 // Reachability is fixed within the block. Vector instructions
                 // with the same EXEC therefore need the same guard.
                 let mut last_guard = None;
+                let live_cond = live.map(|l| b.and(cond[n], l));
                 block
                     .insts
                     .iter()
@@ -914,6 +965,11 @@ impl<'a> Lanes<'a> {
                         (None, _)
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
+                        }
+                        (&Some(e), Fields::Exp { .. }) if let Some(lc) = live_cond => {
+                            // Pixel exports only write for live (non-helper) lanes;
+                            // helper lanes are ignored by hardware regardless.
+                            (!b.implies(lc, e)).then(|| b.given(e, lc))
                         }
                         (&Some(e), _) => {
                             if let Some((prev, guard)) = last_guard
@@ -980,6 +1036,7 @@ impl<'a> Lanes<'a> {
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
             phi_masks,
+            quad_src: self.quad_src,
             bools: self.b,
             exits,
             guards,
@@ -1036,13 +1093,26 @@ impl<'a> Lanes<'a> {
         // or referenced by any structured control-flow / guard / SCC BDD.
         let mut mask_roots: HashSet<Value> = HashSet::new();
         let seed_bdd = |b: Bool, roots: &mut HashSet<Value>| {
-            for atom in self.b.support(b) {
-                let id = match atom {
-                    Atom::Phi(id) | Atom::Lane(id) | Atom::Opaque(id) | Atom::Quad(id) => id,
-                    Atom::Uniform(_) | Atom::Constant(_) => continue,
-                };
-                if mask_by_lo.contains_key(&id) {
-                    roots.insert(id);
+            let mut q = vec![b];
+            let mut seen_b = HashSet::new();
+            while let Some(cur) = q.pop() {
+                if !seen_b.insert(cur) {
+                    continue;
+                }
+                for atom in self.b.support(cur) {
+                    let id = match atom {
+                        Atom::Phi(id) | Atom::Lane(id) | Atom::Opaque(id) => id,
+                        Atom::Quad(id) => {
+                            if let Some(&src) = self.quad_src.get(&id) {
+                                q.push(src);
+                            }
+                            id
+                        }
+                        Atom::Uniform(_) | Atom::Constant(_) | Atom::Live => continue,
+                    };
+                    if mask_by_lo.contains_key(&id) {
+                        roots.insert(id);
+                    }
                 }
             }
         };
@@ -1165,7 +1235,7 @@ impl<'a> Lanes<'a> {
                                 | Atom::Lane(id)
                                 | Atom::Opaque(id)
                                 | Atom::Quad(id) => id,
-                                Atom::Uniform(_) | Atom::Constant(_) => continue,
+                                Atom::Uniform(_) | Atom::Constant(_) | Atom::Live => continue,
                             };
                             if mask_by_lo.contains_key(&id) && mask_roots.insert(id) {
                                 work.push(id);
@@ -1369,11 +1439,26 @@ impl<'a> Lanes<'a> {
             return Some((m, derived));
         }
         if !self.unresolved.contains(&id) {
-            for value in [true, false] {
+            let mut candidates = vec![Bool::TRUE, Bool::FALSE];
+            if let Some(&(_, m)) = forward.iter().find(|&&(e, _)| e != Bool::FALSE)
+                && m != Bool::TRUE
+                && m != Bool::FALSE
+                && self.b.vars(m).iter().all(|&v| self.b.born[v as usize] == 0)
+            {
+                candidates.push(m);
+            }
+            for value in candidates {
                 let b = &mut self.b;
                 let holds = forward.iter().all(|&(e, m)| {
-                    let m = if value { m } else { b.not(m) };
-                    b.implies(e, m)
+                    let same = if value == Bool::TRUE {
+                        m
+                    } else if value == Bool::FALSE {
+                        b.not(m)
+                    } else {
+                        let diff = b.xor(m, value);
+                        b.not(diff)
+                    };
+                    b.implies(e, same)
                 });
                 if holds {
                     self.joins.push(Join {
@@ -1383,8 +1468,7 @@ impl<'a> Lanes<'a> {
                         derived,
                         args,
                     });
-                    let m = if value { Bool::TRUE } else { Bool::FALSE };
-                    return Some((m, derived));
+                    return Some((value, derived));
                 }
             }
         }
@@ -1474,11 +1558,20 @@ impl<'a> Lanes<'a> {
             }
             "wqm" => {
                 let a = arg(0, self)?;
-                let lo = dst.or(exec_out)?.0;
-                let born = self.born(lo);
-                let q = self.b.atom(Atom::Quad(lo), born);
-                let r = self.b.or(a, q);
-                (r, Some(r))
+                if a == Bool::FALSE {
+                    (Bool::FALSE, Some(Bool::FALSE))
+                } else if a == Bool::TRUE || self.live.is_some_and(|l| a == l) {
+                    // In a pixel shader, every rasterized 2x2 quad has at least
+                    // one covered (live) lane, so WQM of entry EXEC is all lanes.
+                    (Bool::TRUE, Some(Bool::TRUE))
+                } else {
+                    let lo = dst.or(exec_out)?.0;
+                    let born = self.born(lo);
+                    let q = self.b.atom(Atom::Quad(lo), born);
+                    self.quad_src.insert(lo, a);
+                    let r = self.b.or(a, q);
+                    (r, Some(r))
+                }
             }
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
@@ -2351,5 +2444,94 @@ mod tests {
         assert!(!b.implies_atom(deep, other, true));
         assert!(b.implies_atom(Bool::FALSE, phi_atom, true));
         assert!(!b.implies_atom(Bool::TRUE, phi_atom, true));
+    }
+
+    #[test]
+    fn pixel_wqm_andn2_distinguishes_helper_lanes() {
+        // Exact GTA 6 43e24028 pattern: save entry EXEC (live pixels), expand
+        // to WQM, compute `exec & !saved` (helper lanes), restore Exact mode
+        // before exporting.
+        let cnd = 128 | (129 << 9) | (0 << 18);
+        let p = build(
+            &[
+                0xBE86_047E, // 0:  s_mov_b64 s[6:7], exec
+                0xBEFE_0A7E, // 4:  s_wqm_b64 exec, exec
+                0x8A80_067E, // 8:  s_andn2_b64 s[0:1], exec, s[6:7]
+                0xD501_0001,
+                cnd,         // 12: v_cndmask_b32 v1, 0, 1, s[0:1]
+                0x7D84_0080, // 20: v_cmp_eq_u32 vcc, 0, v0
+                0xBE82_0A6A, // 24: s_wqm_b64 s[2:3], vcc
+                0x87FE_067E, // 28: s_and_b64 exec, exec, s[6:7]
+                0xF800_180F,
+                0x0101_0101, // 32: exp mrt0 v1, v1, v1, v1 done vm
+                S_ENDPGM,    // 40: s_endpgm
+            ],
+            true,
+        );
+        let s = structure_for(&p, true).unwrap();
+        let saved = p.blocks[0].insts[0].write(Reg::S(6)).unwrap();
+        let wqm_exec = p.blocks[0].insts[1].write(Reg::S(EXEC)).unwrap();
+        let helper = p.blocks[0].insts[2].write(Reg::S(0)).unwrap();
+        let dyn_wqm = p.blocks[0].insts[5].write(Reg::S(2)).unwrap();
+
+        assert_eq!(
+            s.masks.get(&saved).and_then(|&m| s.bools.node(m)),
+            Some((Atom::Live, Bool::FALSE, Bool::TRUE)),
+            "saved entry EXEC must be Atom::Live"
+        );
+        assert_eq!(
+            s.masks.get(&wqm_exec),
+            Some(&Bool::TRUE),
+            "s_wqm of pixel entry EXEC covers all lanes in active quads"
+        );
+        assert_eq!(
+            s.masks.get(&helper).and_then(|&m| s.bools.node(m)),
+            Some((Atom::Live, Bool::TRUE, Bool::FALSE)),
+            "s_andn2(wqm_exec, entry_exec) must be !Atom::Live (helper lane)"
+        );
+        assert!(
+            s.quad_src.contains_key(&dyn_wqm),
+            "dynamic s_wqm must record its source mask for quad-OR lowering"
+        );
+        assert_eq!(
+            s.guards[0][7], None,
+            "pixel export under Exact (Atom::Live) EXEC must remain unguarded"
+        );
+    }
+
+    #[test]
+    fn join_folds_live_mask_across_dead_edge() {
+        // Pixel shader where a dead discard path (always-taken s_cbranch_scc0)
+        // brings s[6:7] = 0 into a join whose live predecessor brings s[6:7] = Atom::Live.
+        // The join must fold to Atom::Live so a subsequent `s_wqm_b64 exec, s[6:7]`
+        // still simplifies to Bool::TRUE.
+        let p = build(
+            &[
+                0xBE86_047E, // 0:  B0: s_mov_b64 s[6:7], exec
+                0xBEFE_0A7E, // 4:      s_wqm_b64 exec, exec
+                0x7D84_0080, // 8:      v_cmp_eq_u32 vcc, 0, v0
+                0xBF86_0003, // 12:     s_cbranch_vccz -> 28 (B3)
+                0x8A86_7E06, // 16: B1: s_andn2_b64 s[6:7], s[6:7], exec  (= 0, scc = 0)
+                0xBF84_0004, // 20:     s_cbranch_scc0 -> 40 (B4, always taken!)
+                0xBF82_0000, // 24: B2: s_branch -> 28 (dead edge into B3!)
+                0xBEFE_0A06, // 28: B3: s_wqm_b64 exec, s[6:7]
+                0xF800_180F,
+                0x0000_0000, // 32:     exp mrt0 v0, v0, v0, v0 done vm (offset 32..40)
+                S_ENDPGM,    // 40: B4: s_endpgm
+            ],
+            true,
+        );
+        let s = structure_for(&p, true).unwrap();
+        let wqm_block = p
+            .blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i.machine.offset == 28))
+            .expect("join block with s_wqm");
+        let wqm_exec = p.blocks[wqm_block].insts[0].write(Reg::S(EXEC)).unwrap();
+        assert_eq!(
+            s.masks.get(&wqm_exec),
+            Some(&Bool::TRUE),
+            "phi joining Atom::Live with dead 0 edge must fold to Atom::Live so s_wqm folds to TRUE"
+        );
     }
 }

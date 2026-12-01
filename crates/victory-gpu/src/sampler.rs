@@ -27,7 +27,7 @@ struct Fields {
 }
 
 impl Fields {
-    fn host(&self) -> D3D12_SAMPLER_DESC {
+    fn host(&self, aniso_point_mip_supported: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -43,7 +43,11 @@ impl Fields {
             _ => u32::from(compares),
         };
         let filter = if aniso {
-            0x55
+            if aniso_point_mip_supported {
+                0x54 | u32::from(self.mip == 2)
+            } else {
+                0x55
+            }
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
@@ -99,11 +103,22 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Adjusts a host `D3D12_FILTER` for devices without `AnisoFilterWithPointMipSupported`:
+/// degrades anisotropic point-mip (`0x54` + reduction bits) to linear-mip (`| 1`).
+pub(crate) fn filter_for_host(filter: D3D12_FILTER, aniso_point_mip_supported: bool) -> D3D12_FILTER {
+    let raw = filter.0 as u32;
+    if !aniso_point_mip_supported && raw & !0x180 == 0x54 {
+        D3D12_FILTER((raw | 1) as i32)
+    } else {
+        filter
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
-pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+pub(crate) fn console(words: &[u32; 27], aniso_point_mip_supported: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -118,7 +133,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host(aniso_point_mip_supported)
 }
 
 #[cfg(test)]
@@ -133,16 +148,48 @@ mod tests {
         w[3] = 2; // linear mips
         w[6..9].copy_from_slice(&[3, 3, 3]);
         w[10] = 1000.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.Filter.0, 0x5, "min point, mag and mip linear");
         assert_eq!(d.AddressW, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
         assert_eq!(d.MaxLOD, 1000.0);
         // A less-or-equal test makes a comparison sampler; never does not.
         w[16] = 4;
-        assert_eq!(console(&w).Filter.0, 0x85);
-        assert_eq!(console(&w).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+        assert_eq!(console(&w, true).Filter.0, 0x85);
+        assert_eq!(console(&w, true).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
         w[16] = 1;
-        assert_eq!(console(&w).Filter.0, 0x5);
+        assert_eq!(console(&w, true).Filter.0, 0x5);
+    }
+
+    #[test]
+    fn anisotropic_point_mip_preserved_when_supported() {
+        let mut w = [0u32; 27];
+        w[1] = 3; // anisotropic bilinear magnification
+        w[2] = 3; // anisotropic bilinear minification
+        w[10] = 1000.0f32.to_bits();
+        w[13] = 8;
+
+        for (mode, compare, base) in [
+            (0u32, 0u32, 0x54i32),
+            (0, 4, 0xD4),
+            (1, 0, 0x154),
+            (2, 0, 0x1D4),
+        ] {
+            w[5] = mode;
+            w[16] = compare;
+            for mip in [0u32, 1] {
+                w[3] = mip;
+                let supported = console(&w, true);
+                let fallback = console(&w, false);
+                assert_eq!(supported.Filter.0, base, "mode={mode} compare={compare} mip={mip}");
+                assert_eq!(fallback.Filter.0, base | 1, "mode={mode} compare={compare} mip={mip}");
+                assert_eq!(supported.MaxAnisotropy, 8);
+                assert_eq!(filter_for_host(supported.Filter, true), supported.Filter);
+                assert_eq!(filter_for_host(supported.Filter, false), fallback.Filter);
+            }
+            w[3] = 2; // linear mip always uses linear-mip anisotropic filter
+            assert_eq!(console(&w, true).Filter.0, base | 1);
+            assert_eq!(console(&w, false).Filter.0, base | 1);
+        }
     }
 
     #[test]
@@ -151,38 +198,38 @@ mod tests {
         w[3] = 0; // mip none
         w[9] = 3.0f32.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
 
         w[9] = f32::INFINITY.to_bits();
         w[10] = 8.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
 
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();
         w[10] = 1.0f32.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (4.0, 4.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = f32::INFINITY.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (0.0, D3D12_FLOAT32_MAX));
 
         w[9] = 2.5f32.to_bits();
         w[10] = f32::NAN.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!((d.MinLOD, d.MaxLOD), (2.5, 2.5));
 
         w[9] = f32::NEG_INFINITY.to_bits();
         w[10] = f32::NEG_INFINITY.to_bits();
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(
             (d.MinLOD, d.MaxLOD),
             (-D3D12_FLOAT32_MAX, -D3D12_FLOAT32_MAX)
@@ -195,7 +242,7 @@ mod tests {
         w[6..9].copy_from_slice(&[0, 6, 3]);
         w[11] = 24.0f32.to_bits();
         w[16] = 99;
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
@@ -206,7 +253,7 @@ mod tests {
         w[11] = (-24.0f32).to_bits();
         w[5] = 1; // minimum reduction
         w[16] = 4; // less-or-equal, ignored when reduction != 1
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
 
@@ -214,7 +261,7 @@ mod tests {
         w[5] = 0; // plain mode, reduction == 1 from compare == 4
         w[6..9].copy_from_slice(&[1, 4, 5]);
         w[16] = 4;
-        let d = console(&w);
+        let d = console(&w, true);
         assert_eq!(d.MipLODBias, 0.0);
         assert_eq!(
             [d.AddressU, d.AddressV, d.AddressW],
@@ -225,5 +272,37 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn anisotropic_point_mip_sampler_creates_on_host_device() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("sampler heap")
+        };
+        let mut w = [0u32; 27];
+        w[1] = 3; // aniso bilinear mag
+        w[2] = 3; // aniso bilinear min
+        w[3] = 1; // point mip
+        w[6..9].copy_from_slice(&[1, 1, 1]);
+        w[10] = 1000.0f32.to_bits();
+        w[13] = 8;
+        let desc = console(&w, host.aniso_point_mip_supported);
+        assert_eq!(
+            desc.Filter.0,
+            if host.aniso_point_mip_supported { 0x54 } else { 0x55 }
+        );
+        let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { host.device.CreateSampler(&desc, at) };
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

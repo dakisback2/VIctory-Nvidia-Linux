@@ -299,9 +299,12 @@ fn a_colour_target_gets_no_nan_or_infinity_with_the_guard() {
     }
 }
 
-/// An image store: the texture's format is not known, so the default NaN
-/// becomes 0 and an infinity the largest half float, and other NaN patterns
-/// (an integer's bits as often as not) are stored as they are.
+/// An image store through a table view: where the host's table of view kinds
+/// marks the view as an integer format (`VIEW_INTEGER`), raw bits pass through
+/// untouched (no corruption of `0x7FC00000`/`0x7F800000`/`0xFF800000` in
+/// `R32_UINT` textures); otherwise the default NaN becomes 0 and infinities
+/// become ±65504, while other NaN patterns stay untouched. Without the switch
+/// the view kind is not read and nothing is guarded.
 #[test]
 fn an_image_store_has_the_default_nan_and_infinities_guarded() {
     let mut body = s_load(8, 0, true).to_vec();
@@ -314,14 +317,26 @@ fn an_image_store_has_the_default_nan_and_infinities_guarded() {
         guarded(true, || compute(&body, used())),
         guarded(false, || compute(&body, used())),
     );
+    assert!(on.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
+    assert!(!off.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
     let (Some(on), Some(off)) = (text(&on.dxil), text(&off.dxil)) else {
         return;
     };
-    let guarded = "float 0.000000e+00, float 6.550400e+04, float -6.550400e+04, float 0x7FFFFFFFE0000000, i8 15)";
+    for (bits, float) in [
+        ("float 0x7FF8000000000000", "float 0.000000e+00"),
+        ("float 0x7FF0000000000000", "float 6.550400e+04"),
+        ("float 0xFFF0000000000000", "float -6.550400e+04"),
+    ] {
+        let cond = select_of(&on, |t, f| t == bits && f == float);
+        assert!(
+            asks_integer_view(&on, cond),
+            "{bits}: chosen by the view's kind in\n{on}"
+        );
+    }
     let stores = calls(&on, "textureStore.f32");
     assert!(
-        stores.len() == 1 && stores[0].ends_with(guarded),
-        "with the guard:\n{on}"
+        stores.len() == 1 && stores[0].ends_with("float 0x7FFFFFFFE0000000, i8 15)"),
+        "with the guard (other NaN untouched):\n{on}"
     );
     let raw = "float 0x7FF8000000000000, float 0x7FF0000000000000, float 0xFFF0000000000000, float 0x7FFFFFFFE0000000, i8 15)";
     let stores = calls(&off, "textureStore.f32");
@@ -442,4 +457,103 @@ fn halves_and_raw_stores_are_the_same_with_the_guard() {
         guarded(false, || compute(&raw, used())),
     );
     assert_eq!(on.dxil, off.dxil, "a raw store");
+}
+
+/// Hardware RTX/D3D12 regression test: with `VICTORY_NAN_GUARD=1`, an
+/// `image_store` writing all four NaN/Inf bit patterns (`0x7FC00000`,
+/// `0x7F800000`, `0xFF800000`, `0xFFC00000`) through a table UAV must preserve
+/// every bit verbatim on an `R32_UINT` (`VIEW_INTEGER`) texture UAV while still
+/// guarding NaN -> 0 and ±Inf -> ±65504 on an `R32G32B32A32_FLOAT` texture UAV.
+#[cfg(windows)]
+#[test]
+fn image_store_preserves_integer_bits_and_guards_float_uav_on_gpu() {
+    use super::host::{Dispatch, Host, Root, View};
+
+    let patterns: [u32; 4] = [0x7FC0_0000, 0x7F80_0000, 0xFF80_0000, 0xFFC0_0000];
+    // 1-thread compute shader storing each pattern to texel (x, 0) for x = 0..4.
+    let mut body = s_load(8, 0, true).to_vec();
+    body.extend(v_mov(1, 0)); // y = 0
+    for (x, &bits) in patterns.iter().enumerate() {
+        body.extend(v_mov(0, x as u32));
+        body.extend(v_mov(2, bits));
+        body.extend(v_mov(3, 0));
+        body.extend(v_mov(4, 0));
+        body.extend(v_mov(5, 0));
+        // image_store v[2:5], v[0:1], s[8:15] dmask:0xf 2D unorm
+        body.extend_from_slice(&[0xF020_1F08, 0x0002_0200]);
+    }
+    let used = vec![entry(ResourceType::Uav, 0, 8, 0)];
+    let lowered = guarded(true, || compute(&body, used));
+    assert!(lowered.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
+
+    let shader = super::HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: vec![],
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: vec![],
+        half_views: lowered.half_views,
+        tlas_srvs: lowered.tlas_srvs,
+    };
+
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no hardware D3D12 device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+
+    // 1. Integer R32_UINT UAV (`VIEW_INTEGER` set): bit-exact round-trip.
+    let int_out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(ud.clone())),
+                    (1, Root::View { srv: true, data: vec![super::VIEW_INTEGER] }),
+                ],
+                views: &[View::UintTextureUav(4, 1)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("R32_UINT image_store dispatch");
+    assert_eq!(
+        &int_out[0][..4],
+        &patterns,
+        "R32_UINT texture UAV must preserve NaN/Inf bit patterns bit-exact"
+    );
+
+    // 2. Float RGBA32F UAV (`VIEW_INTEGER` clear): NaN -> 0, ±Inf -> ±65504.
+    let float_out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(ud)),
+                    (1, Root::View { srv: true, data: vec![0] }),
+                ],
+                views: &[View::TextureUav(4, 1)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("RGBA32F image_store dispatch");
+    let expected_f = [
+        0.0f32.to_bits(),
+        65504.0f32.to_bits(),
+        (-65504.0f32).to_bits(),
+        0.0f32.to_bits(),
+    ];
+    let got_r: Vec<u32> = (0..4).map(|x| float_out[0][x * 4]).collect();
+    assert_eq!(
+        got_r, expected_f,
+        "RGBA32F texture UAV must guard default NaN -> 0 and ±Inf -> ±65504"
+    );
 }
