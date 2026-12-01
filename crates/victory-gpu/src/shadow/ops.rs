@@ -1640,6 +1640,7 @@ impl Shadow {
     /// came that is not noted yet. Looked at after the note, whatever comes
     /// later has a number above it: a write of the title's takes the block's
     /// bit, until an asking has noted it.
+    #[cfg(test)]
     pub(crate) fn landed(&self, block: usize, before: u64, now: u64) -> bool {
         self.landed_batch(&[(block, before)], now) > 0
     }

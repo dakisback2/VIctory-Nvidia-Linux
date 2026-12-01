@@ -184,13 +184,14 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    total_bytes: u64,
 }
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -198,17 +199,33 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    // `(copy_idx, range_chunk, byte_offset_within_pairs)` built in the first pass
+    // so we never re-scan 70k–80k dirty ranges a second time.
+    let mut work_plan: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut copy_bytes = 0u64;
+    let mut copy_runs = 0u64;
+    let mut pair_words = 0u64;
+    for (ci, (_, ranges)) in dirty.iter().enumerate() {
         let mut runs = Vec::new();
         let mut words = 0usize;
-        for &(a, b) in ranges {
-            if short(&(a, b)) {
-                words += (b - a) / 4;
-            } else {
-                runs.push((a, at, b - a));
-                at += ((b - a) as u64).next_multiple_of(16);
+        for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+            let words_before = words;
+            for &(a, b) in chunk {
+                if short(&(a, b)) {
+                    words += (b - a) / 4;
+                } else {
+                    let len = b - a;
+                    runs.push((a, at, len));
+                    copy_bytes += len as u64;
+                    at += (len as u64).next_multiple_of(16);
+                }
+            }
+            if words > words_before {
+                work_plan.push((ci, chunk, words_before * 8));
             }
         }
+        copy_runs += runs.len() as u64;
+        pair_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -217,16 +234,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     const COPY_CHUNK: usize = 256 << 10;
-    let mut copy_bytes = 0u64;
-    let mut copy_runs = 0u64;
-    let mut pair_words = 0u64;
     let mut move_jobs: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        copy_runs += copy.runs.len() as u64;
         for &(a, to, n) in &copy.runs {
-            copy_bytes += n as u64;
             let mut off = 0;
             while off < n {
                 let len = (n - off).min(COPY_CHUNK);
@@ -234,19 +245,15 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 off += len;
             }
         }
-        pair_words += u64::from(copy.pairs.1);
-        if copy.pairs.1 > 0 {
-            // (80,000 runs of some words a frame: in pieces of work.)
-            let mut to = memory.data + copy.pairs.0 as usize;
-            for chunk in ranges.chunks(RUNS_AT_A_TIME) {
-                let words: usize = chunk.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-                if words > 0 {
-                    work.push((from, chunk, to));
-                    to += words * 8;
-                }
-            }
-        }
     }
+    let work: Vec<(usize, &[(usize, usize)], usize)> = work_plan
+        .into_iter()
+        .map(|(ci, chunk, rel_off)| {
+            let from = dirty[ci].0.card_data() as usize;
+            let to = memory.data + copies[ci].pairs.0 as usize + rel_off;
+            (from, chunk, to)
+        })
+        .collect();
     // Group tiny consecutive move chunks into ~256 KiB batches so workers don't
     // fight over `next` for hundreds of 1 KiB copies while large copies stay split.
     let mut move_batches: Vec<std::ops::Range<usize>> = Vec::new();
@@ -291,15 +298,28 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    crate::land::each_under(total_jobs, &run_job);
+    if total_jobs == 1 {
+        run_job(0);
+    } else if total_jobs > 1 {
+        crate::land::each_under(total_jobs, &run_job);
+    }
     STATS[0].fetch_add(copy_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(copy_runs, Ordering::Relaxed);
     STATS[2].fetch_add(pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own {
+        memory,
+        copies,
+        total_bytes: copy_bytes + pair_words * 4,
+    })
 }
 
 impl Own {
+    /// Total dirty bytes taken across all copies (bulk runs + scatter words).
+    pub(super) fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
     /// Records the sends into `list`, starting from the common state. Those
     /// with a "before" are left readable by compute shaders.
     ///
@@ -309,7 +329,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;

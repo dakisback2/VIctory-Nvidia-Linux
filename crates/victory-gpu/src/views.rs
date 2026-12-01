@@ -140,20 +140,44 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     if start >= end || PAGES_TWICE.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return Vec::new();
     }
+    shown_elsewhere_spans(&[(start, end)])
+}
+
+/// Batched [`shown_elsewhere`]: acquires `VIEWS` once for all `(start, end)`
+/// byte ranges, deduplicating repeated 64 KiB pages.
+pub(crate) fn shown_elsewhere_spans(spans: &[(usize, usize)]) -> Vec<(usize, Vec<usize>)> {
+    if spans.is_empty() || PAGES_TWICE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let v = views();
     let mut out = Vec::new();
     if v.pages_twice == 0 {
         return out;
     }
-    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
-    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
-        let from = start.max(base) & !(K64 - 1);
-        for page in (from..end.min(base + bytes)).step_by(K64) {
-            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
-                continue;
-            };
-            if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
-                out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+    let mut last_page = usize::MAX;
+    for &(start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        let first = v
+            .views
+            .range(..=start)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > start)
+            .map(|(base, _)| *base);
+        for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+            let from = start.max(base) & !(K64 - 1);
+            for page in (from..end.min(base + bytes)).step_by(K64) {
+                if page == last_page {
+                    continue;
+                }
+                let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                    continue;
+                };
+                if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
+                    last_page = page;
+                    out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+                }
             }
         }
     }

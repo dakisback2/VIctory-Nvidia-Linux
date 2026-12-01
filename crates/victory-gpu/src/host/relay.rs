@@ -1327,6 +1327,7 @@ impl RelayBack {
             let cut: Vec<(usize, usize)> = order.iter().map(|&p| (start(pieces[p].0) + pieces[p].1, pieces[p].2)).collect();
             let jobs = land::jobs(&cut);
             let put: Vec<std::sync::atomic::AtomicU64> = self.work.iter().map(|_| Default::default()).collect();
+            let all_notes: Vec<Mutex<land::Notes>> = (0..jobs.len()).map(|_| Mutex::new(land::Notes::default())).collect();
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 let mut notes = land::Notes::default();
@@ -1334,9 +1335,17 @@ impl RelayBack {
                     let (i, at, n) = pieces[p];
                     put[i].fetch_add(self.work[i].0.land_back(at, n, &mut notes), Ordering::Relaxed);
                 }
-                notes.flush();
+                if !notes.is_empty() {
+                    *all_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
+                }
                 land::spent(land::stat::BACK_ALL, working);
             });
+            let batch_notes: Vec<land::Notes> = all_notes
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .filter(|n| !n.is_empty())
+                .collect();
+            land::Notes::flush_batch(batch_notes);
             land::count(land::stat::JOBS, jobs.len() as u64);
             written.extend(put.iter().map(|p| p.load(Ordering::Relaxed)));
         } else {

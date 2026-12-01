@@ -838,20 +838,48 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
+                // Schedule largest spans first with dedicated 1-span jobs for
+                // `>= 512 KiB` ranges ahead of 16-span small chunks (matching
+                // `refresh_front`) so a huge heap never stalls behind small work.
+                let mut refreshes = std::mem::take(&mut self.refreshes);
+                if refreshes.len() > 1 {
+                    refreshes.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
+                }
                 let many = refreshes.len() > FEW;
-                let chunk = if many { 16 } else { 1 };
-                crate::shadow::wide_each(refreshes.len().div_ceil(chunk), move |j| {
-                    let start = j * chunk;
-                    let end = (start + chunk).min(refreshes.len());
+                const LARGE_SPAN: usize = 512 << 10;
+                let large_count = if many {
+                    refreshes.partition_point(|&(_, from, to)| to - from >= LARGE_SPAN)
+                } else {
+                    refreshes.len()
+                };
+                let small_count = refreshes.len() - large_count;
+                const SMALL_CHUNK: usize = 16;
+                let small_jobs = small_count.div_ceil(SMALL_CHUNK);
+                crate::shadow::wide_each(large_count + small_jobs, move |j| {
+                    let skip_of = |shadow: &std::sync::Arc<crate::shadow::Shadow>| -> &[(usize, usize)] {
+                        own_covered
+                            .as_deref()
+                            .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
+                            .map_or(&[], Vec::as_slice)
+                    };
+                    if j < large_count {
+                        let (shadow, from, to) = &refreshes[j];
+                        let skip = skip_of(shadow);
+                        if many && shadow.nothing_new_excluding(*from, *to - *from, skip) {
+                            #[cfg(feature = "diagnostics")]
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Self::update_excluding(shadow, *from, *to, skip);
+                        return;
+                    }
+                    let k = j - large_count;
+                    let start = large_count + k * SMALL_CHUNK;
+                    let end = (start + SMALL_CHUNK).min(refreshes.len());
                     #[cfg(feature = "diagnostics")]
                     let mut skipped = 0u64;
                     for (shadow, from, to) in &refreshes[start..end] {
-                        let skip = own_covered
-                            .as_deref()
-                            .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
-                            .map_or(&[][..], Vec::as_slice);
+                        let skip = skip_of(shadow);
                         if many && shadow.nothing_new_excluding(*from, *to - *from, skip) {
                             #[cfg(feature = "diagnostics")]
                             {

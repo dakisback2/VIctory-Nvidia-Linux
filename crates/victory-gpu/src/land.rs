@@ -544,6 +544,7 @@ impl Notes {
     }
 
     /// At the end of a job: what it wrote beside the guards is noted.
+    #[cfg(test)]
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() {
             return;

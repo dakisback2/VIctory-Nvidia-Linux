@@ -306,14 +306,16 @@ impl Host {
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                    dirty.push((shadow.clone(), Arc::new(Vec::new())));
                 }
             }
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         // Pre-compute joined piece runs for each dirty shadow so multi-run
         // buffers are packed into one indirect piece-list dispatch instead of
-        // dozens of tiny per-run dispatches.
+        // dozens of tiny per-run dispatches. `ranges` is already sorted and
+        // disjoint (`card_dirty` -> `joined`), so `run.first` is monotonic and
+        // overlapping/touching spans merge in one linear pass without sorting.
         let mut sync_plan: Vec<(usize, Vec<crate::shadow::CardSpan>, u32)> = Vec::new();
         let mut sync_list_u32s: usize = 0;
         for (di, (shadow, ranges)) in dirty.iter().enumerate() {
@@ -327,13 +329,15 @@ impl Host {
                 let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
                 for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
                     match runs.last_mut() {
-                        Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                        Some(last) if joins && run.first <= last.first + last.pieces => {
+                            last.pieces = last.pieces.max(run.first + run.pieces - last.first);
+                            last.to = last.to.max(run.to);
+                        }
                         _ => runs.push(run),
                     }
                 }
                 runs
             };
-            let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
             let total_pieces: u32 = runs.iter().map(|r| r.pieces).sum();
             if total_pieces == 0 {
                 continue;
@@ -382,18 +386,19 @@ impl Host {
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
                         own.record(self, list, &dirty);
+                        crate::shadow::CARD_STATS[0].fetch_add(own.total_bytes(), Ordering::Relaxed);
                     }
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
                         if own.is_none() {
-                            for &(a, b) in ranges {
+                            for &(a, b) in ranges.iter() {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
+                            let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                            crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         }
-                        let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
-                        crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();

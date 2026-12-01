@@ -719,6 +719,36 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
     crate::views::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
 }
 
+/// Batched [`elsewhere`] over `(at, len)` spans, acquiring `VIEWS` at most once.
+fn elsewhere_spans(spans: &[(usize, usize)]) -> Vec<(usize, Vec<usize>)> {
+    if !view_guard() || spans.is_empty() {
+        return Vec::new();
+    }
+    let mut aligned: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        aligned.push((at / BLOCK * BLOCK, at.saturating_add(len)));
+    }
+    if aligned.is_empty() {
+        return Vec::new();
+    }
+    aligned.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..aligned.len() {
+        let (from, to) = aligned[read];
+        if write > 0 && from <= aligned[write - 1].1 {
+            aligned[write - 1].1 = aligned[write - 1].1.max(to);
+        } else {
+            aligned[write] = (from, to);
+            write += 1;
+        }
+    }
+    aligned.truncate(write);
+    crate::views::shown_elsewhere_spans(&aligned)
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. When `ask_singles` is false (`ask_ahead`), a single

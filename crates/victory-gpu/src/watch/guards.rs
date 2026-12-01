@@ -42,8 +42,8 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
-    // what was put in either.
-    let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();
+    // what was put in either. Query all spans under a single `VIEWS` lock.
+    let elsewhere: Vec<(usize, Vec<usize>)> = elsewhere_spans(spans);
     {
         let frame = crate::frame::current();
         for &page in pages {
