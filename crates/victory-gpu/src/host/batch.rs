@@ -199,8 +199,8 @@ pub(super) struct Batch {
     /// comparisons a frame.
     pub(super) index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    pub(super) textures: std::collections::HashSet<usize>,
+    /// or due to be, mapped to their title-memory `[from, to)` span.
+    pub(super) textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     pub(super) due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -449,16 +449,57 @@ impl Batch {
 
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
+    #[cfg(test)]
     pub(super) fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        self.textures
+            .insert(std::sync::Arc::as_ptr(staging) as *const () as usize, (0, usize::MAX))
+            .is_none()
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
+    /// As [`Batch::texture_due`], recording the staging texture's title-memory
+    /// range so [`Batch::title_written_range`] only invalidates overlapping textures.
+    pub(super) fn texture_due_staging(&mut self, staging: &std::sync::Arc<crate::texture::Staging>) -> bool {
+        let (at, len) = staging.memory();
+        self.textures
+            .insert(std::sync::Arc::as_ptr(staging) as usize, (at, at.saturating_add(len)))
+            .is_none()
+    }
+
+    /// Before a step that writes title memory anywhere: pending refreshes are
+    /// done first, and textures are checked again after it.
     pub(super) fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// Before a step that writes only `[dst, end)` in title memory: flushes
+    /// pending refreshes/textures only if any overlap `[dst, end)` (or its
+    /// aliased views), and retains all non-overlapping `ahead` and `textures`
+    /// entries so later lists do not trigger redundant refresh flushes.
+    pub(super) fn title_written_range(&mut self, dst: usize, end: usize) {
+        if dst >= end {
+            return;
+        }
+        const BLOCK: usize = 64 << 10;
+        let mut written: Vec<(usize, usize)> = vec![(dst, end)];
+        for (_, others) in crate::views::shown_elsewhere(dst & !(BLOCK - 1), end) {
+            for other in others {
+                written.push((other, other.saturating_add(BLOCK)));
+            }
+        }
+        let hits = |from: usize, to: usize| written.iter().any(|&(a, b)| a < to && from < b);
+        if self.due.iter().any(|s| {
+            let (at, len) = s.memory();
+            hits(at, at.saturating_add(len))
+        }) {
+            self.refresh_textures();
+        }
+        if self.refreshes.iter().any(|&(_, from, to)| hits(from, to)) {
+            self.flush();
+        }
+        self.ahead.retain(|_, &mut (from, to)| !hits(from, to));
+        self.textures.retain(|_, &mut (at, to)| !hits(at, to));
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -513,7 +554,7 @@ impl Batch {
                         };
                         entries[idx].3 = part;
                     }
-                    Step::Texture(staging) if wide_textures() && self.texture_due(staging) => {
+                    Step::Texture(staging) if wide_textures() && self.texture_due_staging(staging) => {
                         due.push(staging.clone());
                     }
                     _ => {}

@@ -667,52 +667,63 @@ impl Shadow {
             }
             // A page's part in the range, compared and put in: the runs it
             // changed; none for a page that is not there (left as it is, and
-            // looked at again next time) or that had too many.
-            type Done = Option<Vec<(usize, usize)>>;
+            // looked at again next time) or that had too many. Chunk into at
+            // most 8 buckets so we don't allocate a `Mutex` per page.
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
-            let one = |i: usize| {
-                let (lo, hi) = page_of(i);
-                if lo < hi && !over.load(Ordering::Relaxed) {
-                    // SAFETY: the reference holds the copy's bytes at the
-                    // copy's offsets, and these are in a declared range; the
-                    // locks held above keep out what else writes them, and
-                    // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
-                    match runs {
-                        Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
-                        Err(()) => over.store(true, Ordering::Relaxed),
+            let use_wide = stale.len() > 2 && under_wide();
+            let parts = if use_wide { stale.len().min(8) } else { 1 };
+            let chunk_size = stale.len().div_ceil(parts);
+            type BucketDone = Vec<(usize, Vec<(usize, usize)>)>;
+            let buckets: Vec<Mutex<BucketDone>> = (0..parts).map(|_| Mutex::new(Vec::new())).collect();
+            let run_part = |part: usize| {
+                let first = part * chunk_size;
+                let last = (first + chunk_size).min(stale.len());
+                let mut local: BucketDone = Vec::with_capacity(last.saturating_sub(first));
+                for i in first..last {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi && !over.load(Ordering::Relaxed) {
+                        // SAFETY: the reference holds the copy's bytes at the
+                        // copy's offsets, and these are in a declared range; the
+                        // locks held above keep out what else writes them, and
+                        // no two pages are the same.
+                        match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) } {
+                            Ok(Some(runs)) => local.push((i, runs)),
+                            Ok(None) => {}
+                            Err(()) => over.store(true, Ordering::Relaxed),
+                        }
                     }
+                }
+                if !local.is_empty() {
+                    *buckets[part].lock().unwrap_or_else(|e| e.into_inner()) = local;
                 }
             };
             // (Not on the threads of `wide`: the thread that waits there
             // takes whatever work comes, and a landing's takes the lock.)
-            if stale.len() > 2 && under_wide() {
-                crate::land::each_under(stale.len(), &one);
+            if use_wide {
+                crate::land::each_under(parts, &run_part);
             } else {
-                (0..stale.len()).for_each(one);
+                run_part(0);
             }
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
             let (mut total_runs, mut total_bytes) = (0u64, 0u64);
             let mut done_runs: Vec<(usize, Vec<(usize, usize)>)> = Vec::with_capacity(stale.len());
-            for (i, runs) in done.into_iter().enumerate() {
-                let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
-                    continue;
-                };
-                let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                if !runs.is_empty() {
-                    total_runs += runs.len() as u64;
-                    total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
-                    done_runs.push((lo - start, runs));
-                }
-                // Taken, if the range holds all of the page that is in the
-                // copy; else the rest of it is the refresh's, which notes
-                // only whole pages, and the page is looked at again.
-                if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
-                    taken.push(stale[i]);
+            for bucket in buckets {
+                for (i, runs) in bucket.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
+                    if !runs.is_empty() {
+                        total_runs += runs.len() as u64;
+                        total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                        done_runs.push((lo - start, runs));
+                    }
+                    // Taken, if the range holds all of the page that is in the
+                    // copy; else the rest of it is the refresh's, which notes
+                    // only whole pages, and the page is looked at again.
+                    if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
+                        taken.push(stale[i]);
+                    }
                 }
             }
             if total_runs > 0 {
@@ -910,10 +921,11 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     pub(super) fn update_free(&self, from: usize, to: usize) -> usize {
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+        let watched = self.watched.load(Ordering::Relaxed);
+        if watched != NOT_WATCHED {
+            if let Some((now, written, is_guarded)) = crate::watch::writes_with_kind(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                let guarded = watched == GUARDED || is_guarded;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 #[cfg(feature = "diagnostics")]
@@ -1200,7 +1212,7 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -1629,18 +1641,29 @@ impl Shadow {
     /// later has a number above it: a write of the title's takes the block's
     /// bit, until an asking has noted it.
     pub(crate) fn landed(&self, block: usize, before: u64, now: u64) -> bool {
-        let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
-            return false;
-        };
+        self.landed_batch(&[(block, before)], now) > 0
+    }
+
+    /// Batched [`Shadow::landed`]: acquires `self.copied` once for all
+    /// `(block, before)` entries belonging to this copy. Returns the number of
+    /// blocks updated.
+    pub(crate) fn landed_batch(&self, blocks: &[(usize, u64)], now: u64) -> u64 {
+        let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(at) = copied.get_mut(page) else {
-            return false;
-        };
-        let held = *at != 0 && *at >= before && crate::watch::block_published(block);
-        if held {
-            *at = (*at).max(now);
+        let mut updated = 0u64;
+        for &(block, before) in blocks {
+            let Some(page) = block.checked_sub(base) else {
+                continue;
+            };
+            let Some(at) = copied.get_mut(page) else {
+                continue;
+            };
+            if *at != 0 && *at >= before && crate::watch::block_published(block) {
+                *at = (*at).max(now);
+                updated += 1;
+            }
         }
-        held
+        updated
     }
 }
 

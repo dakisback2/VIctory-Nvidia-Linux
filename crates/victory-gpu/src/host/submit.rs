@@ -911,6 +911,7 @@ impl Host {
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
+            let all_notes: Vec<Mutex<land::Notes>> = (0..jobs.len()).map(|_| Mutex::new(land::Notes::default())).collect();
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 let mut notes = land::Notes::default();
@@ -922,9 +923,17 @@ impl Host {
                     // for this call.
                     put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
                 }
-                notes.flush();
+                if !notes.is_empty() {
+                    *all_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
+                }
                 land::spent(land::stat::CARD_ALL, working);
             });
+            let batch_notes: Vec<land::Notes> = all_notes
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .filter(|n| !n.is_empty())
+                .collect();
+            land::Notes::flush_batch(batch_notes);
             land::count(land::stat::JOBS, jobs.len() as u64);
             written = put.into_inner();
         } else {
@@ -1615,15 +1624,32 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // Start background descriptor heap sync ahead of `card_steps` when
+        // submitting asynchronously so it overlaps the 5+ ms of `card_steps`
+        // preparation (re-synced below only if a flight settle/wait occurs).
+        let mut heaps_synced = late.then(crate::descriptor::begin_sync_heaps);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let card_res = if late { self.card_steps(runs) } else { card_steps::CardSteps::Refused };
+        let (own, card_clear) = match card_res {
+            card_steps::CardSteps::Taken(t) => (Some(*t), false),
+            card_steps::CardSteps::Clear => (None, true),
+            card_steps::CardSteps::Refused => (None, false),
+        };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
+        let mut resync_heaps = !late;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
+        } else if card_clear {
+            // `card_steps` already proved no step is blocked by `line.written`
+            // and no cross-copy refresh collides: only check pending GPU refreshes.
+            if gpu_refresh_busy(runs, None) {
+                relay_wait(WHY_READ, |_| !gpu_refresh_busy(runs, None));
+                resync_heaps = true;
+            }
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
@@ -1638,14 +1664,20 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+            resync_heaps = true;
         } else if own.is_some() && gpu_refresh_busy(runs, own.as_ref()) {
             relay_wait(WHY_READ, |_| !gpu_refresh_busy(runs, own.as_ref()));
+            resync_heaps = true;
         }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
-        // command lists that index those slots are submitted.
-        let heaps_synced = crate::descriptor::begin_sync_heaps();
+        // command lists that index those slots are submitted. If a settle/wait
+        // landed flights above, re-sync so any landed writes to heaps are seen.
+        if resync_heaps {
+            drop(heaps_synced.take());
+            heaps_synced = Some(crate::descriptor::begin_sync_heaps());
+        }
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -1692,18 +1724,33 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
+        // Simultaneously collect pending-writer spans for `stale_under_flights`
+        // so `runs[*].deferred().copies` is scanned once instead of twice.
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            let mut stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            let mut stale_places: ByCopy<Option<usize>> = ByCopy::default();
             for list in runs {
                 for (i, step) in list.deferred().copies.iter().enumerate() {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && !own.as_ref().is_some_and(|o| o.takes(list, i))
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                    if let Step::Refresh(shadow, address, len) = step {
+                        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = *address + *len;
+                        if !own.as_ref().is_some_and(|o| o.takes(list, i)) && shadow.asked_ahead() {
+                            let span = spans.entry(ptr).or_insert((*address, end));
+                            *span = (span.0.min(*address), span.1.max(end));
+                        }
+                        if behind {
+                            let place = stale_places.entry(ptr).or_insert_with(|| {
+                                shadow.writes_pending().then(|| {
+                                    stale_spans.push((shadow.clone(), *address, end));
+                                    stale_spans.len() - 1
+                                })
+                            });
+                            if let Some(idx) = *place {
+                                let s = &mut stale_spans[idx];
+                                (s.1, s.2) = (s.1.min(*address), s.2.max(end));
+                            }
+                        }
                     }
                 }
             }
@@ -1717,7 +1764,7 @@ impl Host {
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
             // title memory, which other copies of it must see.
-            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            let stale = if behind { stale_under_flights_spans(stale_spans) } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges);

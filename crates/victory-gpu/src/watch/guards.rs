@@ -38,6 +38,7 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    debug_assert!(pages.windows(2).all(|w| w[0] <= w[1]), "landed_beside requires sorted pages");
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -50,7 +51,12 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         }
         for (block, others) in &elsewhere {
             let first = block / KERNEL_PAGE;
-            for &page in pages.iter().filter(|&&page| (first..first + BLOCK / KERNEL_PAGE).contains(&page)) {
+            let end = first + BLOCK / KERNEL_PAGE;
+            let start_idx = pages.partition_point(|&p| p < first);
+            for &page in &pages[start_idx..] {
+                if page >= end {
+                    break;
+                }
                 others.iter().for_each(|other| LANDED.note(page - first + other / KERNEL_PAGE, frame));
             }
         }
@@ -204,24 +210,11 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             written.extend(BitsOf(!known & in_word(word * 64, cur, to)).map(|bit| word * 64 + bit));
         }
         let mut deferred_aliases: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut run: Option<(usize, usize)> = None;
+        let mut need: Vec<usize> = Vec::new();
         for &block in &written {
-            if let Some((from, run_to)) = run
-                && run_to != block
-            {
-                protect_in_shard(&mut g, s, from, run_to, &mut deferred_aliases);
-                run = None;
-                // Faults of the title's wait for this shard's lock: each run is
-                // done on its own, and looked at anew below.
-                drop(g);
-                g = guard_lock_timed(s);
-            }
             if g.protected.contains(block) {
                 // Read-only by way of another view of its page, or not clean
                 // because one could not be made so.
-                if let Some((from, run_to)) = run.take() {
-                    protect_in_shard(&mut g, s, from, run_to, &mut deferred_aliases);
-                }
                 if g.clean.contains(block) {
                     continue;
                 }
@@ -229,13 +222,11 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                     g.clean.insert(block);
                 }
             } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
-                run = Some((run.map_or(block, |r| r.0), block + 1));
-            } else if let Some((from, run_to)) = run.take() {
-                protect_in_shard(&mut g, s, from, run_to, &mut deferred_aliases);
+                need.push(block);
             }
         }
-        if let Some((from, run_to)) = run {
-            protect_in_shard(&mut g, s, from, run_to, &mut deferred_aliases);
+        if !need.is_empty() {
+            protect_needed_in_shard(&mut g, s, &need, &mut deferred_aliases);
         }
         drop(g);
         if !deferred_aliases.is_empty() {
@@ -310,6 +301,101 @@ pub(super) fn is_view(start: usize, end: usize) -> bool {
             return true;
         }
         at = next;
+    }
+}
+
+/// Protects sorted `need` blocks (all within `shard` and none currently in
+/// `g.protected`, `g.foreign`, `g.left_alone`, or `g.rests`), coalescing
+/// multiple runs across intervening already-`g.protected` (`PAGE_READONLY`)
+/// blocks into a single `VirtualProtect` call to avoid repeated Wine
+/// `virtual_mutex` / kernel `mmap_lock` + TLB shootdowns.
+pub(super) fn protect_needed_in_shard(
+    g: &mut Guards,
+    shard: usize,
+    need: &[usize],
+    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
+) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // Build maximal contiguous runs from sorted `need`.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &b in need {
+        match runs.last_mut() {
+            Some(last) if last.1 == b => last.1 = b + 1,
+            _ => runs.push((b, b + 1)),
+        }
+    }
+    let mut i = 0;
+    while i < runs.len() {
+        // Only bridge runs whose blocks are already known view memory and whose
+        // intervening gap blocks are all currently `g.protected` (guaranteed
+        // committed `PAGE_READONLY` while we hold this shard lock).
+        let mut j = i + 1;
+        if VIEW_BLOCKS.all(runs[i].0, runs[i].1) {
+            while j < runs.len()
+                && VIEW_BLOCKS.all(runs[j].0, runs[j].1)
+                && g.protected.all(runs[j - 1].1, runs[j].0)
+            {
+                j += 1;
+            }
+        }
+        let group = &runs[i..j];
+        i = j;
+        if group.len() == 1 {
+            let (from, to) = group[0];
+            protect_in_shard(g, shard, from, to, deferred_aliases);
+            continue;
+        }
+        let span_from = group[0].0;
+        let span_to = group[group.len() - 1].1;
+        for &(r_from, r_to) in group {
+            for block in r_from..r_to {
+                PROTECTED.set(block);
+            }
+        }
+        let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        // SAFETY: title view memory; bridge blocks are already `PAGE_READONLY`
+        // under this shard lock and `need` blocks are writable view memory.
+        let done = unsafe {
+            VirtualProtect(
+                (span_from * BLOCK) as *const _,
+                (span_to - span_from) * BLOCK,
+                PAGE_READONLY,
+                &mut old,
+            ) != 0
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            let blocks: usize = group.iter().map(|&(a, b)| b - a).sum();
+            tally(5, blocks as u64);
+            tally(8, started.elapsed().as_nanos() as u64);
+        }
+        if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+            for &(r_from, r_to) in group {
+                g.protected.insert_all(r_from..r_to);
+                g.clean.insert_all(r_from..r_to);
+                VIEW_BLOCKS.set_range(r_from, r_to);
+                cover_in_shard(g, shard, r_from, r_to, deferred_aliases);
+            }
+            continue;
+        }
+        if done {
+            // Unexpected non-RW/RO protection on the first block: restore it
+            // and fall back per contiguous run so bridge blocks stay RO.
+            // SAFETY: restoring the protection just returned for `span_from`.
+            unsafe {
+                VirtualProtect((span_from * BLOCK) as *const _, BLOCK, old, &mut old);
+            }
+        }
+        // Clear `PROTECTED` only for the unguarded `need` runs (leaving bridge
+        // blocks untouched) and fall back to protecting each contiguous run.
+        for &(r_from, r_to) in group {
+            PROTECTED.clear_range(r_from, r_to);
+        }
+        for &(r_from, r_to) in group {
+            protect_in_shard(g, shard, r_from, r_to, deferred_aliases);
+        }
     }
 }
 

@@ -538,12 +538,19 @@ fn taken() -> bool {
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
+    /// Whether no pages have been accumulated in this `Notes`.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() {
             return;
         }
         let noting = std::time::Instant::now();
+        self.pages.sort_unstable();
+        self.pages.dedup();
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
@@ -562,6 +569,81 @@ impl Notes {
         self.pages.clear();
         self.spans.clear();
         self.landed.clear();
+        spent(stat::NOTES, noting);
+    }
+
+    /// Flushes a batch of per-job `Notes` from one landing wave in a single
+    /// `landed_beside` call and one `Shadow::copied` lock per shadow, avoiding
+    /// hundreds of contending `JOURNAL` write locks across landing workers.
+    pub(crate) fn flush_batch(batch: Vec<Notes>) {
+        let total_pages: usize = batch.iter().map(|n| n.pages.len()).sum();
+        if total_pages == 0 {
+            return;
+        }
+        let noting = std::time::Instant::now();
+        let total_spans: usize = batch.iter().map(|n| n.spans.len()).sum();
+        let total_landed: usize = batch.iter().map(|n| n.landed.len()).sum();
+        let mut pages = Vec::with_capacity(total_pages);
+        let mut spans = Vec::with_capacity(total_spans);
+        let mut landed = Vec::with_capacity(total_landed);
+        for mut n in batch {
+            pages.append(&mut n.pages);
+            spans.append(&mut n.spans);
+            landed.append(&mut n.landed);
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        // Sort and coalesce adjacent/overlapping spans before `elsewhere` and `remapped_all`.
+        spans.sort_unstable_by_key(|&(at, _)| at);
+        let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (at, len) in spans {
+            if len == 0 {
+                continue;
+            }
+            let end = at.saturating_add(len);
+            match merged_spans.last_mut() {
+                Some((la, ll)) if at <= la.saturating_add(*ll) => {
+                    *ll = la.saturating_add(*ll).max(end) - *la;
+                }
+                _ => merged_spans.push((at, len)),
+            }
+        }
+        let (now, blocks) = crate::watch::landed_beside(&pages, &merged_spans);
+        TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+        if taken() && !landed.is_empty() && !blocks.is_empty() {
+            // Collapse `landed` by block: a block is eligible only if every
+            // piece landed in it came through the exact same non-null copy.
+            landed.sort_unstable_by_key(|&(b, _)| b);
+            let mut by_copy: Vec<(*const crate::shadow::Shadow, Vec<(usize, u64)>)> = Vec::new();
+            let mut li = 0usize;
+            for (block, before) in blocks {
+                while li < landed.len() && landed[li].0 < block {
+                    li += 1;
+                }
+                let start_li = li;
+                while li < landed.len() && landed[li].0 == block {
+                    li += 1;
+                }
+                if start_li == li {
+                    continue;
+                }
+                let copy = landed[start_li].1;
+                if copy.is_null() || !landed[start_li + 1..li].iter().all(|&(_, other)| other == copy) {
+                    continue;
+                }
+                match by_copy.iter_mut().find(|(p, _)| *p == copy) {
+                    Some((_, list)) => list.push((block, before)),
+                    None => by_copy.push((copy, vec![(block, before)])),
+                }
+            }
+            let mut updated = 0u64;
+            for (copy, list) in by_copy {
+                // SAFETY: caller holds all `Arc<Shadow>` in `pieces` alive until `flush_batch` returns.
+                let copy = unsafe { &*copy };
+                updated += copy.landed_batch(&list, now);
+            }
+            TAKEN[1].fetch_add(updated, Ordering::Relaxed);
+        }
         spent(stat::NOTES, noting);
     }
 }

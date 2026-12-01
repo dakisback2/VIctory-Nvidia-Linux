@@ -374,7 +374,7 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
         // already-read `[tag, i, generation]` record headers).
         let mut make: Vec<(u32, [u32; 3])> = Vec::new();
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
+        let (taken, heap_guarded) = written.take_with_kind(start as usize, end as usize);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
@@ -404,7 +404,7 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
                     continue;
                 }
                 out.pages += 1;
-                out.views += u64::from(crate::watch::guarded(from, to));
+                out.views += u64::from(heap_guarded);
                 out.bytes += (to - from) as u64;
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left

@@ -1732,4 +1732,61 @@ mod many_askers_tests {
             unsafe { UnmapViewOfFile(v) };
         }
     }
+
+    /// Re-guarding scattered dirty blocks inside one shard bridges across
+    /// intervening already-`PAGE_READONLY` blocks into a single `VirtualProtect`
+    /// while preserving clean/protected state and subsequent VEH write faults.
+    #[test]
+    fn bridged_guard_reprotects_across_protected_gaps() {
+        use super::{BLOCK, PAGE, published};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        const N: usize = 6;
+        let size = N * BLOCK;
+        // SAFETY: fresh 6-block pagefile section mapped RW.
+        let view = unsafe {
+            let sec = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null());
+            assert!(!sec.is_null());
+            MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, size)
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        // First pass guards all 6 blocks and marks them in `VIEW_BLOCKS`.
+        let (t0, _) = writes(at, at + size, true).expect("view");
+        assert!(published(at, at + size));
+        // Fault blocks 0, 2, 4 so blocks 1, 3, 5 stay `g.protected` as bridge gaps.
+        for b in [0usize, 2, 4] {
+            // SAFETY: mapped RW view; VEH opens only the faulted block.
+            unsafe { ((at + b * BLOCK) as *mut u8).write_volatile((b + 1) as u8) };
+        }
+        assert!(published(at + BLOCK, at + 2 * BLOCK));
+        assert!(published(at + 3 * BLOCK, at + 4 * BLOCK));
+        // Re-guard all 6 blocks: blocks 0, 2, 4 bridge across 1 and 3 in one `VirtualProtect`.
+        let (t1, pages) = writes(at, at + size, true).expect("view");
+        for b in 0..N {
+            let w = pages.iter().find(|&&(p, _)| p == (at + b * BLOCK) / PAGE).map_or(0, |&(_, w)| w);
+            if matches!(b, 0 | 2 | 4) {
+                assert!(w > t0, "block {b} should report written after fault");
+            } else {
+                assert!(w <= t0, "bridge block {b} should stay clean");
+            }
+        }
+        assert!(published(at, at + size), "all 6 blocks should be protected and clean after bridged guard");
+        // Verify both a previously-dirty block (2) and a bridge block (3) still fault and report writes.
+        for b in [2usize, 3] {
+            // SAFETY: mapped view; VEH opens the faulted block.
+            unsafe { ((at + b * BLOCK + 16) as *mut u8).write_volatile(0x5a) };
+        }
+        let (_, pages2) = writes(at, at + size, true).expect("view");
+        for b in 0..N {
+            let w = pages2.iter().find(|&&(p, _)| p == (at + b * BLOCK) / PAGE).map_or(0, |&(_, w)| w);
+            if matches!(b, 2 | 3) {
+                assert!(w > t1, "block {b} should fault and report written after bridged guard");
+            } else {
+                assert!(w <= t1, "untouched block {b} should stay clean");
+            }
+        }
+        super::title_memory_unmapping(at, size);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(view) };
+    }
 }

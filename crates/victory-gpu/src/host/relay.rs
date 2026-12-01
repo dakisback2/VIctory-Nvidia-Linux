@@ -349,7 +349,7 @@ pub(super) struct Line {
     pub(super) landing: Vec<card_steps::Writer>,
     /// Cached compacted union of writers across `landing` and `line`, updated
     /// incrementally on push and cleared when flights finish landing or settle.
-    pub(super) writers_cached: Option<Vec<card_steps::Writer>>,
+    pub(super) writers_cached: Option<std::sync::Arc<Vec<card_steps::Writer>>>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -763,6 +763,17 @@ pub(super) fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<cra
                 }
             }
         }
+    }
+    stale_under_flights_spans(spans)
+}
+
+/// Runs [`stale_under_flights`] over pre-collected per-shadow refresh spans
+/// (fused with the `ask_once` pass to avoid scanning `runs` twice).
+pub(super) fn stale_under_flights_spans(
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    if spans.is_empty() {
+        return spans;
     }
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a

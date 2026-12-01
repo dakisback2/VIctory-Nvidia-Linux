@@ -39,7 +39,7 @@ mod tests;
 pub use bits::{title_memory_allocated, title_memory_placeholder};
 #[cfg(feature = "diagnostics")]
 pub(crate) use bits::asks;
-pub(crate) use bits::{guarded, light, look_at_holes};
+pub(crate) use bits::{light, look_at_holes};
 use bits::*;
 pub use fault::{
     kernel_writing, title_memory_freed, title_memory_reading, title_memory_remapped,
@@ -900,13 +900,20 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
+    #[cfg(test)]
     pub(crate) fn take(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        self.take_with_kind(from, to).0
+    }
+
+    /// Like [`Tracked::take`], additionally returning whether the range is
+    /// view-memory guarded (`true`) so callers avoid per-page `guarded()` scans.
+    pub(crate) fn take_with_kind(&self, from: usize, to: usize) -> (Vec<(usize, usize)>, bool) {
         let (from, to) = (from.max(self.start), to.min(self.end));
         if from >= to {
-            return Vec::new();
+            return (Vec::new(), false);
         }
-        let Some((_, pages)) = writes(from, to, true) else {
-            return Vec::new();
+        let Some((_, pages, is_guarded)) = writes_with_kind(from, to, true) else {
+            return (Vec::new(), false);
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut new: Vec<(usize, u64)> = Vec::new();
@@ -943,7 +950,7 @@ impl Tracked {
                 }
             }
         }
-        ranges
+        (ranges, is_guarded)
     }
 }
 

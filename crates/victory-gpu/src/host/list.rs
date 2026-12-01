@@ -1527,7 +1527,7 @@ impl HostList {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
                     batch.fill();
-                    batch.title_written();
+                    batch.title_written_range(dst, dst + len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -1551,9 +1551,9 @@ impl HostList {
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.fill();
+                        batch.title_written_range(p.dst, p.dst + p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -1564,17 +1564,17 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work, _) => {
+                Step::Run(work) => {
                     batch.fill();
-                    if matches!(step, Step::Run(_)) {
-                        batch.title_written();
-                    }
+                    batch.title_written();
                     work();
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
-                    if matches!(step, Step::Run(_)) {
-                        crate::watch::ask_once_end();
-                    }
+                    crate::watch::ask_once_end();
+                    continue;
+                }
+                Step::Host(work, _) => {
+                    work();
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
@@ -1588,7 +1588,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.texture_due_staging(staging) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();

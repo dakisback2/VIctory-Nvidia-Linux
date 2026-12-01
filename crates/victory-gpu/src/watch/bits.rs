@@ -417,12 +417,6 @@ pub(crate) fn look_at_holes() {
     }
 }
 
-/// Whether a block of `[start, end)` is view memory read-only by our hand:
-/// the kernel keeps no written pages of it and would refuse an asking.
-pub(crate) fn guarded(start: usize, end: usize) -> bool {
-    PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
-}
-
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
 pub(super) fn published(start: usize, end: usize) -> bool {
