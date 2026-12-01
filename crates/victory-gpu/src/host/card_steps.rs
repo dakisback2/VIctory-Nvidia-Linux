@@ -103,7 +103,7 @@ const PLACED_UNWRITTEN: &str = "a CPU step reads what a copy at its place left o
 
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
-const BETWEEN: u64 = 8 << 20;
+const BETWEEN: u64 = 16 << 20;
 
 /// The most steps of a submission done this way.
 const MOST: usize = 32768;
@@ -1096,7 +1096,8 @@ impl Host {
                         );
                     }
                 };
-                let mut by_dst: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
+                // Per-destination list of `(from, to, list_ptr, step_idx)` refreshes.
+                let mut by_dst: ByCopy<(Arc<Shadow>, Vec<(usize, usize, usize, usize)>)> = ByCopy::default();
                 for list in runs {
                     let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
                     for (i, step) in list.deferred().copies.iter().enumerate() {
@@ -1106,45 +1107,99 @@ impl Host {
                                 continue;
                             }
                             let carded = shadow.carded();
-                            let pending = shadow.writes_pending();
                             let gw = gpu_written.contains(&ptr);
-                            if carded || pending || gw {
+                            if carded || gw {
                                 let why = if carded {
                                     "a carded host copy refreshes memory a flight writes through another host copy"
-                                } else if pending {
-                                    "a busy host copy refreshes memory a flight writes through another host copy"
                                 } else {
                                     "a written host copy refreshes memory a flight writes through another host copy"
                                 };
                                 #[cfg(feature = "diagnostics")]
-                                log_cross_refusal(why, shadow, *len, carded, pending, gw);
+                                log_cross_refusal(why, shadow, *len, carded, false, gw);
                                 return Err(why);
                             }
-                            cross_steps.push((list_ptr, i));
-                            let entry = by_dst.entry(ptr).or_insert_with(|| (shadow.clone(), *at, *at + *len));
-                            entry.1 = entry.1.min(*at);
-                            entry.2 = entry.2.max(*at + *len);
+                            by_dst
+                                .entry(ptr)
+                                .or_insert_with(|| (shadow.clone(), Vec::new()))
+                                .1
+                                .push((*at, *at + *len, list_ptr, i));
                         }
                     }
                 }
-                for (dst_shadow, from, to) in by_dst.into_values() {
-                    let len = to.saturating_sub(from);
-                    if len == 0 || len > 256 << 10 {
-                        let why = "a large host copy refreshes memory a flight writes through another host copy";
-                        #[cfg(feature = "diagnostics")]
-                        log_cross_refusal(why, &dst_shadow, len, false, false, false);
-                        return Err(why);
+                const CROSS_MAX: usize = 8 << 20;
+                for (dst_shadow, refreshes) in by_dst.into_values() {
+                    // Clip to exact writer-overlapping sub-ranges grouped by writer shadow so
+                    // large read-only windows overlapping a small carded writer only GPU-copy
+                    // the overlapping sub-range(s) instead of staging the entire window.
+                    let mut raw_overlaps: Vec<(usize, usize, usize)> = Vec::new();
+                    for &(r_from, r_to, _, _) in &refreshes {
+                        for w in &writers {
+                            let collides = w.from < r_to
+                                && r_from < w.to
+                                && match &w.shadow {
+                                    Some(s) => !Arc::ptr_eq(s, &dst_shadow),
+                                    None => w.copy,
+                                };
+                            if collides {
+                                let w_ptr = w.shadow.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
+                                raw_overlaps.push((w_ptr, r_from.max(w.from), r_to.min(w.to)));
+                            }
+                        }
                     }
-                    // Refuse if any step in this submission writes into the refreshed range.
-                    let written_here = does.iter().any(|d| match *d {
-                        Does::Run => true,
-                        Does::Copy { dst, len, .. } | Does::Placed { dst, len, .. } => meet((dst, dst + len), (from, to)),
-                        _ => false,
-                    });
-                    if written_here {
-                        return Err("a step writes what a cross-copy refresh reads");
+                    raw_overlaps.sort_unstable();
+                    let mut per_writer: Vec<(usize, usize)> = Vec::new();
+                    let mut i = 0;
+                    while i < raw_overlaps.len() {
+                        let (w_ptr, from, mut to) = raw_overlaps[i];
+                        i += 1;
+                        while i < raw_overlaps.len() && raw_overlaps[i].0 == w_ptr && raw_overlaps[i].1 <= to {
+                            to = to.max(raw_overlaps[i].2);
+                            i += 1;
+                        }
+                        per_writer.push((from, to));
                     }
-                    cross_targets.push((dst_shadow, from, to));
+                    let mut covered = per_writer.clone();
+                    covered.sort_unstable();
+                    let mut merged_covered: Vec<(usize, usize)> = Vec::with_capacity(covered.len());
+                    for (from, to) in covered {
+                        match merged_covered.last_mut() {
+                            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                            _ => merged_covered.push((from, to)),
+                        }
+                    }
+                    for (from, to) in per_writer {
+                        let len = to.saturating_sub(from);
+                        if len == 0 || len > CROSS_MAX {
+                            let why = "a large host copy refreshes memory a flight writes through another host copy";
+                            #[cfg(feature = "diagnostics")]
+                            log_cross_refusal(why, &dst_shadow, len, false, false, false);
+                            return Err(why);
+                        }
+                        if dst_shadow.writes_pending_in(from, to) {
+                            let why = "a busy host copy refreshes memory a flight writes through another host copy";
+                            #[cfg(feature = "diagnostics")]
+                            log_cross_refusal(why, &dst_shadow, len, false, true, false);
+                            return Err(why);
+                        }
+                        // Refuse if any step in this submission writes into the refreshed range.
+                        let written_here = does.iter().any(|d| match *d {
+                            Does::Run => true,
+                            Does::Copy { dst, len, .. } | Does::Placed { dst, len, .. } => meet((dst, dst + len), (from, to)),
+                            _ => false,
+                        });
+                        if written_here {
+                            return Err("a step writes what a cross-copy refresh reads");
+                        }
+                        cross_targets.push((dst_shadow.clone(), from, to));
+                    }
+                    // Skip the CPU refresh only when its entire range is covered by GPU copies;
+                    // partial overlaps let CPU refresh non-overlapping bytes before `own.list`
+                    // overwrites the exact writer-overlapping sub-range(s) on the GPU.
+                    for (r_from, r_to, list_ptr, step_idx) in refreshes {
+                        if merged_covered.iter().any(|&(c_from, c_to)| c_from <= r_from && r_to <= c_to) {
+                            cross_steps.push((list_ptr, step_idx));
+                        }
+                    }
                 }
             }
         }
@@ -1190,7 +1245,9 @@ impl Host {
                     (at, true)
                 }
             };
-            refreshed_shadows.push(dst_shadow.clone());
+            if !refreshed_shadows.iter().any(|s| Arc::ptr_eq(s, &dst_shadow)) {
+                refreshed_shadows.push(dst_shadow.clone());
+            }
             ops.push(Op {
                 from: (src_shadow, from),
                 len,

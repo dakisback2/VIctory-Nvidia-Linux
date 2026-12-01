@@ -252,6 +252,7 @@ pub(super) fn refresh_front() -> bool {
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
+#[cfg(test)]
 pub(super) fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     // (Copy, from, to), in the order they come, and the part that gave it to
@@ -304,6 +305,7 @@ pub(super) enum Touch {
     Title,
     Nothing,
     /// Another part of the submission begins.
+    #[cfg_attr(not(test), allow(dead_code))]
     Part,
 }
 
@@ -441,26 +443,55 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     pub(super) fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize], taken: impl Fn(&HostList, usize) -> bool) {
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+        // Stream directly into per-copy `(shadow, from, to)` spans without
+        // allocating an intermediate `Vec<Touch>` or hashing each copy twice.
+        let mut at_idx: ByCopy<usize> = ByCopy::default();
+        let mut entries: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u32)> = Vec::new();
         let mut due = Vec::new();
-        let mut touches = Vec::new();
+        let mut part = 1u32;
+        let mut last_key = 0usize;
+        let mut last_i = usize::MAX;
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                touches.push(Touch::Part);
+                part += 1;
             }
-            let mut last = 0;
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 match step {
                     Step::Refresh(..) if taken(list, i) => {}
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        if key != last {
-                            copies.entry(key).or_insert_with(|| shadow.clone());
-                            last = key;
+                        let idx = if key == last_key && last_i != usize::MAX {
+                            last_i
+                        } else {
+                            let idx = *at_idx.entry(key).or_insert_with(|| {
+                                entries.push((shadow.clone(), usize::MAX, 0, 0));
+                                entries.len() - 1
+                            });
+                            last_key = key;
+                            last_i = idx;
+                            idx
+                        };
+                        let e = &mut entries[idx];
+                        if e.3 != part {
+                            e.1 = e.1.min(*at);
+                            e.2 = e.2.max(*at + *len);
                         }
-                        touches.push(Touch::Refresh(key, *at, *at + *len));
                     }
-                    Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::GpuWrite(shadow, ..) => {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let idx = if key == last_key && last_i != usize::MAX {
+                            last_i
+                        } else {
+                            let idx = *at_idx.entry(key).or_insert_with(|| {
+                                entries.push((shadow.clone(), usize::MAX, 0, 0));
+                                entries.len() - 1
+                            });
+                            last_key = key;
+                            last_i = idx;
+                            idx
+                        };
+                        entries[idx].3 = part;
+                    }
                     Step::Texture(staging) if wide_textures() && self.texture_due(staging) => {
                         due.push(staging.clone());
                     }
@@ -468,11 +499,12 @@ impl Batch {
                 }
             }
         }
-        let spans: Vec<_> = front_spans(touches.into_iter())
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = entries
             .into_iter()
-            .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
+            .filter_map(|(shadow, from, to, _)| (from < to).then_some((shadow, from, to)))
             .collect();
         self.front = true;
+        self.ahead.reserve(spans.len());
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -486,7 +518,6 @@ impl Batch {
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         const FEW: usize = 256;
-        let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {
             #[cfg(feature = "diagnostics")]
@@ -495,6 +526,11 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
+        // Schedule largest spans (e.g. the 174 MiB heap) first so workers never
+        // stall waiting on a large span started near the tail of the flush.
+        if spans.len() > 1 {
+            spans.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
+        }
         let ahead = !crate::watch::is_kept() && spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -502,16 +538,37 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        let chunk = if many { 16 } else { 1 };
-        let span_jobs = spans.len().div_ceil(chunk);
-        crate::shadow::wide_each(due.len() + span_jobs, move |i| {
+        // Run large spans (`>= 512 KiB`) as dedicated 1-span jobs ahead of small
+        // batched chunks when `many` is true so a huge heap never blocks 15 small
+        // spans on one worker.
+        const LARGE_SPAN: usize = 512 << 10;
+        let large_count = if many {
+            spans.partition_point(|&(_, from, to)| to - from >= LARGE_SPAN)
+        } else {
+            spans.len()
+        };
+        let small_count = spans.len() - large_count;
+        const SMALL_CHUNK: usize = 16;
+        let small_jobs = small_count.div_ceil(SMALL_CHUNK);
+        crate::shadow::wide_each(due.len() + large_count + small_jobs, move |i| {
             // The textures first: they are the longer pieces.
             let Some(j) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let start = j * chunk;
-            let end = (start + chunk).min(spans.len());
+            if j < large_count {
+                let (shadow, from, to) = &spans[j];
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Self::update(shadow, *from, *to);
+                return;
+            }
+            let k = j - large_count;
+            let start = large_count + k * SMALL_CHUNK;
+            let end = (start + SMALL_CHUNK).min(spans.len());
             #[cfg(feature = "diagnostics")]
             let mut skipped = 0u64;
             for (shadow, from, to) in &spans[start..end] {

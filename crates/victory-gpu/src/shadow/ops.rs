@@ -1074,6 +1074,7 @@ impl Shadow {
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
                 let mut at = from;
+                let mut changed_runs: Vec<(usize, usize)> = Vec::new();
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                     let title = &title[at - from..next - from];
@@ -1086,10 +1087,19 @@ impl Shadow {
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        let (lo, hi) = (at - start, next - start);
+                        match changed_runs.last_mut() {
+                            Some(last) if last.1 == lo => last.1 = hi,
+                            _ => changed_runs.push((lo, hi)),
+                        }
                     }
                     at = next;
+                }
+                if !changed_runs.is_empty() {
+                    for &(lo, hi) in &changed_runs {
+                        self.changed(lo, hi);
+                    }
+                    self.card_changed_runs(changed_runs.into_iter());
                 }
             }
         });

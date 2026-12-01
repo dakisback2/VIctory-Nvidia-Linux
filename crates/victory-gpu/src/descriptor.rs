@@ -1729,6 +1729,53 @@ mod tests {
         );
     }
 
+    /// Per-list dynamic descriptor slabs keep the first allocation exact,
+    /// bump-allocate subsequent tables from a 256-slot slab, and return unused
+    /// tail slots on `trim_dynamic_slab` so concurrent workers do not fragment
+    /// the dynamic descriptor pool.
+    #[cfg(windows)]
+    #[test]
+    fn per_list_dynamic_slab_coalesces_and_returns_tail() {
+        let Some(_) = crate::host::host() else {
+            return;
+        };
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 8,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let title = heap(h);
+        let host_heap = title.host().expect("a host view heap");
+        let heap_key = std::ptr::from_ref(title) as usize;
+        let mut state = crate::draw::State::default();
+        // First allocation is exact (no slab pre-allocated yet).
+        let a = state.alloc_dynamic(heap_key, host_heap, 4).expect("first alloc");
+        // Second allocation opens a 256-slot slab; third bumps contiguously.
+        let b = state.alloc_dynamic(heap_key, host_heap, 8).expect("second alloc");
+        assert_eq!(b, a + 4);
+        let c = state.alloc_dynamic(heap_key, host_heap, 12).expect("third alloc");
+        assert_eq!(c, b + 8);
+        // Before trimming, the next external allocation starts past the 256-slot slab.
+        let outside = host_heap.dynamic(1).expect("outside slab");
+        assert_eq!(outside, b + 256);
+        host_heap.release(outside, 1);
+        // Trimming returns the unused tail (256 - 20 = 236 slots) immediately,
+        // leaving `DYNAMIC - 24` contiguous free slots past `c + 12`.
+        state.trim_dynamic_slab();
+        let all_rest = host_heap.dynamic(host::DYNAMIC - 24).expect("reclaimed slab tail");
+        assert_eq!(all_rest, c + 12);
+        host_heap.release(all_rest, host::DYNAMIC - 24);
+        // Final release frees the remaining 24 used slots cleanly.
+        state.tables_done();
+        let whole = host_heap.dynamic(host::DYNAMIC).expect("all dynamic slots reclaimed");
+        host_heap.release(whole, host::DYNAMIC);
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();

@@ -665,8 +665,14 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
-        host.close();
+    {
+        if !this.is_null() {
+            // SAFETY: `this` is one of our lists.
+            unsafe { (*this.cast::<List>()).state.lock().unwrap_or_else(|e| e.into_inner()).trim_dynamic_slab() };
+        }
+        if let Some(host) = host_list(this) {
+            host.close();
+        }
     }
     #[cfg(not(windows))]
     let _ = this;

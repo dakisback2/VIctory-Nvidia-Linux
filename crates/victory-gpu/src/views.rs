@@ -42,6 +42,10 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     whole: Vec::new(),
 });
 
+/// Lock-free mirror of `Views::pages_twice` so `shown_elsewhere` avoids taking
+/// `VIEWS.read()` whenever no physical page is mapped in multiple views.
+static PAGES_TWICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -89,6 +93,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
+        PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -125,15 +130,19 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             }
         }
     }
+    PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).
 pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
+    if start >= end || PAGES_TWICE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let v = views();
     let mut out = Vec::new();
-    if start >= end || v.pages_twice == 0 {
+    if v.pages_twice == 0 {
         return out;
     }
     let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);

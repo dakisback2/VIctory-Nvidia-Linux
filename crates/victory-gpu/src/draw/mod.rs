@@ -450,6 +450,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// Active per-list bump slab of dynamic descriptor slots:
+    /// `(title_heap, next_slot, remaining_slots)`. Eliminates per-draw locking
+    /// on `HostHeap::next` and cross-list fragmentation across worker threads.
+    dynamic_slab: Option<(usize, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -466,6 +470,7 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.trim_dynamic_slab();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -473,6 +478,68 @@ impl Drop for State {
 }
 
 impl State {
+    /// Allocates `n` contiguous dynamic descriptor slots from `host` for this
+    /// list, using a per-list 256-slot bump slab after the list's first
+    /// allocation so concurrent `victory-thin` workers neither contend on
+    /// `HostHeap::next` nor interleave-fragment slots across frames.
+    pub(crate) fn alloc_dynamic(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        n: u32,
+    ) -> Option<u32> {
+        const SLAB: u32 = 256;
+        if let Some((h, next, rem)) = &mut self.dynamic_slab
+            && *h == heap_key
+            && *rem >= n
+        {
+            let first = *next;
+            *next += n;
+            *rem -= n;
+            if let Some(last) = self.dynamic.last_mut()
+                && last.0 == heap_key
+                && last.1 + last.2 == first
+            {
+                last.2 += n;
+            } else {
+                self.dynamic.push((heap_key, first, n));
+            }
+            return Some(first);
+        }
+        // Single-table lists and big tables (`>= SLAB`) take exact slots;
+        // multi-table lists grab a contiguous slab (falling back to exact `n`
+        // if the heap is tight).
+        if !self.dynamic.is_empty() && n < SLAB {
+            self.trim_dynamic_slab();
+            if let Some(base) = host.try_dynamic(SLAB) {
+                self.dynamic.push((heap_key, base, n));
+                self.dynamic_slab = Some((heap_key, base + n, SLAB - n));
+                return Some(base);
+            }
+        }
+        let first = host.dynamic_or_wait(n)?;
+        if let Some(last) = self.dynamic.last_mut()
+            && last.0 == heap_key
+            && last.1 + last.2 == first
+        {
+            last.2 += n;
+        } else {
+            self.dynamic.push((heap_key, first, n));
+        }
+        Some(first)
+    }
+
+    /// Returns any unused tail of the active dynamic descriptor slab back to
+    /// its host heap immediately (called on `Close()`, `tables_done()`, and
+    /// `Drop`).
+    pub(crate) fn trim_dynamic_slab(&mut self) {
+        if let Some((heap, next, rem)) = self.dynamic_slab.take()
+            && rem > 0
+        {
+            crate::descriptor::release_dynamic(heap, next, rem);
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -481,6 +548,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.trim_dynamic_slab();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }

@@ -557,7 +557,7 @@ pub(super) fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 impl HostHeap {
     /// Tries once to allocate `n` consecutive free dynamic slots (view heaps
     /// only), without waiting or logging on refusal.
-    pub(super) fn try_dynamic(&self, n: u32) -> Option<u32> {
+    pub(crate) fn try_dynamic(&self, n: u32) -> Option<u32> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
