@@ -474,36 +474,16 @@ pub fn emit(
     let original_ex = emit_program_ex(c, native, p, st, io, res);
     // A single-wave compute shader with live LDS on a non-RDNA ITS host whose original CFG
     // had a divergent LDS region mixing reads and writes (e.g. behind a screen-edge early-out
-    // or a per-lane skip): retry `without_early_outs` / `without_skips` so all lanes reach
-    // exact `BAR.SYNC` barriers, falling back to `original_ex`'s fence-only form if none fit.
+    // or a per-lane skip): on native wave32 first try surgical `structure_wide` around only
+    // the enclosing branches of mixed LDS regions (preserving all unrelated early-outs via
+    // 1-cycle `waveAnyTrue`/`waveAllTrue`), then fall back to `without_early_outs` /
+    // `without_skips`, and finally to `original_ex`'s fence-only form if none fit.
     if let Ok((_, wave, true)) = &original_ex
         && *wave != Some(64)
         && native.stage == HwStage::Cs
     {
         let orig_needs = lower::take_needs();
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-        for (label, candidate) in [
-            ("without early-outs", ir::without_early_outs(p)),
-            ("without skips", ir::without_skips(p, false)),
-            ("without skips (deep)", ir::without_skips(p, true)),
-        ] {
-            let Some(candidate) = candidate else { continue };
-            if let Ok(st2) = structure::structure(&candidate)
-                && let Ok(io2) = io::raise(&candidate, native)
-                && let Ok(res2) = resource::track(&candidate, &native.layout, native.stage, Some(&st2))
-                && let Ok((shader, w, false)) = emit_program_ex(c, native, &candidate, &st2, &io2, &res2)
-                && w != Some(64)
-            {
-                if why {
-                    eprintln!("SINGLE-WAVE-LDS resolved exact via {label}");
-                }
-                return Ok(shader);
-            }
-        }
-        // Still loose on a native single-wave compute shader: widen only the
-        // enclosing lane branches around mixed LDS regions via `structure_wide`
-        // (each widened branch is a single `waveAnyTrue`/`waveAllTrue` with zero
-        // LDS exchange overhead) and verify deadlock-freedom via `wide_is_uniform_safe`.
         if !native.wave64 && !orig_needs.is_empty() {
             const MAX_SINGLE_WAVE_WIDE: usize = 16;
             let mut wide = std::collections::HashSet::new();
@@ -586,6 +566,24 @@ pub fn emit(
                     }
                     _ => break,
                 }
+            }
+        }
+        for (label, candidate) in [
+            ("without early-outs", ir::without_early_outs(p)),
+            ("without skips", ir::without_skips(p, false)),
+            ("without skips (deep)", ir::without_skips(p, true)),
+        ] {
+            let Some(candidate) = candidate else { continue };
+            if let Ok(st2) = structure::structure(&candidate)
+                && let Ok(io2) = io::raise(&candidate, native)
+                && let Ok(res2) = resource::track(&candidate, &native.layout, native.stage, Some(&st2))
+                && let Ok((shader, w, false)) = emit_program_ex(c, native, &candidate, &st2, &io2, &res2)
+                && w != Some(64)
+            {
+                if why {
+                    eprintln!("SINGLE-WAVE-LDS resolved exact via {label}");
+                }
+                return Ok(shader);
             }
         }
         if why {

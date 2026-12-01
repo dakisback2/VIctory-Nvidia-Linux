@@ -1275,14 +1275,8 @@ impl<'a> Lower<'a> {
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
-            let mut both = Vec::new();
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
-                both.push((x, r));
-            }
+            let vals = self.cbuffer_dwords(h, addr, count);
+            let both: Vec<(V, V)> = vals.into_iter().zip(raw.iter().copied()).collect();
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -1346,36 +1340,34 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
-        for k in 0..count {
-            let x = match constant {
-                Some(base) => {
-                    let byte = base + 4 * k;
-                    let row = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
-                }
-                None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
-                }
-            };
-            self.write(inst, Reg::S(code + k as u8), x, None);
+        if let Some(base) = constant {
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let byte = base + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
+                    None => {
+                        let ri = self.s.m.i32(byte >> 4);
+                        let r = self.s.op(
+                            c,
+                            "cbufferLoadLegacy.i32",
+                            Attr::ReadOnly,
+                            self.s.t.cbuf_ret,
+                            59,
+                            &[h, ri],
+                        );
+                        rows.insert(byte >> 4, r);
+                        r
+                    }
+                };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+        } else {
+            let vals = self.cbuffer_dwords(h, addr, count);
+            for (k, x) in vals.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
         }
         Ok(())
     }
@@ -1815,6 +1807,90 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword at a computed byte address of a constant buffer.
+    /// Vectorized `count`-dword load from constant buffer `h` starting at byte
+    /// address `addr`:
+    /// - When bits 2..3 of `addr` are statically known (via [`Module::known_low_bits`]),
+    ///   each 16-byte row is loaded once with zero compares/selects.
+    /// - When alignment is dynamic and `count >= 2`, loads only `(count + 2)/4 + 1`
+    ///   16-byte rows (using `(addr + 16*r) >> 4` for bit-exact 32-bit wraparound)
+    ///   and shares 3 equality compares across all `count` dwords.
+    pub(super) fn cbuffer_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let (known_mask, known_val) = self.s.m.known_low_bits(addr, 5);
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let load_row = |this: &mut Self, r: u32| -> V {
+            let ri = if r == 0 {
+                this.s.m.bin(c, Bin::LShr, addr, four)
+            } else {
+                let off = this.s.m.i32(16 * r);
+                let a = this.s.m.bin(c, Bin::Add, addr, off);
+                this.s.m.bin(c, Bin::LShr, a, four)
+            };
+            this.s.op(
+                c,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                this.s.t.cbuf_ret,
+                59,
+                &[h, ri],
+            )
+        };
+        if (known_mask & 0xC) == 0xC {
+            let comp0 = (known_val >> 2) & 3;
+            let num_rows = (comp0 + count - 1) / 4 + 1;
+            let mut rows = Vec::with_capacity(num_rows as usize);
+            for r in 0..num_rows {
+                rows.push(load_row(self, r));
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let idx = comp0 + k;
+                let row = rows[(idx / 4) as usize];
+                out.push(self.s.m.extract(c, row, idx & 3));
+            }
+            return out;
+        }
+        if count == 1 {
+            return vec![self.cbuffer_dword(h, addr)];
+        }
+        let num_rows = (count + 2) / 4 + 1;
+        let mut rows = Vec::with_capacity(num_rows as usize);
+        for r in 0..num_rows {
+            let row = load_row(self, r);
+            rows.push([
+                self.s.m.extract(c, row, 0),
+                self.s.m.extract(c, row, 1),
+                self.s.m.extract(c, row, 2),
+                self.s.m.extract(c, row, 3),
+            ]);
+        }
+        let two = self.s.m.i32(2);
+        let three = self.s.m.i32(3);
+        let comp = self.s.m.bin(c, Bin::LShr, addr, two);
+        let comp = self.s.m.bin(c, Bin::And, comp, three);
+        let c1 = self.s.m.i32(1);
+        let c2 = self.s.m.i32(2);
+        let c3 = self.s.m.i32(3);
+        let is1 = self.s.m.cmp(c, pred::EQ, comp, c1);
+        let is2 = self.s.m.cmp(c, pred::EQ, comp, c2);
+        let is3 = self.s.m.cmp(c, pred::EQ, comp, c3);
+        let mut out = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            let e0 = rows[(k / 4) as usize][(k & 3) as usize];
+            let e1 = rows[((k + 1) / 4) as usize][((k + 1) & 3) as usize];
+            let e2 = rows[((k + 2) / 4) as usize][((k + 2) & 3) as usize];
+            let e3 = rows[k.div_ceil(4) as usize][((k + 3) & 3) as usize];
+            let mut x = self.s.m.select(c, is1, e1, e0);
+            x = self.s.m.select(c, is2, e2, x);
+            x = self.s.m.select(c, is3, e3, x);
+            out.push(x);
+        }
+        out
+    }
+
     pub(super) fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
