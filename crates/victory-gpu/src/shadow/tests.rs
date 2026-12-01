@@ -1068,4 +1068,44 @@ mod window_tests {
             assert!(start % g == 0 && len % g == 0);
         }
     }
+
+    /// Range-exact `gpu_refresh_busy_in` and `update_excluding` only guard
+    /// cache-line-overlapping dirty bytes and leave GPU-covered sub-ranges untouched.
+    #[test]
+    fn gpu_refresh_ranges_and_update_excluding_preserve_disjoint_wings() {
+        use super::{PAGE, Shadow};
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let len = 3 * PAGE;
+        let mut backing = vec![0x11u8; len + 64];
+        let base = (backing.as_mut_ptr() as usize + 63) & !63;
+        let (buffer, data) = host.shared_buffer(len as u64).expect("shared_buffer");
+        // SAFETY: live host buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let shadow = Shadow::new(buffer, data, gpu, base as u64, len as u64);
+        // Mark the middle page `[base + PAGE, base + 2*PAGE)` as GPU-refreshed by submission 10.
+        shadow.note_gpu_refresh(10, base + PAGE, base + 2 * PAGE);
+        // Cache-line-disjoint wings are not busy even while submission 10 is in flight (finished = 9).
+        assert!(!shadow.gpu_refresh_busy_in(base, base + PAGE, 9));
+        assert!(!shadow.gpu_refresh_busy_in(base + 2 * PAGE, base + 3 * PAGE, 9));
+        // Overlapping range IS busy while submission 10 is in flight (unwatched memory -> !nothing_new),
+        // and clears once finished >= 10.
+        assert!(shadow.gpu_refresh_busy_in(base + PAGE, base + 2 * PAGE, 9));
+        assert!(!shadow.gpu_refresh_busy_in(base + PAGE, base + 2 * PAGE, 10));
+        // Sub-cache-line boundary sharing is conservatively treated as busy.
+        shadow.note_gpu_refresh(11, base + PAGE + 32, base + PAGE + 96);
+        assert!(shadow.gpu_refresh_busy_in(base + PAGE, base + PAGE + 32, 10));
+        assert!(!shadow.gpu_refresh_busy_in(base + PAGE, base + PAGE + 32, 11));
+        // `update_excluding` updates the left and right wings while leaving the excluded middle untouched.
+        // SAFETY: `data` covers `len` bytes.
+        unsafe { std::ptr::write_bytes(data, 0xAA, len) };
+        let copied = shadow.update_excluding(base, len, &[(base + PAGE, base + 2 * PAGE)]);
+        assert_eq!(copied, 2 * PAGE);
+        // SAFETY: reading back the host mapping inside `len`.
+        let out = unsafe { std::slice::from_raw_parts(data, len) };
+        assert!(out[..PAGE].iter().all(|&b| b == 0x11));
+        assert!(out[PAGE..2 * PAGE].iter().all(|&b| b == 0xAA));
+        assert!(out[2 * PAGE..].iter().all(|&b| b == 0x11));
+    }
 }

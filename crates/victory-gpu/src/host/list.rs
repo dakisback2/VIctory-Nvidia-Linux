@@ -1137,11 +1137,15 @@ impl HostList {
 
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
-    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    /// As [`HostList::scratch`], returning the upload buffer, its base GPU VA,
+    /// the sub-allocation GPU VA, and the CPU write pointer so callers can pass
+    /// the base VA directly to `HostHeap::constant_at_batched` without a second
+    /// `GetGPUVirtualAddress()` COM call.
+    pub(crate) fn scratch_held_base(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
         let (buffer, at, data) = self.scratch_at(len)?;
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, base, base + at, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU

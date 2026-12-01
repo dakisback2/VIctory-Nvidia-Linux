@@ -171,7 +171,7 @@ impl GpuConfig {
             #[cfg(windows)]
             thin_threads: parse_usize(
                 env("VICTORY_THIN_THREADS").as_deref(),
-                std::thread::available_parallelism().map_or(8, |n| (n.get() / 4).clamp(8, 10)),
+                std::thread::available_parallelism().map_or(8, |n| (n.get() / 3).clamp(8, 16)),
             )
             .clamp(1, 32),
             #[cfg(windows)]

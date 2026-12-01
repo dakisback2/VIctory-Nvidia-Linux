@@ -940,11 +940,13 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                writers_cached,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
+            *writers_cached = None;
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
@@ -1161,7 +1163,7 @@ impl Host {
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, writers_cached, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -1171,6 +1173,7 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
+            let prev_len = items.len();
             items.push(Late::Run(Box::new(Flight {
                 number: sent.number,
                 fence: *target,
@@ -1182,6 +1185,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             })));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+            card_steps::append_cached_writers(writers_cached, &items[prev_len..]);
             *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -1215,7 +1219,7 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, writers_cached, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -1225,6 +1229,7 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
+            let prev_len = items.len();
             items.push(Late::Run(Box::new(Flight {
                 number,
                 fence: *target,
@@ -1236,6 +1241,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             })));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+            card_steps::append_cached_writers(writers_cached, &items[prev_len..]);
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -1282,6 +1288,7 @@ impl Host {
                 line.settling = true;
                 line.written.clear();
                 line.lists = 0;
+                line.writers_cached = None;
                 std::mem::take(&mut line.line)
             };
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
@@ -1524,6 +1531,7 @@ impl Host {
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::default();
+        batch.set_own_covered(own.as_ref());
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the

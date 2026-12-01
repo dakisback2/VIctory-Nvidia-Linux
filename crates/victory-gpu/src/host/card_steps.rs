@@ -122,6 +122,7 @@ pub(super) enum FillTo {
 /// Title memory something in the air writes: the host copy it goes through
 /// (`None`: none, the bytes reach title memory when the flight lands), from,
 /// to, and whether it is the destination of a copy done here.
+#[derive(Clone)]
 pub(super) struct Writer {
     shadow: Option<Arc<Shadow>>,
     from: usize,
@@ -190,9 +191,137 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     compact_writers(out)
 }
 
+/// Incrementally merges newly pushed `items` into `Line::writers_cached`
+/// when populated, avoiding full `line.line` rescans on every submission.
+pub(super) fn append_cached_writers(cached: &mut Option<Vec<Writer>>, new_items: &[Late]) {
+    let Some(existing) = cached.as_mut() else {
+        return;
+    };
+    let added = writers(new_items);
+    if added.is_empty() {
+        return;
+    }
+    let mut combined = std::mem::take(existing);
+    combined.extend(added);
+    *existing = compact_writers(combined);
+}
+
+/// Returns compacted writers for `line`, populating and reusing
+/// `Line::writers_cached` across consecutive submissions.
+pub(super) fn flight_writers_cached(line: &mut Line) -> Vec<Writer> {
+    if let Some(cached) = &line.writers_cached {
+        return cached.clone();
+    }
+    let built = flight_writers(line);
+    line.writers_cached = Some(built.clone());
+    built
+}
+
+/// Single-pass fused equivalent of `(blocked_by(written, runs, false).is_some(), copied_read(written, writers, runs))`
+/// so `Host::card_steps` scans `runs[*].deferred().copies` at most once and exits
+/// early as soon as both conditions (or `has_blocked` when no cross-copy writer exists) are known.
+pub(super) fn check_needed(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostList]) -> (bool, bool) {
+    if written.is_empty() {
+        return (false, false);
+    }
+    let min_w = written[0].0;
+    let max_w = written.last().map_or(0, |r| r.1);
+    let quick_touches = |at: usize, to: usize| to > min_w && at < max_w && touches(written, at, to);
+
+    let any_copy = writers.iter().any(|w| w.copy);
+    let refresh_writers: Vec<(usize, usize, usize, usize)> = writers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, w)| match &w.shadow {
+            Some(s) => Some((Arc::as_ptr(s) as usize, w.from, w.to, idx)),
+            None if w.copy => Some((0, w.from, w.to, idx)),
+            None => None,
+        })
+        .collect();
+    let check_cross = !refresh_writers.is_empty() || any_copy;
+    let mut has_blocked = false;
+    let mut has_cross = false;
+    let mut placed: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if !has_blocked {
+                if !placed.is_empty() && place::step_reads(step, &placed) {
+                    has_blocked = true;
+                } else {
+                    match step {
+                        &Step::Copy(dst, src, len) => {
+                            if copy_blocked(written, dst, src, len).is_some() {
+                                has_blocked = true;
+                            }
+                        }
+                        &Step::Fill(_, src, len, _) => {
+                            if read_blocked(written, src, len) {
+                                has_blocked = true;
+                            }
+                        }
+                        Step::Texture(staging) => {
+                            let (at, len) = staging.memory();
+                            if quick_touches(at, at + len) {
+                                has_blocked = true;
+                            }
+                        }
+                        &Step::Plane((at, len), _) => {
+                            if quick_touches(at, at.saturating_add(len)) {
+                                has_blocked = true;
+                            }
+                        }
+                        Step::Run(_) => has_blocked = true,
+                        Step::Placed(p) => match p.waits(written) {
+                            place::Waits::No => {}
+                            place::Waits::ForReaders => join_ranges(&mut placed, [(p.dst, p.dst + p.len)]),
+                            place::Waits::Yes => has_blocked = true,
+                        },
+                        Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                    }
+                }
+            }
+            if check_cross && !has_cross {
+                match step {
+                    Step::Refresh(shadow, at, len) => {
+                        let to = *at + *len;
+                        if quick_touches(*at, to) {
+                            let rptr = Arc::as_ptr(shadow) as usize;
+                            if refresh_writers.iter().any(|&(wptr, wfrom, wto, _)| wptr != rptr && wfrom < to && *at < wto) {
+                                has_cross = true;
+                            }
+                        }
+                    }
+                    Step::Host(_, (from, to))
+                        if any_copy
+                            && quick_touches(*from, *to)
+                            && writers.iter().any(|w| w.copy && w.from < *to && *from < w.to) =>
+                    {
+                        has_cross = true;
+                    }
+                    Step::Plane((at, len), _)
+                        if any_copy
+                            && quick_touches(*at, at.saturating_add(*len))
+                            && writers.iter().any(|w| w.copy && w.from < at.saturating_add(*len) && *at < w.to) =>
+                    {
+                        has_cross = true;
+                    }
+                    _ => {}
+                }
+            }
+            if has_blocked && (has_cross || !check_cross) {
+                return (has_blocked, has_cross);
+            }
+        }
+    }
+    (has_blocked, has_cross)
+}
+
 /// What flights currently landing and flights still in the air write,
 /// compacted by `(shadow, copy)` before cloning `Arc<Shadow>` handles.
 pub(super) fn flight_writers<'a>(line: &'a Line) -> Vec<Writer> {
+    if let Some(cached) = &line.writers_cached {
+        return cached.clone();
+    }
     // Borrow shadows first and merge identical `(shadow_ptr, copy)` ranges so we
     // only clone each distinct shadow once instead of once per in-flight range.
     let mut raw: Vec<(usize, bool, usize, usize, Option<&'a Arc<Shadow>>)> = Vec::new();
@@ -893,7 +1022,8 @@ pub(super) struct Taken {
     own: Own,
     steps: Vec<(usize, Vec<u64>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
-    refreshed: Vec<Arc<Shadow>>,
+    refreshed: Vec<(Arc<Shadow>, usize, usize)>,
+    covered: ByCopy<Vec<(usize, usize)>>,
 }
 
 impl Taken {
@@ -912,11 +1042,24 @@ impl Taken {
             .is_some_and(|&w| (w >> (i % 64)) & 1 != 0)
     }
 
-    /// Records the submission number on each shadow whose buffer `own.list`
-    /// populates on the GPU, so later CPU refreshes wait until this flight finishes.
+    /// Sorted disjoint title-address intervals of `shadow` that `own.list`
+    /// GPU-copies in this submission (empty if none), so CPU refreshes skip
+    /// overwriting those sub-ranges.
+    pub(super) fn covered_for(&self, shadow: &Arc<Shadow>) -> &[(usize, usize)] {
+        let ptr = Arc::as_ptr(shadow) as usize;
+        self.covered.get(&ptr).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn covered_map(&self) -> &ByCopy<Vec<(usize, usize)>> {
+        &self.covered
+    }
+
+    /// Records the submission number and exact GPU-copied range on each shadow
+    /// whose buffer `own.list` populates on the GPU, so later CPU refreshes only
+    /// wait if they would write into a cache-line-overlapping sub-range.
     pub(super) fn mark_submission(&self, submission: u64) {
-        for shadow in &self.refreshed {
-            shadow.note_gpu_refresh(submission);
+        for (shadow, from, to) in &self.refreshed {
+            shadow.note_gpu_refresh(submission, *from, *to);
         }
     }
 
@@ -948,14 +1091,15 @@ impl Host {
             return None;
         }
         let (written, writers) = {
-            let line = line();
+            let mut line = line();
             if line.written.is_empty() {
                 return None;
             }
-            (line.written.clone(), flight_writers(&line))
+            let written = line.written.clone();
+            let writers = flight_writers_cached(&mut line);
+            (written, writers)
         };
-        let has_blocked = blocked_by(&written, runs, false).is_some();
-        let has_cross = copied_read(&written, &writers, runs);
+        let (has_blocked, has_cross) = check_needed(&written, &writers, runs);
         if !has_blocked && !has_cross {
             return None;
         }
@@ -1031,6 +1175,7 @@ impl Host {
         // the GPU in `own.list` instead of stalling the CPU for the flight to land.
         let mut cross_targets: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
         let mut cross_steps: Vec<(usize, usize)> = Vec::new();
+        let mut cross_covered: ByCopy<Vec<(usize, usize)>> = ByCopy::default();
         if has_cross {
             let mut colliding: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
             let mut gpu_written: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
@@ -1192,13 +1337,20 @@ impl Host {
                         }
                         cross_targets.push((dst_shadow.clone(), from, to));
                     }
-                    // Skip the CPU refresh only when its entire range is covered by GPU copies;
-                    // partial overlaps let CPU refresh non-overlapping bytes before `own.list`
-                    // overwrites the exact writer-overlapping sub-range(s) on the GPU.
+                    // Skip the CPU refresh wholly when covered by GPU copies; for
+                    // partial overlaps, record `merged_covered` so CPU refreshes
+                    // only non-overlapping wings while `own.list` populates the
+                    // exact writer-overlapping sub-range(s) on the GPU.
+                    let mut has_partial = false;
                     for (r_from, r_to, list_ptr, step_idx) in refreshes {
                         if merged_covered.iter().any(|&(c_from, c_to)| c_from <= r_from && r_to <= c_to) {
                             cross_steps.push((list_ptr, step_idx));
+                        } else {
+                            has_partial = true;
                         }
+                    }
+                    if has_partial && !merged_covered.is_empty() {
+                        cross_covered.insert(Arc::as_ptr(&dst_shadow) as usize, merged_covered);
                     }
                 }
             }
@@ -1222,7 +1374,7 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
-        let mut refreshed_shadows: Vec<Arc<Shadow>> = Vec::with_capacity(cross_targets.len());
+        let mut refreshed_shadows: Vec<(Arc<Shadow>, usize, usize)> = Vec::with_capacity(cross_targets.len());
         for (dst_shadow, from, to) in cross_targets {
             let len = to - from;
             let src_shadow = holder(&writers, from, to)?;
@@ -1245,9 +1397,7 @@ impl Host {
                     (at, true)
                 }
             };
-            if !refreshed_shadows.iter().any(|s| Arc::ptr_eq(s, &dst_shadow)) {
-                refreshed_shadows.push(dst_shadow.clone());
-            }
+            refreshed_shadows.push((dst_shadow.clone(), from, to));
             ops.push(Op {
                 from: (src_shadow, from),
                 len,
@@ -1435,6 +1585,7 @@ impl Host {
             steps: taken_steps,
             copied,
             refreshed: refreshed_shadows,
+            covered: cross_covered,
         }))
     }
 

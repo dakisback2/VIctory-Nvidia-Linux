@@ -214,6 +214,10 @@ pub(super) struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     pub(super) front: bool,
+    /// Per-shadow sorted disjoint title-address ranges populated on the GPU by
+    /// `card_steps` in this submission, skipped during CPU refreshes so CPU
+    /// never overwrites or races GPU-populated sub-ranges.
+    pub(super) own_covered: Option<std::sync::Arc<ByCopy<Vec<(usize, usize)>>>>,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -369,6 +373,22 @@ pub(super) fn wide_textures() -> bool {
 }
 
 impl Batch {
+    pub(super) fn set_own_covered(&mut self, own: Option<&card_steps::Taken>) {
+        if let Some(own) = own
+            && !own.covered_map().is_empty()
+        {
+            self.own_covered = Some(std::sync::Arc::new(own.covered_map().clone()));
+        }
+    }
+
+    #[inline]
+    fn covered_of(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &[(usize, usize)] {
+        let Some(map) = &self.own_covered else {
+            return &[];
+        };
+        map.get(&(std::sync::Arc::as_ptr(shadow) as usize)).map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -405,8 +425,9 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
-            Self::update(&shadow, from, to);
+        let skip = self.covered_of(&shadow);
+        if !(crate::watch::light() && shadow.nothing_new_excluding(from, to - from, skip)) {
+            Self::update_excluding(&shadow, from, to, skip);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -417,10 +438,10 @@ impl Batch {
         }
     }
 
-    /// Brings `[from, to)` of a copy up to date, timed.
-    pub(super) fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+    /// Brings `[from, to)` of a copy up to date, excluding `skip` sub-ranges, timed.
+    pub(super) fn update_excluding(shadow: &crate::shadow::Shadow, from: usize, to: usize, skip: &[(usize, usize)]) {
         let started = std::time::Instant::now();
-        let copied = shadow.update(from, to - from);
+        let copied = shadow.update_excluding(from, to - from, skip);
         let us = started.elapsed().as_micros() as u64;
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
@@ -519,10 +540,17 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let many = spans.len() > FEW;
+        let own_covered = self.own_covered.clone();
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            spans.retain(|(shadow, from, to)| {
+                let skip = own_covered
+                    .as_deref()
+                    .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
+                    .map_or(&[][..], Vec::as_slice);
+                !shadow.nothing_new_excluding(*from, *to - *from, skip)
+            });
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -556,14 +584,21 @@ impl Batch {
                 due[i].refresh();
                 return;
             };
+            let skip_of = |shadow: &std::sync::Arc<crate::shadow::Shadow>| -> &[(usize, usize)] {
+                own_covered
+                    .as_deref()
+                    .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
+                    .map_or(&[], Vec::as_slice)
+            };
             if j < large_count {
                 let (shadow, from, to) = &spans[j];
-                if many && shadow.nothing_new(*from, *to - *from) {
+                let skip = skip_of(shadow);
+                if many && shadow.nothing_new_excluding(*from, *to - *from, skip) {
                     #[cfg(feature = "diagnostics")]
                     FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                Self::update(shadow, *from, *to);
+                Self::update_excluding(shadow, *from, *to, skip);
                 return;
             }
             let k = j - large_count;
@@ -572,14 +607,15 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             let mut skipped = 0u64;
             for (shadow, from, to) in &spans[start..end] {
-                if many && shadow.nothing_new(*from, *to - *from) {
+                let skip = skip_of(shadow);
+                if many && shadow.nothing_new_excluding(*from, *to - *from, skip) {
                     #[cfg(feature = "diagnostics")]
                     {
                         skipped += 1;
                     }
                     continue;
                 }
-                Self::update(shadow, *from, *to);
+                Self::update_excluding(shadow, *from, *to, skip);
             }
             #[cfg(feature = "diagnostics")]
             if skipped > 0 {
@@ -634,10 +670,15 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
+        let own_covered = self.own_covered.clone();
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
+            let skip = own_covered
+                .as_deref()
+                .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
+                .map_or(&[][..], Vec::as_slice);
+            if !shadow.nothing_new_excluding(*from, *to - *from, skip) {
+                Self::update_excluding(shadow, *from, *to, skip);
             }
         });
         // The time counted is the time it took, not the threads' sum.
@@ -717,11 +758,18 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        let own_covered = self.own_covered.clone();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            self.refreshes.retain(|(shadow, from, to)| {
+                let skip = own_covered
+                    .as_deref()
+                    .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
+                    .map_or(&[][..], Vec::as_slice);
+                !shadow.nothing_new_excluding(*from, *to - *from, skip)
+            });
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -759,14 +807,18 @@ impl Batch {
                     #[cfg(feature = "diagnostics")]
                     let mut skipped = 0u64;
                     for (shadow, from, to) in &refreshes[start..end] {
-                        if many && shadow.nothing_new(*from, *to - *from) {
+                        let skip = own_covered
+                            .as_deref()
+                            .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
+                            .map_or(&[][..], Vec::as_slice);
+                        if many && shadow.nothing_new_excluding(*from, *to - *from, skip) {
                             #[cfg(feature = "diagnostics")]
                             {
                                 skipped += 1;
                             }
                             continue;
                         }
-                        Self::update(shadow, *from, *to);
+                        Self::update_excluding(shadow, *from, *to, skip);
                     }
                     #[cfg(feature = "diagnostics")]
                     if skipped > 0 {
@@ -777,15 +829,26 @@ impl Batch {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
+                    .map(|(shadow, from, to)| {
+                        let skip = own_covered
+                            .as_deref()
+                            .and_then(|m| m.get(&(std::sync::Arc::as_ptr(&shadow) as usize)))
+                            .map_or_else(Vec::new, Clone::clone);
+                        Box::new(move || Self::update_excluding(&shadow, from, to, &skip)) as Box<dyn FnOnce() + Send>
+                    })
                     .collect();
                 crate::shadow::wide_run(jobs);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
-            for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
+            let refreshes = std::mem::take(&mut self.refreshes);
+            for (shadow, from, to) in refreshes {
+                let skip = own_covered
+                    .as_deref()
+                    .and_then(|m| m.get(&(std::sync::Arc::as_ptr(&shadow) as usize)))
+                    .map_or(&[][..], Vec::as_slice);
+                Self::update_excluding(&shadow, from, to, skip);
             }
         }
         if ahead {

@@ -262,7 +262,7 @@ use super::*;
             assert!(written.contains(&(p / PAGE + 1, now)));
             assert!(written.iter().all(|w| w.0 == p / PAGE + 1 || w.1 < now));
         }
-        assert!(!guards().held.contains(p / BLOCK + 1));
+        assert!(!guards_for(p / BLOCK + 1).held.contains(p / BLOCK + 1));
         drop(writing);
         ask();
         assert!((0..3).all(known) == holes);
@@ -270,12 +270,12 @@ use super::*;
             let _changing = title_memory_remapping();
             title_memory_unmapping(p, BLOCK);
             ask();
-            assert!(!known(0) && !guards().held.contains(p / BLOCK));
+            assert!(!known(0) && !guards_for(p / BLOCK).held.contains(p / BLOCK));
         }
         ask();
         assert!((0..3).all(known) == holes);
         title_memory_freed(p, BLOCK);
-        assert!(!known(0) && !guards().held.contains(p / BLOCK));
+        assert!(!known(0) && !guards_for(p / BLOCK).held.contains(p / BLOCK));
         title_memory_unmapping(p, 3 * BLOCK);
         // SAFETY: our placeholders.
         unsafe {
@@ -304,14 +304,14 @@ use super::*;
         title_memory_unmapping(at, BLOCK);
         assert!(writes(at, at + BLOCK, true).is_some());
         {
-            let g = guards();
+            let g = guards_for(at / BLOCK);
             assert!(!g.protected.contains(at / BLOCK) && !g.clean.contains(at / BLOCK));
         }
         assert!(!published(at, at + BLOCK));
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };
         drop(changing);
-        assert!(!guards().left_alone(at / BLOCK));
+        assert!(!guards_for(at / BLOCK).left_alone(at / BLOCK));
     }
 
     /// Memory at an address where blocks were guarded or absent is not
@@ -363,8 +363,10 @@ use super::*;
             let written = guard(p, p + 3 * BLOCK).expect("as a view");
             assert!(holes.iter().all(|page| written.contains(page)), "copied every time");
             as_made();
-            let g = guards();
-            assert!(holes.iter().all(|&block| !g.held.contains(block) && !g.absent.contains(block)));
+            assert!(holes.iter().all(|&block| {
+                let g = guards_for(block);
+                !g.held.contains(block) && !g.absent.contains(block)
+            }));
         }
         writing(p, BLOCK);
         as_made();
@@ -383,8 +385,8 @@ use super::*;
     fn freed_memory_leaves_no_notes() {
         let p = placeholder(3);
         let noted = |block: usize| {
-            let g = guards();
             let block = p / BLOCK + block;
+            let g = guards_for(block);
             g.protected.contains(block) || g.clean.contains(block) || g.absent.contains(block)
         };
         assert!(guard(p, p + 3 * BLOCK).is_some());
@@ -1678,5 +1680,56 @@ mod many_askers_tests {
         BITS.clear(511);
         assert!(!BITS.all(300, 700) && BITS.all(300, 511) && BITS.all(512, 700));
         assert!(!BITS.all(1 << 40, (1 << 40) + 1), "outside the address space");
+    }
+
+    /// `shards_in` maps arbitrary block ranges (including wrap-around past
+    /// shard 31 and spans >= 32 stripes) to exact 32-bit shard masks, and
+    /// concurrent threads guarding/faulting independent views across stripes
+    /// never deadlock or lose writes.
+    #[test]
+    fn guard_shards_mask_and_parallel_faults_are_exact() {
+        use super::{BLOCK, STRIPE_SHIFT, shards_in};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        let stripe = 1usize << STRIPE_SHIFT;
+        assert_eq!(shards_in(5, 5), 0);
+        assert_eq!(shards_in(0, stripe), 1u32 << 0);
+        assert_eq!(shards_in(stripe - 1, stripe + 1), (1u32 << 0) | (1u32 << 1));
+        assert_eq!(shards_in(31 * stripe, 33 * stripe), (1u32 << 31) | (1u32 << 0));
+        assert_eq!(shards_in(0, 32 * stripe), u32::MAX);
+        assert_eq!(shards_in(7, 40 * stripe), u32::MAX);
+
+        // Concurrent guard + VEH write fault across 4 independent sections.
+        let mut views = Vec::new();
+        for _ in 0..4 {
+            // SAFETY: fresh pagefile sections mapped RW.
+            let view = unsafe {
+                let sec = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+                assert!(!sec.is_null());
+                MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, BLOCK)
+            };
+            assert_ne!(view.Value as usize, 0);
+            views.push(view);
+        }
+        let addrs: Vec<usize> = views.iter().map(|v| v.Value as usize).collect();
+        std::thread::scope(|s| {
+            for (idx, &at) in addrs.iter().enumerate() {
+                s.spawn(move || {
+                    for iter in 0u8..16 {
+                        assert!(writes(at, at + BLOCK, true).is_some());
+                        // SAFETY: mapped RW view; write faults into VEH and opens its shard.
+                        unsafe { (at as *mut u8).write_volatile(iter.wrapping_add(idx as u8)) };
+                        let (_, written) = writes(at, at + BLOCK, true).expect("view");
+                        assert!(written.iter().any(|&(p, _)| p == at / PAGE));
+                    }
+                });
+            }
+        });
+        for &at in &addrs {
+            super::title_memory_unmapping(at, BLOCK);
+        }
+        for v in views {
+            // SAFETY: our views.
+            unsafe { UnmapViewOfFile(v) };
+        }
     }
 }

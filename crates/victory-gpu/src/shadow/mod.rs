@@ -116,9 +116,12 @@ pub(crate) struct Shadow {
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// Highest submission number whose `card_steps` prelude GPU-copied directly
-    /// into this shadow's buffer; later CPU refreshes wait until `FINISHED`
-    /// passes this number so CPU writes never race an in-flight GPU copy.
+    /// into this shadow's buffer; fast-path guard for `gpu_refresh_ranges`.
     gpu_refreshed: AtomicU64,
+    /// Active `(submission, from, to)` title-address spans being populated by
+    /// `card_steps` GPU copies into this shadow's buffer; later CPU refreshes
+    /// only wait if they would write into a cache-line-overlapping span.
+    gpu_refresh_ranges: Mutex<Vec<(u64, usize, usize)>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer

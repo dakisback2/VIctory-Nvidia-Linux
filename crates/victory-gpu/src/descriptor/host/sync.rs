@@ -21,8 +21,15 @@ impl HostHeap {
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
+    #[cfg(test)]
     pub(crate) fn make_null(&self, index: u32) {
         self.make_null_with(index, None);
+    }
+
+    /// Batched variant of [`HostHeap::make_null`] that accumulates deduplicated
+    /// replaced resources in `retired` so the caller retires them under a single lock.
+    pub(crate) fn make_null_batched(&self, index: u32, retired: &mut Vec<ID3D12Resource>) {
+        self.make_null_with(index, Some(retired));
     }
 
     fn make_null_with(&self, index: u32, retired: Option<&mut Vec<ID3D12Resource>>) {
@@ -239,6 +246,7 @@ impl HostHeap {
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
+    #[cfg(test)]
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         // SAFETY: live buffer.
         let base = unsafe { buffer.GetGPUVirtualAddress() };

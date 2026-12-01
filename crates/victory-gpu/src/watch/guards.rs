@@ -110,9 +110,16 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
-    (at / BLOCK..=(at + len - 1) / BLOCK)
-        .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+    let (mut cur, last) = (at / BLOCK, (at + len - 1) / BLOCK + 1);
+    while cur < last {
+        let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
+        let g = guard_lock(guard_shard(cur));
+        if !(cur..to).all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b)) {
+            return false;
+        }
+        cur = to;
+    }
+    true
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -132,96 +139,125 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         && (PROTECTED.any(first, first + 1)
             || PLACEHOLDERS.any(first, first + 1)
             || {
-                let g = guards_timed();
+                let g = guard_lock_timed(guard_shard(first));
                 g.protected.contains(first) || g.absent.contains(first)
             });
     if !known && !is_view(start, end) {
         return None;
     }
     install();
-    // The holes that an ordinary commit may have filled, with no word of the
-    // runtime's. Windows is asked with the lock not held (the range is, no
-    // other thread asks about it: `ASKING`); what the runtime tells meanwhile
-    // takes the block out of the set, and it is looked at as any other.
-    let mut g = guards_timed();
-    if g.clean.all(first, last) {
-        // Nothing written, mapped or new since the range was last taken.
-        #[cfg(feature = "diagnostics")]
-        tally(3, 1);
-        return Some(Vec::new());
-    }
-    let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let rest = rest();
-    if !unsure.is_empty() {
+    let mut all_written = Vec::new();
+    let mut all_clean = true;
+    // Process `[first, last)` one 16 MiB shard stripe at a time so concurrent
+    // refresh, landing, heap-sync, and VEH threads run `VirtualProtect` in
+    // parallel across independent shards without global lock contention.
+    let mut cur = first;
+    while cur < last {
+        let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
+        let s = guard_shard(cur);
+        let mut g = guard_lock_timed(s);
+        if g.clean.all(cur, to) {
+            cur = to;
+            continue;
+        }
+        all_clean = false;
+        let unsure: Vec<usize> = g.absent.range(cur..to).filter(|block| !g.held.contains(*block)).collect();
+        if !unsure.is_empty() {
+            drop(g);
+            let mut came: Vec<(usize, bool)> = Vec::new();
+            let mut uncommitted_until = cur;
+            for block in unsure {
+                // One question for the blocks of a region.
+                if block >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(block);
+                    #[cfg(feature = "diagnostics")]
+                    tally(9, 1);
+                }
+                if block >= uncommitted_until {
+                    // The hole may have been given up, and its address be the
+                    // title's heap's, or code's, now: not ours to guard.
+                    came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+                }
+            }
+            g = guard_lock_timed(s);
+            for &(block, view) in &came {
+                if g.absent.remove(block) && !view {
+                    g.foreign.insert(block);
+                    VIEW_BLOCKS.clear(block);
+                }
+            }
+        }
+        // The stripe's blocks that are neither clean nor known to be holes.
+        let mut written = Vec::new();
+        for word in cur / 64..to.div_ceil(64) {
+            let known = g.clean.word(word) | g.absent.word(word);
+            written.extend(BitsOf(!known & in_word(word * 64, cur, to)).map(|bit| word * 64 + bit));
+        }
+        let mut deferred_aliases: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut run: Option<(usize, usize)> = None;
+        for &block in &written {
+            if let Some((from, run_to)) = run
+                && run_to != block
+            {
+                protect_in_shard(&mut g, s, from, run_to, &mut deferred_aliases);
+                run = None;
+                // Faults of the title's wait for this shard's lock: each run is
+                // done on its own, and looked at anew below.
+                drop(g);
+                g = guard_lock_timed(s);
+            }
+            if g.protected.contains(block) {
+                // Read-only by way of another view of its page, or not clean
+                // because one could not be made so.
+                if let Some((from, run_to)) = run.take() {
+                    protect_in_shard(&mut g, s, from, run_to, &mut deferred_aliases);
+                }
+                if g.clean.contains(block) {
+                    continue;
+                }
+                if cover_in_shard(&mut g, s, block, block + 1, &mut deferred_aliases) {
+                    g.clean.insert(block);
+                }
+            } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+                run = Some((run.map_or(block, |r| r.0), block + 1));
+            } else if let Some((from, run_to)) = run.take() {
+                protect_in_shard(&mut g, s, from, run_to, &mut deferred_aliases);
+            }
+        }
+        if let Some((from, run_to)) = run {
+            protect_in_shard(&mut g, s, from, run_to, &mut deferred_aliases);
+        }
         drop(g);
-        let mut came: Vec<(usize, bool)> = Vec::new();
-        let mut uncommitted_until = first;
-        for block in unsure {
-            // One question for the blocks of a region.
-            if block >= uncommitted_until {
-                uncommitted_until = uncommitted_end(block);
-                #[cfg(feature = "diagnostics")]
-                tally(9, 1);
+        if !deferred_aliases.is_empty() {
+            let mut mask = 1u32 << s;
+            for (_, others) in &deferred_aliases {
+                for &other in others {
+                    mask |= 1u32 << guard_shard(other / BLOCK);
+                }
             }
-            if block >= uncommitted_until {
-                // The hole may have been given up, and its address be the
-                // title's heap's, or code's, now: not ours to guard.
-                came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            let mut set = GuardSet::lock_timed(mask);
+            for (block, others) in deferred_aliases {
+                if !set.shard(s).protected.contains(block) {
+                    continue;
+                }
+                let mut covered = true;
+                for other in others {
+                    let ob = other / BLOCK;
+                    covered &= protect_alias(set.for_block_mut(ob), ob);
+                }
+                if covered {
+                    set.shard_mut(s).clean.insert(block);
+                }
             }
         }
-        g = guards_timed();
-        for &(block, view) in &came {
-            if g.absent.remove(block) && !view {
-                g.foreign.insert(block);
-                VIEW_BLOCKS.clear(block);
-            }
-        }
+        all_written.extend(written);
+        cur = to;
     }
     #[cfg(feature = "diagnostics")]
-    tally(4, 1);
-    // The range's blocks that are neither clean nor known to be holes. A
-    // frame asks about some 10 GB of view memory, 150,000 blocks, nearly all
-    // clean.
-    let mut written = Vec::new();
-    for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) | g.absent.word(word);
-        written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
-    }
-    let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
-        if let Some((from, to)) = run
-            && to != block
-        {
-            protect(&mut g, from, to);
-            run = None;
-            // Faults of the title's wait for the lock: each block is done on
-            // its own, and looked at anew below.
-            drop(g);
-            g = guards_timed();
-        }
-        if g.protected.contains(block) {
-            // Read-only by way of another view of its page, or not clean
-            // because one could not be made so.
-            if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to);
-            }
-            if g.clean.contains(block) {
-                continue;
-            }
-            if cover(&mut g, block, block + 1) {
-                g.clean.insert(block);
-            }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
-            run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            protect(&mut g, from, to);
-        }
-    }
-    if let Some((from, to)) = run {
-        protect(&mut g, from, to);
-    }
-    drop(g);
-    Some(written)
+    tally(if all_clean { 3 } else { 4 }, 1);
+    let _ = all_clean;
+    Some(all_written)
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -268,15 +304,19 @@ pub(super) fn is_view(start: usize, end: usize) -> bool {
     }
 }
 
-/// Makes blocks `[from, to)` read-only and notes them guarded and clean;
-/// block by block if they span views, leaving out any that fail, and
-/// noting those not committed (unmapped) absent. The same physical pages
-/// at every other view of them are made read-only too: a write through
-/// one of those is this memory written, and only a fault can say so.
-/// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
-pub(super) fn protect(g: &mut Guards, from: usize, to: usize) {
+/// Makes blocks `[from, to)` (all within shard `shard`) read-only and covers
+/// their aliases; any block with an alias in a different shard is deferred into
+/// `deferred_aliases` (kept non-clean until all shards are locked in ascending
+/// order).
+pub(super) fn protect_in_shard(
+    g: &mut Guards,
+    shard: usize,
+    from: usize,
+    to: usize,
+    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
+) {
     protect_here(g, from, to);
-    cover(g, from, to);
+    cover_in_shard(g, shard, from, to, deferred_aliases);
 }
 
 /// Views of one page past which its views are not guarded together.
@@ -295,12 +335,16 @@ pub(super) fn view_guard() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Of the blocks `[from, to)`, which are read-only by our hand where they
-/// can be: every other view of their pages is made read-only too. Where one
-/// cannot be (the kernel writes through it now, or the runtime is changing
-/// it), a write through it would not be seen: that block is not clean, and
-/// told as written at every asking, until it can. Whether all are covered.
-pub(super) fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
+/// Of the blocks `[from, to)` (all in shard `shard`), covers other views in
+/// the same shard immediately and defers cross-shard aliases into
+/// `deferred_aliases` (clearing `clean` until the cross-shard pass finishes).
+pub(super) fn cover_in_shard(
+    g: &mut Guards,
+    shard: usize,
+    from: usize,
+    to: usize,
+    deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
+) -> bool {
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
@@ -310,13 +354,19 @@ pub(super) fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g.aliased.insert(block);
-        let mut covered = true;
-        for other in others {
-            covered &= protect_alias(g, other / BLOCK);
-        }
-        if !covered {
+        if others.iter().all(|&other| guard_shard(other / BLOCK) == shard) {
+            let mut covered = true;
+            for other in others {
+                covered &= protect_alias(g, other / BLOCK);
+            }
+            if !covered {
+                all = false;
+                g.clean.remove(block);
+            }
+        } else {
             all = false;
             g.clean.remove(block);
+            deferred_aliases.push((block, others));
         }
     }
     all
@@ -443,34 +493,59 @@ pub(super) fn uncommitted_end(block: usize) -> usize {
     }
 }
 
-/// Gives write access back to the guarded blocks of `[start, end)` and
-/// notes them written; how many there were. The same physical pages at
-/// every other view of them are written by that too (the write that faulted,
-/// or is ours, `crate::host::copy_mapped`, goes through one view): they are
-/// clean no longer, whether they are opened as well ([`open_one_view`]) or
-/// not.
-pub(super) fn open(g: &mut Guards, start: usize, end: usize) -> usize {
+/// Attempts to open guarded blocks of `[start, end)` inside `set`. If an
+/// aliased view lies in a shard not locked in `set`, returns `Err(extra_mask)`
+/// without mutating anything so the caller can re-lock the union in ascending
+/// shard order.
+pub(super) fn try_open_in_set(set: &mut GuardSet, start: usize, end: usize) -> Result<usize, u32> {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
-        return 0;
+        return Ok(0);
     }
-    let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
-    let here = blocks.len();
-    let aliased: Vec<usize> = g.aliased.range(first..last).collect();
+    let need = shards_in(first, last);
+    if need & !set.mask() != 0 {
+        return Err(need);
+    }
+    let mut aliased = Vec::new();
+    set.for_stripes_mut(first, last, |a, b, g| {
+        aliased.extend(g.aliased.range(a..b));
+    });
+    let mut alias_targets: Vec<(usize, Vec<usize>)> = Vec::new();
     if !aliased.is_empty() {
-        let one = open_one_view();
+        let mut extra = 0u32;
         for block in aliased {
-            g.aliased.remove(block);
-            for other in crate::views::pages_of(block * BLOCK) {
-                let other = other / BLOCK;
+            let others: Vec<usize> = crate::views::pages_of(block * BLOCK).into_iter().map(|o| o / BLOCK).collect();
+            for &other in &others {
+                let bit = 1u32 << guard_shard(other);
+                if set.mask() & bit == 0 {
+                    extra |= bit;
+                }
+            }
+            alias_targets.push((block, others));
+        }
+        if extra != 0 {
+            return Err(extra);
+        }
+    }
+    let mut blocks: Vec<usize> = Vec::new();
+    set.for_stripes_mut(first, last, |a, b, g| {
+        blocks.extend(g.protected.range(a..b));
+    });
+    let here = blocks.len();
+    if !alias_targets.is_empty() {
+        let one = open_one_view();
+        for (block, others) in alias_targets {
+            set.for_block_mut(block).aliased.remove(block);
+            for other in others {
                 if one {
                     // Before the first can be written.
-                    g.clean.remove(other);
+                    set.for_block_mut(other).clean.remove(other);
                     PUBLISHED.clear(other);
                     continue;
                 }
-                g.aliased.remove(other);
-                if !(first..last).contains(&other) && g.protected.contains(other) {
+                let og = set.for_block_mut(other);
+                og.aliased.remove(other);
+                if !(first..last).contains(&other) && og.protected.contains(other) {
                     blocks.push(other);
                 }
             }
@@ -478,25 +553,95 @@ pub(super) fn open(g: &mut Guards, start: usize, end: usize) -> usize {
         #[cfg(feature = "diagnostics")]
         ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    unguard(g, &blocks);
-    here
+    unguard_set(set, &mut blocks);
+    Ok(here)
 }
 
-/// Gives write access back to `blocks`, guarded ones.
-pub(super) fn unguard(g: &mut Guards, blocks: &[usize]) {
+/// Gives write access back to the guarded blocks of `[start, end)` and notes
+/// them written, locking only the shards touched (plus any cross-shard aliases,
+/// strictly in ascending shard order).
+pub(super) fn open_range(start: usize, end: usize, timed: bool) -> usize {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if first >= last {
+        return 0;
+    }
+    let mut mask = shards_in(first, last);
+    loop {
+        let mut set = if timed {
+            GuardSet::lock_timed(mask)
+        } else {
+            GuardSet::lock(mask)
+        };
+        match try_open_in_set(&mut set, start, end) {
+            Ok(here) => return here,
+            Err(extra) => mask |= extra,
+        }
+    }
+}
+
+/// VEH fast path: opens the single guarded block at `at` and notes it opened
+/// (`Guards::opened`) while holding only its shard lock when unaliased.
+pub(super) fn open_fault_block(at: usize) -> bool {
+    let block = at / BLOCK;
+    let s = guard_shard(block);
+    {
+        let mut g = guard_lock(s);
+        if !g.aliased.contains(block) {
+            if !g.protected.contains(block) {
+                return false;
+            }
+            g.protected.remove(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            unprotect_blocks(&[block]);
+            g.opened(block);
+            return true;
+        }
+    }
+    let mut mask = 1u32 << s;
+    loop {
+        let mut set = GuardSet::lock(mask);
+        match try_open_in_set(&mut set, at, at + 1) {
+            Ok(opened) => {
+                if opened != 0 {
+                    set.shard_mut(s).opened(block);
+                }
+                return opened != 0;
+            }
+            Err(extra) => mask |= extra,
+        }
+    }
+}
+
+/// Gives write access back to `blocks` across `set`, clearing `protected`,
+/// `clean`, and `PUBLISHED` for all of them before any `VirtualProtect(RW)`.
+pub(super) fn unguard_set(set: &mut GuardSet, blocks: &mut [usize]) {
+    if blocks.is_empty() {
+        return;
+    }
+    // All of them before the first can be written: a write through one is a
+    // write of the others' bytes.
+    for &block in blocks.iter() {
+        let g = set.for_block_mut(block);
+        g.protected.remove(block);
+        g.clean.remove(block);
+        PUBLISHED.clear(block);
+    }
+    if blocks.len() > 1 {
+        blocks.sort_unstable();
+    }
+    unprotect_blocks(blocks);
+}
+
+/// Restores `PAGE_READWRITE` and clears `PROTECTED` for `blocks` (sorted when
+/// length > 1), coalescing contiguous runs into single `VirtualProtect` calls.
+fn unprotect_blocks(blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     if blocks.is_empty() {
         return;
     }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // All of them before the first can be written: a write through one is a
-    // write of the others' bytes.
-    for &block in blocks {
-        g.protected.remove(block);
-        g.clean.remove(block);
-        PUBLISHED.clear(block);
-    }
     // Coalesce contiguous runs into a single VirtualProtect call (falling back
     // block-by-block if a run crosses allocation boundaries or unexpected protection).
     let unprotect_one = |block: usize| {
@@ -518,8 +663,10 @@ pub(super) fn unguard(g: &mut Guards, blocks: &[usize]) {
         let from = blocks[i];
         let mut to = from + 1;
         i += 1;
-        while i < blocks.len() && blocks[i] == to {
-            to += 1;
+        while i < blocks.len() && blocks[i] <= to {
+            if blocks[i] == to {
+                to += 1;
+            }
             i += 1;
         }
         if to - from == 1 {

@@ -347,6 +347,9 @@ pub(super) struct Line {
     pub(super) in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     pub(super) landing: Vec<card_steps::Writer>,
+    /// Cached compacted union of writers across `landing` and `line`, updated
+    /// incrementally on push and cleared when flights finish landing or settle.
+    pub(super) writers_cached: Option<Vec<card_steps::Writer>>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -363,6 +366,7 @@ pub(super) static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    writers_cached: None,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 pub(super) static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -427,15 +431,38 @@ pub(crate) fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
-/// Whether any non-taken CPU refresh in `runs` targets a shadow whose buffer
-/// is still being written by an earlier submission's `card_steps` GPU copy.
+/// Whether any non-taken CPU refresh in `runs` would write into a range of a
+/// shadow whose buffer is still being populated by an earlier submission's
+/// `card_steps` GPU copy (excluding sub-ranges `own` itself populates on GPU).
 pub(super) fn gpu_refresh_busy(runs: &[&HostList], own: Option<&card_steps::Taken>) -> bool {
     let finished = FINISHED.load(Ordering::Acquire);
     runs.iter().any(|list| {
         list.deferred().copies.iter().enumerate().any(|(i, step)| {
-            matches!(step, Step::Refresh(shadow, ..)
-                if !own.is_some_and(|o| o.takes(list, i))
-                    && shadow.gpu_refreshed_until() > finished)
+            let Step::Refresh(shadow, at, len) = step else {
+                return false;
+            };
+            if own.is_some_and(|o| o.takes(list, i)) || *len == 0 {
+                return false;
+            }
+            let covered = own.map_or(&[][..], |o| o.covered_for(shadow));
+            let (from, to) = (*at, at.saturating_add(*len));
+            if covered.is_empty() {
+                return shadow.gpu_refresh_busy_in(from, to, finished);
+            }
+            let mut cur = from;
+            for &(c_from, c_to) in covered {
+                if c_to <= cur {
+                    continue;
+                }
+                if c_from >= to {
+                    break;
+                }
+                if c_from > cur && shadow.gpu_refresh_busy_in(cur, c_from, finished) {
+                    return true;
+                }
+                cur = cur.max(c_to);
+            }
+            cur < to && shadow.gpu_refresh_busy_in(cur, to, finished)
         })
     })
 }
@@ -450,11 +477,13 @@ pub(super) fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         return Some(WHY_READ);
     }
     let (written, writers) = {
-        let line = line();
+        let mut line = line();
         if line.written.is_empty() {
             return None;
         }
-        (line.written.clone(), card_steps::flight_writers(&line))
+        let written = line.written.clone();
+        let writers = card_steps::flight_writers_cached(&mut line);
+        (written, writers)
     };
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&written, &writers, runs).then_some(WHY_READ))
 }

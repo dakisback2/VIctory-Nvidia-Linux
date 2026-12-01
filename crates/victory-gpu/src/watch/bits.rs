@@ -252,10 +252,16 @@ pub(super) fn crosses_reservation(bounds: &[(usize, usize)], a_first: usize, b_l
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 pub(super) fn publish(pages: &[usize]) {
-    let g = guards();
-    for &page in pages {
-        if g.clean.contains(page) || g.held.contains(page) {
-            PUBLISHED.set(page);
+    let mut i = 0;
+    while i < pages.len() {
+        let s = guard_shard(pages[i]);
+        let g = guard_lock(s);
+        while i < pages.len() && guard_shard(pages[i]) == s {
+            let page = pages[i];
+            if g.clean.contains(page) || g.held.contains(page) {
+                PUBLISHED.set(page);
+            }
+            i += 1;
         }
     }
 }
@@ -334,8 +340,10 @@ pub fn title_memory_placeholder(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut g = guards();
-    g.placeholders.insert_all(first..last);
+    let mut set = GuardSet::lock(shards_in(first, last));
+    set.for_stripes_mut(first, last, |a, b, g| {
+        g.placeholders.insert_all(a..b);
+    });
     PLACEHOLDERS.set_range(first, last);
 }
 
@@ -346,8 +354,10 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut g = guards();
-    g.placeholders.remove_all(first..last);
+    let mut set = GuardSet::lock(shards_in(first, last));
+    set.for_stripes_mut(first, last, |a, b, g| {
+        g.placeholders.remove_all(a..b);
+    });
     PLACEHOLDERS.clear_range(first, last);
     VIEW_BLOCKS.clear_range(first, last);
     NON_WATCHED.clear_range(first, last);
@@ -355,27 +365,33 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if !known_holes() {
         return;
     }
-    let blocks: Vec<usize> = g.held.range(first..last).collect();
-    for block in blocks {
-        g.held.remove(block);
-        PUBLISHED.clear(block);
-    }
+    set.for_stripes_mut(first, last, |a, b, g| {
+        let blocks: Vec<usize> = g.held.range(a..b).collect();
+        for block in blocks {
+            g.held.remove(block);
+            PUBLISHED.clear(block);
+        }
+    });
 }
 
-/// Once a frame: a hundredth of the known holes are looked at, in case one
-/// was filled with nobody telling ([`title_memory_allocated`],
-/// [`title_memory_remapped`]), which no title we know does.
+/// Once a frame: a fraction of the known holes are looked at (one guard shard
+/// at a time), in case one was filled with nobody telling
+/// ([`title_memory_allocated`], [`title_memory_remapped`]), which no title we
+/// know does.
 pub(crate) fn look_at_holes() {
-    const PARTS: usize = 100;
+    const PARTS: usize = 4;
     if !known_holes() {
         return;
     }
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FROM: [std::sync::atomic::AtomicUsize; GUARD_SHARDS] =
+        [const { std::sync::atomic::AtomicUsize::new(0) }; GUARD_SHARDS];
+    let s = SHARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % GUARD_SHARDS;
     let blocks: Vec<usize> = {
-        let g = guards();
-        let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
+        let g = guard_lock(s);
+        let from = FROM[s].load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g.held.range(from..).take(g.held.len() / PARTS + 1).collect();
-        FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
+        FROM[s].store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
         part
     };
     let mut until = 0;
@@ -386,7 +402,7 @@ pub(crate) fn look_at_holes() {
         if block >= until {
             // (Or unmapped memory was mapped since the part was taken: told
             // already, and forgotten.)
-            let mut g = guards();
+            let mut g = guard_lock(s);
             if g.held.remove(block) {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
@@ -435,11 +451,39 @@ pub(crate) fn asks() -> [u64; 13] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
-/// The guards' lock, the wait for it counted.
-pub(super) fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
+/// Number of striped guard shards covering the address space.
+pub(super) const GUARD_SHARDS: usize = 32;
+/// 256 blocks × 64 KiB = 16 MiB per contiguous stripe.
+pub(super) const STRIPE_SHIFT: usize = 8;
+
+/// Which guard shard owns `block`.
+#[inline]
+pub(super) const fn guard_shard(block: usize) -> usize {
+    (block >> STRIPE_SHIFT) & (GUARD_SHARDS - 1)
+}
+
+/// 32-bit bitmask of guard shards intersecting `[first, last)`.
+#[inline]
+pub(super) fn shards_in(first: usize, last: usize) -> u32 {
+    if first >= last {
+        return 0;
+    }
+    let first_stripe = first >> STRIPE_SHIFT;
+    let last_stripe = (last - 1) >> STRIPE_SHIFT;
+    let count = last_stripe - first_stripe + 1;
+    if count >= GUARD_SHARDS {
+        return u32::MAX;
+    }
+    let start_bit = (first_stripe & (GUARD_SHARDS - 1)) as u32;
+    let bits = (1u32 << count) - 1;
+    bits.rotate_left(start_bit)
+}
+
+/// Locks guard shard `shard`, counting the wait when diagnostics are enabled.
+pub(super) fn guard_lock_timed(shard: usize) -> std::sync::MutexGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    let g = guards();
+    let g = guard_lock(shard);
     #[cfg(feature = "diagnostics")]
     tally(7, started.elapsed().as_nanos() as u64);
     g
@@ -665,6 +709,21 @@ pub(super) struct Guards {
 }
 
 impl Guards {
+    pub(super) const fn new() -> Guards {
+        Guards {
+            protected: Blocks::new(),
+            clean: Blocks::new(),
+            absent: Blocks::new(),
+            held: Blocks::new(),
+            placeholders: Blocks::new(),
+            foreign: BTreeSet::new(),
+            kernel: Vec::new(),
+            changing: Vec::new(),
+            aliased: Blocks::new(),
+            opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
+    }
+
     pub(super) fn left_alone(&self, block: usize) -> bool {
         self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
     }
@@ -707,21 +766,86 @@ impl Guards {
     }
 }
 
-pub(super) static GUARDS: Mutex<Guards> = Mutex::new(Guards {
-    protected: Blocks::new(),
-    clean: Blocks::new(),
-    absent: Blocks::new(),
-    held: Blocks::new(),
-    placeholders: Blocks::new(),
-    foreign: BTreeSet::new(),
-    kernel: Vec::new(),
-    changing: Vec::new(),
-    aliased: Blocks::new(),
-    opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-});
+pub(super) static GUARDS: [Mutex<Guards>; GUARD_SHARDS] = [const { Mutex::new(Guards::new()) }; GUARD_SHARDS];
 
-pub(super) fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+#[inline]
+pub(super) fn guard_lock(shard: usize) -> std::sync::MutexGuard<'static, Guards> {
+    GUARDS[shard].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn guards_for(block: usize) -> std::sync::MutexGuard<'static, Guards> {
+    guard_lock(guard_shard(block))
+}
+
+/// A set of guard shards locked strictly in ascending shard-index order
+/// (`0..GUARD_SHARDS`) so cross-shard operations are deadlock-free.
+pub(super) struct GuardSet {
+    mask: u32,
+    guards: [Option<std::sync::MutexGuard<'static, Guards>>; GUARD_SHARDS],
+}
+
+impl GuardSet {
+    pub(super) fn lock(mask: u32) -> Self {
+        let mut guards = [const { None }; GUARD_SHARDS];
+        let mut m = mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            guards[s] = Some(guard_lock(s));
+        }
+        GuardSet { mask, guards }
+    }
+
+    pub(super) fn lock_timed(mask: u32) -> Self {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let set = Self::lock(mask);
+        #[cfg(feature = "diagnostics")]
+        tally(7, started.elapsed().as_nanos() as u64);
+        set
+    }
+
+    #[inline]
+    pub(super) fn mask(&self) -> u32 {
+        self.mask
+    }
+
+    #[inline]
+    pub(super) fn shard(&self, s: usize) -> &Guards {
+        self.guards[s].as_ref().expect("shard locked in GuardSet")
+    }
+
+    #[inline]
+    pub(super) fn shard_mut(&mut self, s: usize) -> &mut Guards {
+        self.guards[s].as_mut().expect("shard locked in GuardSet")
+    }
+
+    #[inline]
+    pub(super) fn for_block_mut(&mut self, block: usize) -> &mut Guards {
+        self.shard_mut(guard_shard(block))
+    }
+
+    pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(usize, &mut Guards)) {
+        let mut m = self.mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            f(s, self.guards[s].as_mut().expect("shard locked"));
+        }
+    }
+
+    pub(super) fn for_stripes_mut(&mut self, first: usize, last: usize, mut f: impl FnMut(usize, usize, &mut Guards)) {
+        let mut cur = first;
+        while cur < last {
+            let stripe_end = ((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT;
+            let to = stripe_end.min(last);
+            let s = guard_shard(cur);
+            f(cur, to, self.shard_mut(s));
+            cur = to;
+        }
+    }
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,

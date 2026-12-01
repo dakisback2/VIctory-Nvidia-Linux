@@ -1803,7 +1803,16 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
+    #[cfg(test)]
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        let mut retired = Vec::new();
+        self.make_at_batched(index, view, &mut retired);
+        crate::host::retire_resources(retired);
+    }
+
+    /// Batched variant of [`HostHeap::make_at`] that accumulates deduplicated
+    /// replaced resources in `retired` so the caller retires them under a single lock.
+    pub(crate) fn make_at_batched(&self, index: u32, view: &View, retired: &mut Vec<ID3D12Resource>) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
             null_for(view, self.at(index));
@@ -1811,15 +1820,30 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.keep(index, kept.flatten());
+        self.keep_batched(index, kept.flatten(), retired);
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
-    /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
+    /// ([`ListViews`]).
+    #[cfg(test)]
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+        let mut retired = Vec::new();
+        let listed = self.make_listed_batched(recording, words, index, &mut retired);
+        crate::host::retire_resources(retired);
+        listed
+    }
+
+    /// Batched variant of [`HostHeap::make_listed`] that accumulates deduplicated
+    /// replaced resources in `retired` and performs a single table lookup on hit.
+    pub(crate) fn make_listed_batched(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        retired: &mut Vec<ID3D12Resource>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -1834,7 +1858,9 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
+            let (made_at, made_twin, stride_word, kept, listed) = if let Some(existing) = views.made.get(&words) {
+                (existing.at, existing.twin, existing.stride_word, existing.kept.clone(), existing.listed)
+            } else {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw; an RTAS
@@ -1854,19 +1880,22 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
-            }
-            let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                views.made.insert(
+                    words,
+                    ListView { view, at, twin, stride_word, kept: kept.clone(), listed },
+                );
+                (at, twin, stride_word, kept, listed)
+            };
+            self.copy_from(index, views.slot(made_at));
+            if made_twin && twins {
+                self.copy_from(self.raw + index, views.slot(made_at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
-            Some(made.listed)
+            self.write_stride(index, stride_word);
+            self.keep_batched(index, kept, retired);
+            Some(listed)
         })
     }
 

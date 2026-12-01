@@ -144,6 +144,27 @@ impl<T: Copy, const N: usize> Few<T, N> {
             self.many.push(what);
         }
     }
+
+    pub(super) fn dedup(&mut self)
+    where
+        T: PartialEq,
+    {
+        if !self.many.is_empty() {
+            self.many.dedup();
+            return;
+        }
+        if self.len <= 1 {
+            return;
+        }
+        let mut write = 1;
+        for read in 1..self.len {
+            if self.few[read] != self.few[write - 1] {
+                self.few[write] = self.few[read];
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
 }
 
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {

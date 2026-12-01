@@ -42,16 +42,38 @@ impl Shadow {
         self.id
     }
 
-    /// Notes that submission `submission` queued a GPU copy into this shadow's
-    /// buffer (`card_steps` cross-copy refresh).
-    pub(crate) fn note_gpu_refresh(&self, submission: u64) {
+    /// Notes that submission `submission` queued a GPU copy into `[from, to)`
+    /// of this shadow's buffer (`card_steps` cross-copy refresh).
+    pub(crate) fn note_gpu_refresh(&self, submission: u64, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let mut ranges = self.gpu_refresh_ranges.lock().unwrap_or_else(|e| e.into_inner());
+        ranges.push((submission, from, to));
         self.gpu_refreshed.fetch_max(submission, Ordering::Release);
     }
 
-    /// Highest submission number whose `card_steps` prelude GPU-copies into this
-    /// shadow's buffer (0 if none).
-    pub(crate) fn gpu_refreshed_until(&self) -> u64 {
-        self.gpu_refreshed.load(Ordering::Acquire)
+    /// Whether any active `card_steps` GPU copy into this shadow (`sub > finished`)
+    /// overlaps `[from, to)` (expanded outward to 64-byte cache lines) AND the
+    /// CPU refresh might actually write bytes into that overlapping sub-range.
+    pub(crate) fn gpu_refresh_busy_in(&self, from: usize, to: usize, finished: u64) -> bool {
+        if from >= to || self.gpu_refreshed.load(Ordering::Acquire) <= finished {
+            return false;
+        }
+        let mut ranges = self.gpu_refresh_ranges.lock().unwrap_or_else(|e| e.into_inner());
+        ranges.retain(|&(sub, _, _)| sub > finished);
+        let mut overlaps: Vec<(usize, usize)> = Vec::new();
+        for &(_, gfrom, gto) in ranges.iter() {
+            let lo = gfrom & !63usize;
+            let hi = gto.saturating_add(63) & !63usize;
+            let ov_lo = from.max(lo);
+            let ov_hi = to.min(hi);
+            if ov_lo < ov_hi {
+                overlaps.push((ov_lo, ov_hi));
+            }
+        }
+        drop(ranges);
+        overlaps.into_iter().any(|(ov_lo, ov_hi)| !self.nothing_new(ov_lo, ov_hi - ov_lo))
     }
 
     /// Offset of a title address from the buffer's start.
@@ -103,6 +125,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             gpu_refreshed: AtomicU64::new(0),
+            gpu_refresh_ranges: Mutex::default(),
         }
     }
 
@@ -776,25 +799,41 @@ impl Shadow {
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
+    #[cfg(test)]
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        self.update_excluding(address, len, &[])
+    }
+
+    /// As [`Shadow::update`], leaving out any sorted disjoint title-address
+    /// intervals in `skip` (ranges populated on the GPU by `card_steps` in this
+    /// submission so CPU refresh never races or overwrites them).
+    pub(crate) fn update_excluding(&self, address: usize, len: usize, skip: &[(usize, usize)]) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return 0;
         }
-        if self.has_pending.load(Ordering::Acquire) {
-            let mut busy: Vec<(usize, usize)> = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|&(a, e)| a < to && e > from)
-                .collect();
+        let has_skip = skip.iter().any(|&(a, e)| a < to && e > from);
+        let has_pending = self.has_pending.load(Ordering::Acquire);
+        if has_pending || has_skip {
+            let mut busy: Vec<(usize, usize)> = Vec::new();
+            if has_pending {
+                busy.extend(
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .copied()
+                        .filter(|&(a, e)| a < to && e > from),
+                );
+            }
+            if has_skip {
+                busy.extend(skip.iter().copied().filter(|&(a, e)| a < to && e > from));
+            }
             if !busy.is_empty() {
-                // Around ranges shaders are writing: the gaps, each as below
-                // (in the world most submissions have such ranges; copying the
-                // gaps whole cost ~1 s per frame).
+                // Around ranges shaders are writing or `card_steps` GPU-copies:
+                // the gaps, each as below (in the world most submissions have
+                // such ranges; copying the gaps whole cost ~1 s per frame).
                 busy.sort_unstable();
                 let (mut at, mut bytes) = (from, 0);
                 for (a, e) in busy {
@@ -810,6 +849,33 @@ impl Shadow {
             }
         }
         self.update_free(from, to)
+    }
+
+    /// As [`Shadow::nothing_new`], checking only the sub-ranges of
+    /// `[address, address + len)` not covered by sorted disjoint intervals in `skip`.
+    pub(crate) fn nothing_new_excluding(&self, address: usize, len: usize, skip: &[(usize, usize)]) -> bool {
+        if skip.is_empty() {
+            return self.nothing_new(address, len);
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        let mut at = from;
+        for &(a, e) in skip {
+            if e <= at {
+                continue;
+            }
+            if a >= to {
+                break;
+            }
+            if a > at && !self.nothing_new(at, a - at) {
+                return false;
+            }
+            at = at.max(e);
+        }
+        at >= to || self.nothing_new(at, to - at)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy

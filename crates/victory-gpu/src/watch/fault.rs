@@ -10,8 +10,7 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
-        let mut g = guards_timed();
-        let opened = open(&mut g, at, at.saturating_add(len));
+        let opened = open_range(at, at.saturating_add(len), true);
         #[cfg(feature = "diagnostics")]
         tally(6, opened as u64);
         let _ = opened;
@@ -22,7 +21,7 @@ pub fn writing(at: usize, len: usize) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite(usize, usize, u32);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -32,34 +31,46 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let mut g = guards_timed();
-        open(&mut g, at, at.saturating_add(len));
-        if len != 0 {
-            // Nothing known of them stands while they are left alone.
-            let absent: Vec<usize> = g.absent.range(first..last).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
+    let range_mask = if len == 0 { 0 } else { shards_in(first, last) };
+    if range_mask != 0 {
+        let mut mask = range_mask;
+        loop {
+            let mut set = GuardSet::lock_timed(mask);
+            if let Err(extra) = try_open_in_set(&mut set, at, at.saturating_add(len)) {
+                mask |= extra;
+                continue;
             }
-            g.kernel.push((first, last));
+            // Nothing known of them stands while they are left alone.
+            set.for_stripes_mut(first, last, |a, b, g| {
+                let absent: Vec<usize> = g.absent.range(a..b).collect();
+                for block in absent {
+                    g.absent.remove(block);
+                    if g.held.remove(block) {
+                        PUBLISHED.clear(block);
+                    }
+                }
+                if !g.kernel.contains(&(first, last)) {
+                    g.kernel.push((first, last));
+                }
+            });
+            break;
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, if len == 0 { first } else { last }, range_mask)
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
-        if self.0 == self.1 {
+        if self.0 == self.1 || self.2 == 0 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
-        }
+        let mut set = GuardSet::lock(self.2);
+        set.for_each_mut(|_, g| {
+            if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
+                g.kernel.swap_remove(i);
+            }
+        });
     }
 }
 
@@ -125,14 +136,26 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
-        let mut g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&mut g, at, end);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if PROTECTED.any(first, last) {
+        let mut mask = shards_in(first, last);
+        loop {
+            let mut set = GuardSet::lock(mask);
+            let mut guarded = 0u64;
+            set.for_stripes_mut(first, last, |a, b, g| {
+                guarded += g.protected.range(a..b).count() as u64;
+            });
+            if mode & 1 != 0
+                && guarded != 0
+                && let Err(extra) = try_open_in_set(&mut set, at, end)
+            {
+                mask |= extra;
+                continue;
+            }
+            if pages {
+                WRITTEN[2].fetch_add(guarded, Relaxed);
+            }
+            break;
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -158,12 +181,21 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
-    let mut g = guards();
-    let blocks: Vec<usize> =
-        ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
+    let mut mask = 0u32;
+    for &(at, n) in &ranges {
+        mask |= shards_in(at / BLOCK, (at + n).div_ceil(BLOCK));
+    }
+    let mut set = GuardSet::lock(mask);
+    let mut blocks: Vec<usize> = Vec::new();
+    for &(at, n) in &ranges {
+        let (first, last) = (at / BLOCK, (at + n).div_ceil(BLOCK));
+        set.for_stripes_mut(first, last, |a, b, g| {
+            blocks.extend(g.protected.range(a..b));
+        });
+    }
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    unguard(&mut g, &blocks);
+    unguard_set(&mut set, &mut blocks);
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -176,20 +208,63 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     if others.is_empty() {
         return;
     }
-    let mut g = guards();
-    // (The view itself too: the part that stays is read-only until then. And
-    // all of them told as written before the first is writable.)
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut mask = shards_in(first, last);
     for &other in &others {
-        g.clean.remove(other / BLOCK);
-        PUBLISHED.clear(other / BLOCK);
+        mask |= 1u32 << guard_shard(other / BLOCK);
     }
-    open(&mut g, at, at.saturating_add(len));
-    for other in others {
-        open(&mut g, other, other + BLOCK);
-        if CHANGING.get().0 {
-            CHANGING.set((true, true));
-            g.changing.push((other / BLOCK, other / BLOCK + 1));
+    loop {
+        let mut set = GuardSet::lock(mask);
+        // Pre-verify all alias shards of `[first, last)` and `others` are locked
+        // before clearing `clean` or making anything writable.
+        let mut extra = 0u32;
+        set.for_stripes_mut(first, last, |a, b, g| {
+            for block in g.aliased.range(a..b) {
+                for alias in crate::views::pages_of(block * BLOCK) {
+                    let bit = 1u32 << guard_shard(alias / BLOCK);
+                    if mask & bit == 0 {
+                        extra |= bit;
+                    }
+                }
+            }
+        });
+        for &other in &others {
+            let ob = other / BLOCK;
+            if set.shard(guard_shard(ob)).aliased.contains(ob) {
+                for alias in crate::views::pages_of(ob * BLOCK) {
+                    let bit = 1u32 << guard_shard(alias / BLOCK);
+                    if mask & bit == 0 {
+                        extra |= bit;
+                    }
+                }
+            }
         }
+        if extra != 0 {
+            mask |= extra;
+            continue;
+        }
+        // (The view itself too: the part that stays is read-only until then. And
+        // all of them told as written before the first is writable.)
+        for &other in &others {
+            let ob = other / BLOCK;
+            set.for_block_mut(ob).clean.remove(ob);
+            PUBLISHED.clear(ob);
+        }
+        let _ = try_open_in_set(&mut set, at, at.saturating_add(len));
+        let (in_changing, mut touched_mask) = CHANGING.get();
+        for other in others {
+            let _ = try_open_in_set(&mut set, other, other + BLOCK);
+            if in_changing {
+                let ob = other / BLOCK;
+                let s = guard_shard(ob);
+                touched_mask |= 1u32 << s;
+                set.shard_mut(s).changing.push((ob, ob + 1));
+            }
+        }
+        if in_changing {
+            CHANGING.set((true, touched_mask));
+        }
+        break;
     }
 }
 
@@ -215,8 +290,10 @@ pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()
 impl Drop for Remapping {
     fn drop(&mut self) {
         // The change is done: what is there now may be guarded.
-        if CHANGING.replace((false, false)).1 {
-            guards().changing.clear();
+        let touched = CHANGING.replace((false, 0)).1;
+        if touched != 0 {
+            let mut set = GuardSet::lock(touched);
+            set.for_each_mut(|_, g| g.changing.clear());
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -227,9 +304,9 @@ impl Drop for Remapping {
 pub(super) static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
-    /// This thread holds [`Remapping`]; and put blocks in
-    /// [`Guards::changing`].
-    static CHANGING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// This thread holds [`Remapping`]; and bitmask of shards where it put
+    /// blocks in [`Guards::changing`].
+    static CHANGING: std::cell::Cell<(bool, u32)> = const { std::cell::Cell::new((false, 0)) };
 }
 
 /// For [`again_after_change`]: to be asked before what may fail.
@@ -313,7 +390,7 @@ pub(super) fn came_back(at: usize, write: bool) -> bool {
             return readable_view(at);
         }
         // (A refresh may have guarded the page that came back.)
-        open(&mut guards(), at, at + 1) != 0 || writable(at)
+        open_range(at, at + 1, false) != 0 || writable(at)
     };
     let before = changes();
     if there() || again_after_change(before, there) {
@@ -369,7 +446,7 @@ pub fn title_memory_remapping() -> Remapping {
     }
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    CHANGING.set((true, false));
+    CHANGING.set((true, 0));
     Remapping(changing)
 }
 
@@ -407,7 +484,10 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    let mut set = title_memory_changed(at, len);
+    // `title_memory_changed` cleared `aliased` across `[at, at + len)`, so all
+    // required shards are already locked in `set`.
+    let _ = try_open_in_set(&mut set, at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -417,25 +497,30 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    let mut g = title_memory_changed(at, len);
-    if CHANGING.get().0 && len != 0 {
-        CHANGING.set((true, true));
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        match g.changing.last_mut() {
-            Some(before) if before.1 == first => before.1 = last,
-            _ => g.changing.push((first, last)),
-        }
-    }
+    let mut set = title_memory_changed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len != 0 {
         VIEW_BLOCKS.clear_range(first, last);
     }
-    let blocks: Vec<usize> = g.protected.range(first..last).collect();
-    for block in blocks {
-        g.protected.remove(block);
-        g.clean.remove(block);
-        PUBLISHED.clear(block);
-        PROTECTED.clear(block);
+    let (in_changing, mut touched_mask) = CHANGING.get();
+    set.for_stripes_mut(first, last, |a, b, g| {
+        if in_changing && len != 0 {
+            touched_mask |= 1u32 << guard_shard(a);
+            match g.changing.last_mut() {
+                Some(before) if before.1 == a => before.1 = b,
+                _ => g.changing.push((a, b)),
+            }
+        }
+        let blocks: Vec<usize> = g.protected.range(a..b).collect();
+        for block in blocks {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            PROTECTED.clear(block);
+        }
+    });
+    if in_changing && len != 0 {
+        CHANGING.set((true, touched_mask));
     }
 }
 
@@ -445,55 +530,102 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::hwrt::title_memory_freed(at, len);
-    let mut g = guards();
     let first = at / BLOCK;
     if len != 0 {
         let end = at.saturating_add(len).div_ceil(BLOCK);
         VIEW_BLOCKS.clear_range(first, end);
         NON_WATCHED.clear_range(first, end);
         clear_reservations(first, end);
-    } else if VIEW_BLOCKS.any(first, first + 1) || NON_WATCHED.any(first, first + 1) {
+        let mut mask = shards_in(first, end);
+        loop {
+            let mut set = GuardSet::lock(mask);
+            let mut any_noted = false;
+            set.for_stripes_mut(first, end, |a, b, g| {
+                if !any_noted
+                    && (g.protected.range(a..b).next().is_some()
+                        || g.absent.range(a..b).next().is_some()
+                        || g.placeholders.range(a..b).next().is_some()
+                        || g.foreign.range(a..b).next().is_some())
+                {
+                    any_noted = true;
+                }
+            });
+            if !any_noted {
+                return;
+            }
+            // Open guarded blocks first (retry with union mask if cross-shard aliases exist).
+            if let Err(extra) = try_open_in_set(&mut set, at, end * BLOCK) {
+                mask |= extra;
+                continue;
+            }
+            set.for_stripes_mut(first, end, |a, b, g| {
+                g.placeholders.remove_all(a..b);
+                let absent: Vec<usize> = g.absent.range(a..b).collect();
+                for block in absent {
+                    g.absent.remove(block);
+                    if g.held.remove(block) {
+                        PUBLISHED.clear(block);
+                    }
+                }
+                let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
+                for block in foreign {
+                    g.foreign.remove(&block);
+                }
+            });
+            PLACEHOLDERS.clear_range(first, end);
+            return;
+        }
+    }
+    let mut set = GuardSet::lock(u32::MAX);
+    if VIEW_BLOCKS.any(first, first + 1) || NON_WATCHED.any(first, first + 1) {
         let end = allocation_end(at, at).div_ceil(BLOCK).max(first + 1);
         VIEW_BLOCKS.clear_range(first, end);
         NON_WATCHED.clear_range(first, end);
         clear_reservations(first, end);
     }
-    let noted = [
-        g.protected.range(first..).next(),
-        g.absent.range(first..).next(),
-        g.placeholders.range(first..).next(),
-        g.foreign.range(first..).next().copied(),
-    ];
-    let Some(noted) = noted.into_iter().flatten().min() else {
+    let mut noted: Option<usize> = None;
+    set.for_each_mut(|_, g| {
+        let cand = [
+            g.protected.range(first..).next(),
+            g.absent.range(first..).next(),
+            g.placeholders.range(first..).next(),
+            g.foreign.range(first..).next().copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(c) = cand {
+            noted = Some(noted.map_or(c, |n| n.min(c)));
+        }
+    });
+    let Some(noted) = noted else {
         return;
     };
-    let end = if len != 0 {
-        at.saturating_add(len).div_ceil(BLOCK)
-    } else {
-        allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
-    };
+    let end = allocation_end(at, noted * BLOCK).div_ceil(BLOCK);
     if noted >= end {
         return;
     }
-    g.placeholders.remove_all(first..end);
     PLACEHOLDERS.clear_range(first, end);
     VIEW_BLOCKS.clear_range(first, end);
     NON_WATCHED.clear_range(first, end);
     clear_reservations(first, end);
-    let absent: Vec<usize> = g.absent.range(first..end).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            PUBLISHED.clear(block);
+    set.for_stripes_mut(first, end, |a, b, g| {
+        g.placeholders.remove_all(a..b);
+        let absent: Vec<usize> = g.absent.range(a..b).collect();
+        for block in absent {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
+            }
         }
-    }
-    let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
-    }
+        let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
+        for block in foreign {
+            g.foreign.remove(&block);
+        }
+    });
     // (Memory that is still a view is not freed by that call, which fails:
-    // it must not stay read-only.)
-    open(&mut g, at, end * BLOCK);
+    // it must not stay read-only. All 32 shards are locked.)
+    let _ = try_open_in_set(&mut set, at, end * BLOCK);
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
@@ -518,32 +650,34 @@ pub(super) fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-pub(super) fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+pub(super) fn title_memory_changed(at: usize, len: usize) -> GuardSet {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
     crate::views::views_gone(at, len);
-    let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    NON_WATCHED.clear_range(range.start, range.end);
-    clear_reservations(range.start, range.end);
-    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            PUBLISHED.clear(block);
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut set = GuardSet::lock(shards_in(first, last));
+    NON_WATCHED.clear_range(first, last);
+    clear_reservations(first, last);
+    set.for_stripes_mut(first, last, |a, b, g| {
+        let absent: Vec<usize> = g.absent.range(a..b).collect();
+        for block in absent {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
+            }
         }
-    }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
-    }
-    let aliased: Vec<usize> = g.aliased.range(range).collect();
-    for block in aliased {
-        g.aliased.remove(block);
-    }
-    g
+        let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
+        for block in foreign {
+            g.foreign.remove(&block);
+        }
+        let aliased: Vec<usize> = g.aliased.range(a..b).collect();
+        for block in aliased {
+            g.aliased.remove(block);
+        }
+    });
+    set
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -597,11 +731,7 @@ pub(crate) fn install() {
             }
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
-            let mut g = guards();
-            let opened = open(&mut g, at, at + 1);
-            if opened != 0 {
-                g.opened(block);
-                drop(g);
+            if open_fault_block(at) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }

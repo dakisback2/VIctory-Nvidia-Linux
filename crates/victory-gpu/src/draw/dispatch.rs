@@ -576,6 +576,7 @@ impl State {
             }
         }
         let mut made = Few::default();
+        let mut retired = Vec::new();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -594,27 +595,30 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            let mut selected: Few<u32, 8> = Few::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
             // The descriptors the shader moves halves through are made too,
             // and the table reaches them: they may lie past the range starts
             // the entries give (a range of several views names only its
             // first; fxceless PR #927 review).
-            selected.extend(half.iter().filter(|&&(s, _)| s == slot).map(|&(_, at)| at / 8));
-            selected.sort_unstable();
-            selected.dedup();
+            for &(s, at) in half {
+                if s == slot {
+                    selected.push(at / 8);
+                }
+            }
+            if selected.len() > 1 {
+                selected.sort_unstable();
+                selected.dedup();
+            }
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -663,7 +667,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -726,7 +730,7 @@ impl State {
                 if list_views
                     && halved(self, slot, k * 8).is_none()
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed_batched(recording, words, index, &mut retired)
                 {
                     let kind = group
                         .entry(k)
@@ -769,21 +773,23 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         if let Some((buffer, gpu)) = list.placed_constant(address, size) {
-                            host.constant_at(index, &buffer, gpu, size);
+                            // SAFETY: live buffer.
+                            let base = unsafe { buffer.GetGPUVirtualAddress() };
+                            host.constant_at_batched(index, &buffer, base, gpu, size, &mut retired);
                             continue;
                         }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                        let Some((buffer, base, gpu, to)) = list.scratch_held_base(u64::from(size)) else {
+                            host.make_null_batched(index, &mut retired);
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        host.constant_at_batched(index, &buffer, base, gpu, size, &mut retired);
                     }
                     Some(view) => {
                         match halved(self, slot, k * 8) {
-                            Some(shown) => host.make_at(index, &shown),
-                            None => host.make_at(index, &view),
+                            Some(shown) => host.make_at_batched(index, &shown, &mut retired),
+                            None => host.make_at_batched(index, &view, &mut retired),
                         }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -806,7 +812,7 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        host.make_null_batched(index, &mut retired);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
@@ -815,6 +821,7 @@ impl State {
             }
             made.push((slot, first * 32));
         }
+        crate::host::retire_resources(retired);
         made
     }
 
