@@ -3,17 +3,45 @@ use super::*;
 use crate::host::host;
 
 impl HostHeap {
+    /// Copies a cached pre-built CPU null descriptor directly into shader-visible
+    /// slot `index` in a single `CopyDescriptorsSimple` call.
+    #[inline]
+    fn copy_cached_null(&self, index: u32, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if let Some(host) = host() {
+            // SAFETY: `src` is a live immutable CPU descriptor; `self.cpu(index)` is in bounds.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.cpu(index),
+                    src,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
+
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        self.make_null_with(index, None);
+    }
+
+    fn make_null_with(&self, index: u32, retired: Option<&mut Vec<ID3D12Resource>>) {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            if let Some(src) = cached_null_view() {
+                self.copy_cached_null(index, src);
+            } else {
+                null_view(self.at(index));
+                self.put(index);
+            }
             self.write_stride(index, 0);
         }
         self.clear_twin(index);
-        self.keep(index, None);
+        match retired {
+            Some(buf) => self.keep_batched(index, None, buf),
+            None => self.keep(index, None),
+        }
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -38,8 +66,12 @@ impl HostHeap {
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let Some(src) = cached_null_buffer_view() {
+                self.copy_cached_null(self.raw + index, src);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -47,6 +79,18 @@ impl HostHeap {
     pub(super) fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         if let Some(old) = self.swap_kept(index, resource) {
             crate::host::retire_resource(old);
+        }
+    }
+
+    /// Batched variant of [`HostHeap::keep`] that collects deduplicated replaced
+    /// resources into `retired` for a single `retire_resources` call per chunk.
+    pub(super) fn keep_batched(&self, index: u32, resource: Option<ID3D12Resource>, retired: &mut Vec<ID3D12Resource>) {
+        if let Some(old) = self.swap_kept(index, resource) {
+            use windows::core::Interface;
+            let raw = old.as_raw();
+            if !retired.iter().any(|r| r.as_raw() == raw) {
+                retired.push(old);
+            }
         }
     }
 
@@ -101,8 +145,12 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
-        null_buffer_view(self.at(index));
-        self.put(index);
+        if let Some(src) = cached_null_buffer_view() {
+            self.copy_cached_null(index, src);
+        } else {
+            null_buffer_view(self.at(index));
+            self.put(index);
+        }
         self.clear_twin(index);
         self.write_stride(index, 0);
         self.keep(index, None);
@@ -422,7 +470,40 @@ impl HostHeap {
             return None;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        self.mirror_record(index, handle, record, for_draw)
+    }
+
+    /// Same as [`HostHeap::mirror`], using an already-read `[tag, i, generation]`
+    /// descriptor header (avoids re-reading title memory during `sync_heaps`).
+    pub(crate) fn mirror_record(&self, index: u32, handle: u64, record: [u32; 3], for_draw: bool) -> Option<View> {
+        self.mirror_record_inner(index, handle, record, for_draw, None)
+    }
+
+    /// Batched variant of [`HostHeap::mirror_record`] accumulating replaced
+    /// resources into `retired` to avoid locking `RETIRED` per slot.
+    pub(crate) fn mirror_record_batched(
+        &self,
+        index: u32,
+        handle: u64,
+        record: [u32; 3],
+        for_draw: bool,
+        retired: &mut Vec<ID3D12Resource>,
+    ) -> Option<View> {
+        self.mirror_record_inner(index, handle, record, for_draw, Some(retired))
+    }
+
+    fn mirror_record_inner(
+        &self,
+        index: u32,
+        handle: u64,
+        [tag, i, generation]: [u32; 3],
+        for_draw: bool,
+        retired: Option<&mut Vec<ID3D12Resource>>,
+    ) -> Option<View> {
+        if index >= self.count {
+            return None;
+        }
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record, and nothing has changed it: most of the
@@ -445,7 +526,7 @@ impl HostHeap {
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                self.make_null(index);
+                self.make_null_with(index, retired);
                 self.note_tlas_slot(index, None);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
@@ -514,7 +595,10 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            match retired {
+                Some(buf) => self.keep_batched(index, kept.flatten(), buf),
+                None => self.keep(index, kept.flatten()),
+            }
             self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -529,12 +613,15 @@ impl HostHeap {
         if let Some(va) = console_va {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
             slots.insert(index, va);
+            self.in_tlas.put(index);
             self.has_tlas_slots.store(true, std::sync::atomic::Ordering::Release);
-        } else if self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+        } else if self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) && self.in_tlas.contains(index) {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.remove(&index);
-            if slots.is_empty() {
-                self.has_tlas_slots.store(false, std::sync::atomic::Ordering::Release);
+            if self.in_tlas.remove(index) {
+                slots.remove(&index);
+                if slots.is_empty() {
+                    self.has_tlas_slots.store(false, std::sync::atomic::Ordering::Release);
+                }
             }
         }
     }

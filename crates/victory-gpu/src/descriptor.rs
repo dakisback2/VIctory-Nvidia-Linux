@@ -370,8 +370,9 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
         if flush_placed {
             flushed_placed += before_mirrored;
         }
-        // Those of the changed pages, made together at the end.
-        let mut make: Vec<u32> = Vec::new();
+        // Those of the changed pages, made together at the end (with their
+        // already-read `[tag, i, generation]` record headers).
+        let mut make: Vec<(u32, [u32; 3])> = Vec::new();
         let began = std::time::Instant::now();
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
@@ -462,16 +463,17 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
                     // No view, in a slot that shows none: nothing to make or
                     // unmake (32,000 of 41,000 a frame on the water, run
                     // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                    let rec = [word(0), word(1), word(2)];
+                    if rec[0] != VIEW_TAG && host.shows_none(index) {
                         out.nothing += 1;
                         continue;
                     }
-                    out.make.push(index);
+                    out.make.push((index, rec));
                     out.kinds[if samplers {
                         3
-                    } else if word(0) != VIEW_TAG {
+                    } else if rec[0] != VIEW_TAG {
                         0
-                    } else if word(2) >> KIND_SHIFT == 0 {
+                    } else if rec[2] >> KIND_SHIFT == 0 {
                         1
                     } else {
                         2
@@ -502,9 +504,11 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(SYNC_AT_A_TIME), &|n| {
-            for &index in make.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
+            let mut retired = Vec::new();
+            for &(index, rec) in make.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
+                host.mirror_record_batched(index, start + u64::from(index) * step, rec, false, &mut retired);
             }
+            crate::host::retire_resources(retired);
         });
         spent[2] += since(began);
         if !wait.is_empty() {
@@ -545,7 +549,7 @@ struct SyncPart {
     tabled: u64,
     nothing: u64,
     flushed_placed: u64,
-    make: Vec<u32>,
+    make: Vec<(u32, [u32; 3])>,
     wait: Vec<u32>,
     wait_placed: Vec<u32>,
     kinds: [u64; 5],
@@ -553,11 +557,11 @@ struct SyncPart {
 
 /// Pages [`sync_heaps`] gives a thread at a time.
 #[cfg(windows)]
-const SYNC_PAGES: usize = 8;
+const SYNC_PAGES: usize = 2;
 
 /// Records [`sync_heaps`] gives a thread at a time.
 #[cfg(windows)]
-const SYNC_AT_A_TIME: usize = 256;
+const SYNC_AT_A_TIME: usize = 32;
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was

@@ -1567,6 +1567,66 @@ pub(super) fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// shortcut: slots with no view at all (kind unknown) get this null 2D
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
+/// Permanent 2-descriptor CPU-only heap holding one pre-created null Texture2D
+/// SRV (slot 0) and one pre-created null raw buffer SRV (slot 1), so clearing
+/// slots (`make_null`, `clear_twin`, `null_raw_at`) does a single
+/// `CopyDescriptorsSimple` instead of calling `CreateShaderResourceView` + copy
+/// thousands of times per frame.
+struct NullViews {
+    _heap: ID3D12DescriptorHeap,
+    texture: usize,
+    buffer: usize,
+}
+
+// SAFETY: non-shader-visible CPU descriptor heap read immutably after init.
+unsafe impl Send for NullViews {}
+// SAFETY: descriptors inside the CPU-only heap are never mutated after init.
+unsafe impl Sync for NullViews {}
+
+fn cached_null_views() -> Option<&'static NullViews> {
+    static CACHED: std::sync::OnceLock<Option<NullViews>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let host = host()?;
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            }
+            .ok()?;
+            // SAFETY: live heap.
+            let (base, step) = unsafe {
+                (
+                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device.GetDescriptorHandleIncrementSize(kind) as usize,
+                )
+            };
+            let tex = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base };
+            let buf = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + step };
+            null_view(tex);
+            null_buffer_view(buf);
+            Some(NullViews {
+                _heap: heap,
+                texture: tex.ptr,
+                buffer: buf.ptr,
+            })
+        })
+        .as_ref()
+}
+
+pub(super) fn cached_null_view() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    cached_null_views().map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: n.texture })
+}
+
+pub(super) fn cached_null_buffer_view() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    cached_null_views().map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: n.buffer })
+}
+
 pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {

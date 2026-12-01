@@ -451,6 +451,9 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
+            in_textures: Slots::new(if sampler { 0 } else { count as usize }),
+            in_placed: Slots::new(if sampler { 0 } else { count as usize }),
+            in_tlas: Slots::new(if sampler { 0 } else { count as usize }),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -946,6 +949,7 @@ impl HostHeap {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
+            self.in_textures.put(slot);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -971,6 +975,7 @@ impl HostHeap {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
+            self.in_textures.put(slot);
         }
         slots.len()
     }
@@ -1032,6 +1037,7 @@ impl HostHeap {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
             textures.changed(slot, frame, frame);
+            self.in_textures.put(slot);
         }
         slots.len()
     }
@@ -1060,6 +1066,7 @@ impl HostHeap {
         }
         for &slot in &slots {
             textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
+            self.in_textures.put(slot);
         }
         [held, slots.len(), slots.len()]
     }
@@ -1607,8 +1614,8 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if texture && !read_now {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
@@ -1616,8 +1623,12 @@ impl HostHeap {
                 0
             };
             textures.written(index, frame, due, seen);
-        } else {
-            textures.remove(index);
+            self.in_textures.put(index);
+        } else if self.in_textures.contains(index) {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_textures.remove(index) {
+                textures.remove(index);
+            }
         }
     }
 
@@ -1691,33 +1702,42 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
+        let stale = if let Some((resource, start, first, held)) = placed_view {
             use std::sync::atomic::Ordering::Relaxed;
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            let span = placed_view.and_then(|(resource, start, first, held)| {
-                Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
-            });
-            match span {
-                Some((start, end, first, held)) => {
+            match placed.bytes(resource).map(|bytes| (start, start.saturating_add(bytes))) {
+                Some((start, end)) => {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first, held);
+                    self.in_placed.put(index);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
                     stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
                 }
                 None => {
-                    placed.forget(index);
+                    if self.in_placed.remove(index) {
+                        placed.forget(index);
+                    }
                     Vec::new()
                 }
             }
+        } else if self.in_placed.contains(index) {
+            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_placed.remove(index) {
+                placed.forget(index);
+            }
+            Vec::new()
+        } else {
+            Vec::new()
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             for &(slot, _) in &stale {
+                self.in_textures.remove(slot);
                 textures.remove(slot);
             }
         }

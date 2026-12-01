@@ -145,7 +145,7 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first {
+        if g.clean.all(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -175,6 +175,7 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     for &(block, view) in &came {
         if g.absent.remove(block) && !view {
             g.foreign.insert(block);
+            VIEW_BLOCKS.clear(block);
         }
     }
     // The range's blocks that are neither clean nor known to be holes. A
@@ -417,6 +418,7 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
+            VIEW_BLOCKS.set(block);
             if known_holes() && placeholder_checked(block, true) {
                 g.held.insert(block);
             }

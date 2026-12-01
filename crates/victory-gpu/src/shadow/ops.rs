@@ -673,20 +673,33 @@ impl Shadow {
             }
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
+            let (mut total_runs, mut total_bytes) = (0u64, 0u64);
+            let mut done_runs: Vec<(usize, Vec<(usize, usize)>)> = Vec::with_capacity(stale.len());
             for (i, runs) in done.into_iter().enumerate() {
                 let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                if !runs.is_empty() {
+                    total_runs += runs.len() as u64;
+                    total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                    done_runs.push((lo - start, runs));
+                }
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
                 if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                     taken.push(stale[i]);
                 }
+            }
+            if total_runs > 0 {
+                MERGED[1].fetch_add(total_runs, Ordering::Relaxed);
+                MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
+                self.card_changed_runs(
+                    done_runs
+                        .into_iter()
+                        .flat_map(|(base_off, runs)| runs.into_iter().map(move |(r, m)| (base_off + r, base_off + r + m))),
+                );
             }
             drop(before);
             drop(merging);

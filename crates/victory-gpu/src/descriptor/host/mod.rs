@@ -54,6 +54,14 @@ impl Slots {
         }
     }
 
+    /// Whether `slot` is currently set (lock-free read).
+    fn contains(&self, slot: u32) -> bool {
+        let bit = 1 << (slot % 64);
+        self.0
+            .get(slot as usize / 64)
+            .is_some_and(|bits| bits.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -256,6 +264,15 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Slots,
+    /// Title slots currently tracked in `textures` (lock-free fast filter so
+    /// non-texture slots skip `self.textures.lock()`).
+    in_textures: Slots,
+    /// Title slots currently tracked in `placed` (lock-free fast filter so
+    /// non-placed slots skip `self.placed.lock()`).
+    in_placed: Slots,
+    /// Title slots currently tracked in `tlas_slots` (lock-free fast filter so
+    /// non-RTAS slots skip `self.tlas_slots.lock()` when `--hw-rt` is active).
+    in_tlas: Slots,
     /// Title slots holding a view of a texture the title may fill itself (a
     /// placed texture, a texture object), with the frame from which they
     /// are due: such a texture is uploaded when a draw reads it through a

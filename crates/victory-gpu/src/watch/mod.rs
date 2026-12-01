@@ -201,11 +201,6 @@ impl Asking {
         held.push((first, last));
         Asking(first, last)
     }
-
-    /// Everything: an asking for a whole submission.
-    fn hold_all() -> Asking {
-        Asking::hold(0, usize::MAX)
-    }
 }
 
 impl Drop for Asking {
@@ -216,6 +211,82 @@ impl Drop for Asking {
         }
         drop(held);
         ASKING.1.notify_all();
+    }
+}
+
+/// Multiple disjoint page ranges held in [`ASKING`] until dropped, so a
+/// submission's batch asking never blocks non-overlapping ranges (such as
+/// descriptor heaps in `victory-heap-sync` or texture refreshes).
+struct AskingMany(Vec<(usize, usize)>);
+
+impl AskingMany {
+    fn hold(ranges: Vec<(usize, usize)>) -> AskingMany {
+        if ranges.is_empty() {
+            return AskingMany(ranges);
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        while held
+            .iter()
+            .any(|&(a, b)| ranges.iter().any(|&(first, last)| a < last && first < b))
+        {
+            held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        held.extend_from_slice(&ranges);
+        AskingMany(ranges)
+    }
+}
+
+impl Drop for AskingMany {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &range in &self.0 {
+            if let Some(i) = held.iter().position(|&r| r == range) {
+                held.swap_remove(i);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
+/// Inspects a range `[first, last)` (in `PAGE` units) where `GetWriteWatch`
+/// failed, recording reservation boundaries (`RES_BOUNDS`), mapped view blocks
+/// (`VIEW_BLOCKS`), or ordinary non-write-watched committed blocks
+/// (`NON_WATCHED`) so subsequent submissions skip failing kernel calls.
+fn classify_failed_watch(first: usize, last: usize) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+    if first >= last {
+        return;
+    }
+    // SAFETY: plain out struct filled by the OS.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid pointer and size.
+    let n = unsafe { VirtualQuery((first * PAGE) as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 {
+        return;
+    }
+    let reg_base = info.BaseAddress as usize;
+    let reg_end = reg_base.saturating_add(info.RegionSize);
+    if info.Type == MEM_MAPPED {
+        let view_last = last.min(reg_end.div_ceil(PAGE)).max(first + 1);
+        VIEW_BLOCKS.set_range(first, view_last);
+        return;
+    }
+    if info.State == MEM_COMMIT {
+        let alloc_base = info.AllocationBase as usize;
+        let alloc_end = fault::allocation_end(alloc_base, first * PAGE);
+        if alloc_base <= first * PAGE && reg_end >= last * PAGE && alloc_end >= last * PAGE {
+            NON_WATCHED.set_range(first, last);
+        } else if alloc_end > alloc_base {
+            note_reservation(alloc_base / PAGE, alloc_end.div_ceil(PAGE));
+        }
+    } else if matches!(info.State, MEM_RESERVE | MEM_FREE) && reg_end > reg_base {
+        note_reservation(reg_base / PAGE, reg_end.div_ceil(PAGE));
     }
 }
 
@@ -309,11 +380,18 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let light = light();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        // Not view memory known by its bits, guarded/view blocks, or xmem placeholders:
-        // the kernel would refuse the asking (and, asked together with others, theirs).
+        // Not view memory known by its bits, guarded/view blocks, non-watched
+        // memory, or xmem placeholders: the kernel would refuse the asking
+        // (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| !(light && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last) || VIEW_BLOCKS.any(first, last))))
+        .filter(|&(first, last)| {
+            !(light
+                && (PROTECTED.any(first, last)
+                    || PLACEHOLDERS.any(first, last)
+                    || VIEW_BLOCKS.any(first, last)
+                    || NON_WATCHED.any(first, last)))
+        })
         .collect();
     if pieces.len() < 2 {
         return;
@@ -323,25 +401,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().kept {
         return;
     }
-    let _all = Asking::hold_all();
+    let groups = group_pieces(&pieces, light, false);
+    if groups.is_empty() {
+        return;
+    }
+    let spans: Vec<(usize, usize)> = groups.iter().map(|g| (g.0, g.1)).collect();
+    let _held = AskingMany::hold(spans);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-            && !(light
-                && pieces[k].0 > last
-                && (PROTECTED.any(last, pieces[k].0) || PLACEHOLDERS.any(last, pieces[k].0) || VIEW_BLOCKS.any(last, pieces[k].0)))
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-        i = k;
+    for &(_, _, i, k) in &groups {
+        ask_run(&pieces[i..k], &mut asked, &mut written, false);
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -351,6 +419,40 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+}
+
+/// Groups sorted `pieces` into `(first, last, start_idx, end_idx)` runs within
+/// `AHEAD_GAP` and `AHEAD_MAX`, splitting at guarded/view/non-watched gaps and
+/// cached reservation boundaries. When `include_singles` is false (`ask_ahead`),
+/// single-piece groups are omitted.
+fn group_pieces(pieces: &[(usize, usize)], light: bool, include_singles: bool) -> Vec<(usize, usize, usize, usize)> {
+    let bounds = RES_BOUNDS.read().unwrap_or_else(|e| e.into_inner());
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && !crosses_reservation(&bounds, first, last.max(pieces[k].1))
+            && !(light
+                && pieces[k].0 > last
+                && (PROTECTED.any(last, pieces[k].0)
+                    || PLACEHOLDERS.any(last, pieces[k].0)
+                    || VIEW_BLOCKS.any(last, pieces[k].0)
+                    || NON_WATCHED.any(last, pieces[k].0)))
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        if include_singles || k - i >= 2 {
+            groups.push((first, last, i, k));
+        }
+        i = k;
+    }
+    groups
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -522,66 +624,61 @@ pub(crate) fn once() -> bool {
 }
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
-/// refresh) as [`ask_ahead`] does, and lets that asking stand until
+/// refresh) in one fused pass holding only the exact ranges being asked (never
+/// blocking non-overlapping heaps/textures), and lets that asking stand until
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
-    ask_rest(ranges);
-}
-
-/// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
-fn ask_rest(ranges: &[(usize, usize)]) {
-    let _all = Asking::hold_all();
-    let mut ahead = {
-        let mut j = journal_mut();
-        std::mem::take(&mut j.ahead)
-    };
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (run 76: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
     let light = light();
-    let mut written = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if light && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last) || VIEW_BLOCKS.any(first, last)) {
-            continue;
-        }
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
-            ahead.push((first, last));
-        }
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| {
+            !(light
+                && (PROTECTED.any(first, last)
+                    || PLACEHOLDERS.any(first, last)
+                    || VIEW_BLOCKS.any(first, last)
+                    || NON_WATCHED.any(first, last)))
+        })
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    let groups = group_pieces(&pieces, light, true);
+    let spans: Vec<(usize, usize)> = groups.iter().map(|g| (g.0, g.1)).collect();
+    let _held = AskingMany::hold(spans);
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    for &(_, _, i, k) in &groups {
+        ask_run(&pieces[i..k], &mut asked, &mut written, true);
     }
     note_hot(&written);
     let mut j = journal_mut();
-    // A number of its own, and the one this asking stands under: between
-    // the two parts another thread may have asked about a range of the
-    // second, copied it, and the title written it since. Under the first
-    // part's number that write was older than the copy, and never copied.
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
+    j.kept = !asked.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    j.ahead = ahead;
+    j.ahead = asked;
+}
+
+#[cfg(test)]
+fn ask_rest(ranges: &[(usize, usize)]) {
+    ask_once(ranges);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    if !KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
@@ -624,22 +721,35 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
-/// write-watched does. A piece alone is left to [`writes`]. Adds what was
-/// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
-    if pieces.len() < 2 {
+/// write-watched does. When `ask_singles` is false (`ask_ahead`), a single
+/// piece is left to [`writes`]. Adds what was asked to `asked` and the pages
+/// found written to `written`.
+fn ask_run(
+    pieces: &[(usize, usize)],
+    asked: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+    ask_singles: bool,
+) {
+    if pieces.is_empty() || (!ask_singles && pieces.len() < 2) {
         return;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if asked.iter().any(|&(a, b)| a <= first && last <= b) {
+        return;
+    }
     if let Some(pages) = kernel_written(first, last) {
         written.extend(pages);
         asked.push((first, last));
         return;
     }
+    classify_failed_watch(first, last);
+    if pieces.len() < 2 {
+        return;
+    }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, asked, written);
-    ask_run(b, asked, written);
+    ask_run(a, asked, written, ask_singles);
+    ask_run(b, asked, written, ask_singles);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -662,10 +772,25 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with_kind(start, end, guarded).map(|(now, pages, _)| (now, pages))
+}
+
+/// Like [`writes`], additionally reporting whether the range was answered by
+/// view-memory guards (`true`) rather than kernel write-watch (`false`).
+/// Callers that treat write-watched and guarded view memory differently (such
+/// as texture refresh) can query once instead of issuing a failing
+/// `writes(..., false)` before falling back to `writes(..., true)`.
+pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
-    // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    // Asked ahead with the submission's other ranges: the journal has it
+    // (always write-watched, since `ask_ahead`/`ask_once` skip view memory).
+    let ahead = |j: &Journal| {
+        j.ahead
+            .iter()
+            .any(|&(a, b)| a <= first && last <= b)
+            .then(|| (j.ahead_asked, of(j), false))
+    };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -674,7 +799,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         #[cfg(feature = "diagnostics")]
         tally(2, 1);
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some((next_asking(), of(&j), true));
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
@@ -683,18 +808,28 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand, previously guarded view blocks, or xmem
-    // placeholders: the kernel would refuse `GetWriteWatch`.)
-    let view_hint = guarded && light() && VIEW_BLOCKS.any(first, last);
-    let refused = guarded && light() && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last) || view_hint);
+    // (View memory read-only by our hand, previously guarded view blocks,
+    // ordinary non-watched memory, or xmem placeholders: the kernel would
+    // refuse `GetWriteWatch`.)
+    let is_light = light();
+    let non_watched_hint = guarded && is_light && NON_WATCHED.any(first, last);
+    let view_hint = guarded && is_light && VIEW_BLOCKS.any(first, last);
+    let refused = non_watched_hint
+        || (guarded && is_light && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last) || view_hint));
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => {
             if VIEW_BLOCKS.any(first, last) {
                 VIEW_BLOCKS.clear_range(first, last);
             }
+            if NON_WATCHED.any(first, last) {
+                NON_WATCHED.clear_range(first, last);
+            }
             pages
         }
         None => {
+            if !refused {
+                classify_failed_watch(first, last);
+            }
             guards_asked = true;
             if !guarded {
                 return None;
@@ -711,6 +846,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 None if view_hint => {
                     // Address was reused as ordinary write-watched memory without `title_memory_freed`.
                     VIEW_BLOCKS.clear_range(first, last);
+                    NON_WATCHED.clear_range(first, last);
                     guards_asked = false;
                     kernel_written(first, last)?
                 }
@@ -721,7 +857,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
-        return Some((next_asking(), of(&j)));
+        return Some((next_asking(), of(&j), guards_asked));
     }
     let answer = {
         let mut j = journal_mut();
@@ -729,7 +865,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        (now, of(&j))
+        (now, of(&j), guards_asked)
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came

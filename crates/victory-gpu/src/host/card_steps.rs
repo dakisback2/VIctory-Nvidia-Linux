@@ -886,11 +886,12 @@ fn note_refused(why: &'static str) {
 static PHASE_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
-/// for the submission to run first, and the steps the CPU leaves out (their
-/// list by address, their place in it).
+/// for the submission to run first, and the steps the CPU leaves out (per
+/// list by address, a compact bitset of step indices — avoids thousands of
+/// `HashSet` inserts and ~75,000 lookups per frame).
 pub(super) struct Taken {
     own: Own,
-    steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    steps: Vec<(usize, Vec<u64>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     refreshed: Vec<Arc<Shadow>>,
 }
@@ -901,8 +902,14 @@ impl Taken {
     }
 
     /// Whether step `i` of `list` is done by this.
+    #[inline]
     pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
-        self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
+        let ptr = std::ptr::from_ref(list) as usize;
+        self.steps
+            .iter()
+            .find(|&&(p, _)| p == ptr)
+            .and_then(|(_, bits)| bits.get(i / 64))
+            .is_some_and(|&w| (w >> (i % 64)) & 1 != 0)
     }
 
     /// Records the submission number on each shadow whose buffer `own.list`
@@ -1059,6 +1066,36 @@ impl Host {
                 }
             }
             if !colliding.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                let log_cross_refusal = |why: &'static str, shadow: &Arc<Shadow>, len: usize, carded: bool, pending: bool, gw: bool| {
+                    static SEEN: Mutex<Vec<(u64, u64, usize)>> = Mutex::new(Vec::new());
+                    let span = shadow.span();
+                    let key = (span.0, span.1, len);
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if seen.len() < 16 && !seen.contains(&key) {
+                        seen.push(key);
+                        let has_before = shadow.card_sides().is_some_and(|(_, b, _)| b.is_some());
+                        let w = writers.iter().find(|w| {
+                            w.from < (span.0 as usize).saturating_add(span.1 as usize)
+                                && (span.0 as usize) < w.to
+                                && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))
+                        });
+                        let w_span = w.and_then(|w| w.shadow.as_ref()).map(|s| s.span());
+                        let w_carded = w.and_then(|w| w.shadow.as_ref()).is_some_and(|s| s.carded());
+                        tracing::debug!(
+                            why,
+                            dst = format_args!("{:#x}+{:#x}", span.0, span.1),
+                            refresh_len = len,
+                            carded,
+                            has_before,
+                            pending,
+                            gpu_written = gw,
+                            writer = format_args!("{w_span:?}"),
+                            writer_carded = w_carded,
+                            "card_steps cross-copy refusal"
+                        );
+                    }
+                };
                 let mut by_dst: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
                 for list in runs {
                     let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
@@ -1068,11 +1105,20 @@ impl Host {
                             if !colliding.contains(&ptr) {
                                 continue;
                             }
-                            if shadow.carded()
-                                || shadow.writes_pending()
-                                || gpu_written.contains(&ptr)
-                            {
-                                return Err("a host copy refreshes memory a flight writes through another host copy");
+                            let carded = shadow.carded();
+                            let pending = shadow.writes_pending();
+                            let gw = gpu_written.contains(&ptr);
+                            if carded || pending || gw {
+                                let why = if carded {
+                                    "a carded host copy refreshes memory a flight writes through another host copy"
+                                } else if pending {
+                                    "a busy host copy refreshes memory a flight writes through another host copy"
+                                } else {
+                                    "a written host copy refreshes memory a flight writes through another host copy"
+                                };
+                                #[cfg(feature = "diagnostics")]
+                                log_cross_refusal(why, shadow, *len, carded, pending, gw);
+                                return Err(why);
                             }
                             cross_steps.push((list_ptr, i));
                             let entry = by_dst.entry(ptr).or_insert_with(|| (shadow.clone(), *at, *at + *len));
@@ -1084,7 +1130,10 @@ impl Host {
                 for (dst_shadow, from, to) in by_dst.into_values() {
                     let len = to.saturating_sub(from);
                     if len == 0 || len > 256 << 10 {
-                        return Err("a host copy refreshes memory a flight writes through another host copy");
+                        let why = "a large host copy refreshes memory a flight writes through another host copy";
+                        #[cfg(feature = "diagnostics")]
+                        log_cross_refusal(why, &dst_shadow, len, false, false, false);
+                        return Err(why);
                     }
                     // Refuse if any step in this submission writes into the refreshed range.
                     let written_here = does.iter().any(|d| match *d {
@@ -1283,7 +1332,7 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order, pre-bucketed so each worker locks `SHADER_HEAPS` and `RETIRED` once.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
+        let parts = if ops.len() < 32 { 1 } else { (ops.len() / 24).min(8) };
         let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
             (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
         for op in &ops {
@@ -1303,10 +1352,27 @@ impl Host {
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
-        let mut taken_steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
-            std::collections::HashSet::with_capacity_and_hasher(chosen.len() + cross_steps.len(), Default::default());
-        taken_steps.extend(chosen.iter().map(|&(i, _)| steps[i]));
-        taken_steps.extend(cross_steps);
+        let mut taken_steps: Vec<(usize, Vec<u64>)> = Vec::with_capacity(runs.len());
+        let mut mark = |(list_ptr, step_idx): (usize, usize)| {
+            let bits = match taken_steps.iter_mut().find(|(p, _)| *p == list_ptr) {
+                Some((_, b)) => b,
+                None => {
+                    taken_steps.push((list_ptr, Vec::new()));
+                    &mut taken_steps.last_mut().expect("just pushed").1
+                }
+            };
+            let word = step_idx / 64;
+            if bits.len() <= word {
+                bits.resize(word + 1, 0);
+            }
+            bits[word] |= 1u64 << (step_idx % 64);
+        };
+        for &(i, _) in &chosen {
+            mark(steps[i]);
+        }
+        for pair in cross_steps {
+            mark(pair);
+        }
         Ok(Some(Taken {
             own,
             steps: taken_steps,

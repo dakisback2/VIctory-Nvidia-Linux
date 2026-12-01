@@ -193,6 +193,63 @@ pub(super) static PLACEHOLDERS: Bits = Bits::new();
 /// `PROTECTED` bit was temporarily cleared by the VEH write handler.
 pub(super) static VIEW_BLOCKS: Bits = Bits::new();
 
+/// Blocks known to belong to ordinary committed non-`MEM_WRITE_WATCH` memory
+/// (neither write-watched nor mapped view memory): cleared on
+/// `title_memory_allocated` / `title_memory_freed` / `title_memory_changed`.
+/// Avoids repeated refused `GetWriteWatch` syscalls per submission.
+pub(super) static NON_WATCHED: Bits = Bits::new();
+
+/// Sorted, disjoint `[first_page, last_page)` extents of discovered
+/// `VirtualAlloc` reservations (in `PAGE` units) so `ask_ahead` / `ask_once`
+/// never merges two ranges across a reservation boundary into a failing
+/// `GetWriteWatch` call.
+pub(super) static RES_BOUNDS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Records a discovered reservation extent `[first, last)` (in `PAGE` units).
+pub(super) fn note_reservation(first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let mut bounds = RES_BOUNDS.write().unwrap_or_else(|e| e.into_inner());
+    bounds.retain(|&(a, b)| b <= first || a >= last);
+    let pos = bounds.partition_point(|&(a, _)| a < first);
+    bounds.insert(pos, (first, last));
+}
+
+/// Drops cached reservation boundaries overlapping `[first, last)` (in `PAGE` units).
+pub(super) fn clear_reservations(first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let mut bounds = RES_BOUNDS.write().unwrap_or_else(|e| e.into_inner());
+    if !bounds.is_empty() {
+        bounds.retain(|&(a, b)| b <= first || a >= last);
+    }
+}
+
+/// Whether `[a_first, b_last)` crosses a cached reservation boundary.
+pub(super) fn crosses_reservation(bounds: &[(usize, usize)], a_first: usize, b_last: usize) -> bool {
+    if bounds.is_empty() || a_first >= b_last {
+        return false;
+    }
+    let idx = bounds.partition_point(|&(_, end)| end <= a_first);
+    if let Some(&(lo, hi)) = bounds.get(idx)
+        && a_first >= lo
+        && b_last > hi
+    {
+        return true;
+    }
+    let last_page = b_last - 1;
+    let idx2 = bounds.partition_point(|&(_, end)| end <= last_page);
+    if let Some(&(lo, _)) = bounds.get(idx2)
+        && last_page >= lo
+        && a_first < lo
+    {
+        return true;
+    }
+    false
+}
+
 /// An asking made blocks of `pages` clean and noted them in the journal.
 pub(super) fn publish(pages: &[usize]) {
     let g = guards();
@@ -293,6 +350,8 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     g.placeholders.remove_all(first..last);
     PLACEHOLDERS.clear_range(first, last);
     VIEW_BLOCKS.clear_range(first, last);
+    NON_WATCHED.clear_range(first, last);
+    clear_reservations(first, last);
     if !known_holes() {
         return;
     }
@@ -406,6 +465,20 @@ impl Blocks {
 
     pub(super) fn contains(&self, block: usize) -> bool {
         self.word(block / 64) >> (block % 64) & 1 != 0
+    }
+
+    /// Word-at-a-time check that every block in `[first, last)` is present.
+    pub(super) fn all(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return true;
+        }
+        for word in first / 64..last.div_ceil(64) {
+            let mask = in_word(word * 64, first, last);
+            if self.word(word) & mask != mask {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether it was not there.
@@ -587,8 +660,8 @@ pub(super) struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     pub(super) aliased: Blocks,
-    /// Blocks opened by a write fault, and when ([`rest`]).
-    pub(super) opened: std::collections::HashMap<usize, std::time::Instant, std::hash::BuildHasherDefault<PageHash>>,
+    /// Blocks opened by a write fault, when, and consecutive rapid re-fault streak ([`rest`]).
+    pub(super) opened: std::collections::HashMap<usize, (std::time::Instant, u8), std::hash::BuildHasherDefault<PageHash>>,
 }
 
 impl Guards {
@@ -597,20 +670,40 @@ impl Guards {
     }
 
     /// Whether `block` is left open for now: the title has just written it.
+    /// Blocks that re-fault repeatedly within a single frame back off up to
+    /// `5 * rest` (15 ms at the default 3 ms) to avoid thrashing `VirtualProtect`
+    /// and VEH faults while still re-guarding promptly once writes stop.
     pub(super) fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        !rest.is_zero() && self.opened.get(&block).is_some_and(|at| at.elapsed() < rest)
+        if rest.is_zero() {
+            return false;
+        }
+        let Some(&(at, streak)) = self.opened.get(&block) else {
+            return false;
+        };
+        let window = match streak {
+            0 => rest,
+            1 => rest.saturating_mul(3),
+            _ => rest.saturating_mul(5),
+        };
+        at.elapsed() < window
     }
 
     /// A write fault opened `block`.
     pub(super) fn opened(&mut self, block: usize) {
         const MANY: usize = 1 << 13;
+        let now = std::time::Instant::now();
         if self.opened.len() >= MANY {
-            self.opened.retain(|_, at| at.elapsed().as_millis() < 50);
+            self.opened.retain(|_, (at, _)| now.saturating_duration_since(*at).as_millis() < 60);
             if self.opened.len() >= MANY {
                 self.opened.clear();
             }
         }
-        self.opened.insert(block, std::time::Instant::now());
+        let streak = self
+            .opened
+            .get(&block)
+            .filter(|(prev, _)| now.saturating_duration_since(*prev).as_millis() < 25)
+            .map_or(0, |&(_, s)| s.saturating_add(1).min(2));
+        self.opened.insert(block, (now, streak));
     }
 }
 

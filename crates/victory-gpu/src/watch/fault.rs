@@ -448,7 +448,15 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let mut g = guards();
     let first = at / BLOCK;
     if len != 0 {
-        VIEW_BLOCKS.clear_range(first, at.saturating_add(len).div_ceil(BLOCK));
+        let end = at.saturating_add(len).div_ceil(BLOCK);
+        VIEW_BLOCKS.clear_range(first, end);
+        NON_WATCHED.clear_range(first, end);
+        clear_reservations(first, end);
+    } else if VIEW_BLOCKS.any(first, first + 1) || NON_WATCHED.any(first, first + 1) {
+        let end = allocation_end(at, at).div_ceil(BLOCK).max(first + 1);
+        VIEW_BLOCKS.clear_range(first, end);
+        NON_WATCHED.clear_range(first, end);
+        clear_reservations(first, end);
     }
     let noted = [
         g.protected.range(first..).next(),
@@ -470,6 +478,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     g.placeholders.remove_all(first..end);
     PLACEHOLDERS.clear_range(first, end);
     VIEW_BLOCKS.clear_range(first, end);
+    NON_WATCHED.clear_range(first, end);
+    clear_reservations(first, end);
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
         g.absent.remove(block);
@@ -516,6 +526,8 @@ pub(super) fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGua
     crate::views::views_gone(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    NON_WATCHED.clear_range(range.start, range.end);
+    clear_reservations(range.start, range.end);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
