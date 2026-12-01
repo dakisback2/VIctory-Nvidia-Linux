@@ -56,39 +56,12 @@ fn build() -> [u8; 32] {
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
         bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
+        // Which group barriers wait, HW RT mode, clean-up passes, and every
+        // `VICTORY_*` switch the translator reads (single source of truth in
+        // `victory-shader/build.rs`).
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_HW_RT",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // And which clean-up passes ran over the translated code.
+        bytes.push(u8::from(victory_shader::emit::hw_rt()));
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // Every other switch the translator reads (the list above names
-        // only some; `VICTORY_WAVE_LDS_LOOSE` and `VICTORY_LOOP_ABORT` were
-        // missing, so a run with them changed was served old translations).
         bytes.extend_from_slice(&victory_shader::emit::switch_values());
         bytes
     });

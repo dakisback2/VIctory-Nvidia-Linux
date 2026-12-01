@@ -145,16 +145,15 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    let kept = name.clone();
-    tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    tracing::info!(path = %name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    #[cfg(feature = "diagnostics")]
     if stream_log::on() {
-        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
+        stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
 
@@ -173,10 +172,15 @@ extern "system" fn create_status_array(
         "dstorage: status array"
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    #[cfg(feature = "diagnostics")]
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray {
+            entries,
+            #[cfg(feature = "diagnostics")]
+            written,
+        },
     );
     put(out, array)
 }
@@ -439,7 +443,10 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     /// Read at a time.
     const MOST: usize = 1 << 20;
     let sector = SECTOR as u64;
-    if offset % sector == 0 && out.len() % SECTOR == 0 && out.as_ptr() as usize % SECTOR == 0 {
+    if offset.is_multiple_of(sector)
+        && out.len().is_multiple_of(SECTOR)
+        && (out.as_ptr() as usize).is_multiple_of(SECTOR)
+    {
         return read_overlapped(file, out, offset);
     }
     thread_local! {
@@ -474,6 +481,7 @@ struct StatusArray {
     entries: Box<[AtomicI32]>,
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
+    #[cfg(feature = "diagnostics")]
     written: Box<[AtomicU64]>,
 }
 
@@ -493,6 +501,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
+    #[cfg(feature = "diagnostics")]
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -593,6 +602,7 @@ struct Job {
     lane: u64,
     seq: u64,
     request: Request,
+    #[cfg(feature = "diagnostics")]
     note: Note,
     staging: u64,
 }
@@ -649,60 +659,15 @@ impl Scheduler {
     }
 }
 
-/// The walls trace (`VICTORY_WALLS_TRACE`): 0 or unset: off; 1: a line for
-/// every read request that fails, with its file; 2: for every request (the
-/// list of a launch's reads, by file and offset, is what a launch with the
-/// first room's walls and one without are compared by).
-fn walls_trace() -> u8 {
-    static ON: OnceLock<u8> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_WALLS_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0)
-    })
-}
-
-/// The files opened, by the address of our file object, with their paths
-/// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
-
-/// The walls trace's line for a request that is done.
-fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
-    let level = walls_trace();
-    if level == 0 || (level == 1 && result.is_ok()) {
-        return;
-    }
-    let file = if request.options & MEMORY_SOURCE != 0 {
-        "memory".to_string()
-    } else {
-        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
-    };
-    let hr = match result {
-        Ok(()) => 0,
-        Err(hr) => *hr as u32,
-    };
-    tracing::info!(
-        file,
-        offset = request.offset,
-        source_size = request.source_size,
-        destination_size = request.destination_size,
-        to_pages = request.options & PAGE_DESTINATION != 0,
-        options = format_args!("{:#x}", request.options),
-        ms = started.elapsed().as_millis() as u64,
-        ok = result.is_ok(),
-        hr = format_args!("{hr:#010x}"),
-        "walls trace: a read request is done"
-    );
-}
-
-/// The streaming log (`VICTORY_DSTORAGE_LOG=<file>`): a line for every
-/// request (`R`: queue, number, file, offset, source bytes, destination
-/// bytes, options, when enqueued, submitted, started, done, result), every
-/// status entry written (`S`: array, number, when enqueued, when written),
-/// the title's first look at it after (`P`: array, when written, when
+/// The streaming log (`VICTORY_DSTORAGE_LOG=<file>`; diagnostics builds only):
+/// a line for every request (`R`: queue, number, file, offset, source bytes,
+/// destination bytes, options, when enqueued, submitted, started, done,
+/// result), every status entry written (`S`: array, number, when enqueued, when
+/// written), the title's first look at it after (`P`: array, when written, when
 /// seen), every file opened (`F`), and each second what the title's mapping
 /// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
 /// Unix epoch.
+#[cfg(feature = "diagnostics")]
 pub(crate) mod stream_log {
     use super::*;
     use std::io::Write;
@@ -782,12 +747,12 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
         let traced = Traced::start(&job);
-        let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
-        reading.end();
-        walls_request(&job.request, &result, started);
+        #[cfg(feature = "diagnostics")]
         stream_log::request(&job, started, &result);
+        #[cfg(feature = "diagnostics")]
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
@@ -846,7 +811,14 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let &(
+            seq,
+            Read {
+                request,
+                #[cfg(feature = "diagnostics")]
+                note,
+            },
+        ) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
@@ -865,6 +837,7 @@ impl Lanes {
             lane: id,
             seq,
             request,
+            #[cfg(feature = "diagnostics")]
             note,
             staging,
         })
@@ -883,7 +856,7 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers; `early` when the
     /// title has not asked for it ([`queue`]).
-    fn submit(&mut self, id: u64, early: bool) {
+    fn submit(&mut self, id: u64, #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] early: bool) {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -902,12 +875,15 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        #[cfg(feature = "diagnostics")]
         trace_batch(id, &lane.unsubmitted, early);
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
+                #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
                 Command::Read(mut read) => {
+                    #[cfg(feature = "diagnostics")]
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
@@ -952,6 +928,7 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
+            #[cfg(feature = "diagnostics")]
             if stream_log::on() {
                 let at = stream_log::now();
                 stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
@@ -1044,13 +1021,15 @@ enum Command {
 #[derive(Clone, Copy)]
 struct Read {
     request: Request,
+    #[cfg(feature = "diagnostics")]
     note: Note,
 }
 
-/// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
-/// line for every batch, and for every request whose page list, or whose
-/// pages' mapping, changed when it should not have, or whose bytes another
-/// running request writes too; 2: a line for every request.
+/// The streaming trace (`VICTORY_DSTORAGE_TRACE`; diagnostics builds only): 0
+/// or unset: off; 1: a line for every batch, and for every request whose page
+/// list, or whose pages' mapping, changed when it should not have, or whose
+/// bytes another running request writes too; 2: a line for every request.
+#[cfg(feature = "diagnostics")]
 fn trace() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1061,6 +1040,7 @@ fn trace() -> u8 {
 /// When a request was enqueued and submitted, and what its page list held
 /// then (a hash; 0 without a list). Only filled in for the trace, but for
 /// `early`.
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy, Default)]
 struct Note {
     enqueued: Option<std::time::Instant>,
@@ -1071,6 +1051,7 @@ struct Note {
     early: bool,
 }
 
+#[cfg(feature = "diagnostics")]
 impl Note {
     fn enqueued(request: &Request) -> Note {
         match trace() {
@@ -1096,6 +1077,7 @@ impl Note {
 }
 
 /// A hash of the page numbers a request's list holds now; 0 without one.
+#[cfg(feature = "diagnostics")]
 fn list_hash(request: &Request) -> u64 {
     list_of(request).map_or(0, |pages| {
         // FNV-1a; never 0.
@@ -1104,6 +1086,7 @@ fn list_hash(request: &Request) -> u64 {
 }
 
 /// The page numbers a request's list holds now.
+#[cfg(feature = "diagnostics")]
 fn list_of(request: &Request) -> Option<Vec<usize>> {
     (request.options & PAGE_DESTINATION != 0 && !request.destination.is_null()).then(|| {
         let (offset, len) = Traced::bytes(request);
@@ -1114,6 +1097,7 @@ fn list_of(request: &Request) -> Option<Vec<usize>> {
 /// The trace's line for a batch: how much of it goes to pages, and how many
 /// of those lists the title filled in since it enqueued them (its protocol:
 /// most of them; a batch started `early` runs on what they held before).
+#[cfg(feature = "diagnostics")]
 fn trace_batch(queue: u64, commands: &[Command], early: bool) {
     if trace() == 0 {
         return;
@@ -1144,16 +1128,20 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
 
 /// The bytes of pages that running requests write, for the trace: by page
 /// number, the request and its bytes in the page.
+#[cfg(feature = "diagnostics")]
 type Writers = HashMap<usize, Vec<(u64, usize, usize)>>;
+#[cfg(feature = "diagnostics")]
 static WRITERS: Mutex<Option<Writers>> = Mutex::new(None);
 
 /// A running request in the trace.
+#[cfg(feature = "diagnostics")]
 struct Traced {
     pages: Vec<usize>,
     at_start: u64,
     shown: Vec<(usize, usize)>,
 }
 
+#[cfg(feature = "diagnostics")]
 impl Traced {
     fn start(job: &Job) -> Option<Traced> {
         if trace() == 0 {
@@ -1244,6 +1232,7 @@ struct Status {
     array: Array,
     index: u32,
     /// For the log.
+    #[cfg(feature = "diagnostics")]
     enqueued: u64,
 }
 
@@ -1259,6 +1248,7 @@ impl Status {
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
 
+    #[cfg(feature = "diagnostics")]
     fn written(&self) -> &AtomicU64 {
         // SAFETY: as above.
         &unsafe { &*self.array }.state.written[self.index as usize]
@@ -1270,8 +1260,16 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(
+        this,
+        Command::Read(Read {
+            request,
+            #[cfg(feature = "diagnostics")]
+            note,
+        }),
+    );
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1285,8 +1283,17 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    #[cfg(feature = "diagnostics")]
+    let enqueued = if stream_log::on() { stream_log::now() } else { 0 };
+    queue(
+        this,
+        Command::Status(Status {
+            array,
+            index,
+            #[cfg(feature = "diagnostics")]
+            enqueued,
+        }),
+    );
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -1352,7 +1359,6 @@ fn queue(this: QueueRef, command: Command) {
 /// the pages are mapped just before, also those under addresses without a
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
-    let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -2146,7 +2152,7 @@ mod tests {
         for round in 0..2 {
             for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
                 let file = Files::open_for_test(&path, mode);
-                let at: Vec<u64> = (0..READS).map(|_| random() % (len - SIZE as u64) & !15).collect();
+                let at: Vec<u64> = (0..READS).map(|_| (random() % (len - SIZE as u64)) & !15).collect();
                 for pass in ["cold", "again"] {
                     let next = std::sync::atomic::AtomicUsize::new(0);
                     let busy = AtomicU64::new(0);
@@ -2226,8 +2232,13 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
+        #[cfg(feature = "diagnostics")]
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            #[cfg(feature = "diagnostics")]
+            note,
+        }));
     }
 
     #[test]
@@ -2283,7 +2294,12 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status {
+                array,
+                index,
+                #[cfg(feature = "diagnostics")]
+                enqueued: 0,
+            })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);

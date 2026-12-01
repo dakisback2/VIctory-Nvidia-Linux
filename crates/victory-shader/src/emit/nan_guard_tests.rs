@@ -181,7 +181,7 @@ fn selects(text: &str) -> Vec<(&str, &str, &str)> {
 }
 
 /// The condition of the one select of `text` whose operands `pick` takes.
-fn select_of<'t>(text: &'t str, pick: impl Fn(&str, &str) -> bool) -> &'t str {
+fn select_of(text: &str, pick: impl Fn(&str, &str) -> bool) -> &str {
     let found: Vec<&str> = selects(text)
         .into_iter()
         .filter(|s| pick(s.1, s.2))

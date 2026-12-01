@@ -36,14 +36,15 @@ accepted.
 
 ## Where data lives
 
-Outside the repository, configured in `victory.toml`: `game_dir` (the
-user's dump), `test_titles`, and `cache_dir` for everything derived
-(default `%LOCALAPPDATA%\victory\cache`).
+Outside the repository, configured via environment variables (`VICTORY_GAME_DIR`,
+`VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR`) or `victory.toml`. Under
+`scripts/play-linux.sh`, caches live in `~/.cache/victory/` and saves/data live
+in `~/.local/share/victory/data/`.
 
 ## Enforcement
 
 1. `.gitignore` keeps common data types out of `git status`.
-2. `cargo xtask policy` (run by the pre-commit hook; install with
+2. `cargo xtask policy` (run by `.githooks/pre-commit`; install with
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
    type, be under 640 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
@@ -51,7 +52,8 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables
-   and skip when unset. They assert on properties, never on snapshots.
+   (or optional local caches outside the repository) and skip when absent.
+   They assert on properties, never on snapshots.
 
 ## If something slips through
 

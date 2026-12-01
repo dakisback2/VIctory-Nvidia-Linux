@@ -686,7 +686,7 @@ fn small_floats_widen_as_halves() {
 }
 
 #[test]
-fn v_readlane_guards_inactive_lanes_on_non_rdna() {
+fn v_readlane_guards_inactive_lanes() {
     // v_readlane_b32 s4, v0, 5; v_mov_b32 v1, s4; ds_write_b32 v0, v1; s_endpgm
     // (VOP3 opcode 0x360 = v_readlane_b32, dst=s4, src0=v0 (256), src1=inline 5 (133))
     let words = [
@@ -697,16 +697,12 @@ fn v_readlane_guards_inactive_lanes_on_non_rdna() {
         0x0000_0100, // ds_write_b32 v0, v1
         S_ENDPGM,
     ];
-    let prev = super::TEST_RDNA.replace(Some(0));
-    let non_rdna = lower_wave(&words, vec![], vec![], false).unwrap();
-    super::TEST_RDNA.set(Some(1));
-    let rdna = lower_wave(&words, vec![], vec![], false).unwrap();
-    super::TEST_RDNA.set(prev);
+    let lowered = lower_wave(&words, vec![], vec![], false).unwrap();
 
-    assert!(non_rdna.wave_ops && rdna.wave_ops);
+    assert!(lowered.wave_ops);
     assert!(
-        non_rdna.dxil.len() > rdna.dxil.len(),
-        "non-RDNA v_readlane_b32 should emit active-lane ballot guard"
+        lowered.safe_lane_guards > 0,
+        "v_readlane_b32 should emit active-lane ballot guard"
     );
 }
 
@@ -784,7 +780,7 @@ fn all_lane_blocks_marks_divergent_loops_and_latches() {
     // stay all-lane.
     let (st, all) = check(&[
         (0xD4u32 << 24) | (0x003u32 << 16) | 2,
-        0 | (128u32 << 9), // blk 0: v_cmp_le_f32 s[2:3], s0, 0
+        128u32 << 9, // blk 0: v_cmp_le_f32 s[2:3], s0, 0
         0x87EA_027E,       //        s_and_b64 vcc, exec, s[2:3]
         0xBF87_0001,       //        s_cbranch_vccnz -> blk 2
         0x7E02_0281,       // blk 1: v_mov_b32 v1, 1
@@ -1016,7 +1012,7 @@ fn all_lane_blocks_proves_uniform_vgpr_loop_counter_latch() {
 }
 
 #[test]
-fn ds_bpermute_guards_inactive_lanes_on_non_rdna() {
+fn ds_bpermute_guards_inactive_lanes() {
     // ds_bpermute_b32 v1, v0, v0; ds_write_b32 v0, v1; s_endpgm
     let words = [
         0xDACC_0000,
@@ -1026,26 +1022,18 @@ fn ds_bpermute_guards_inactive_lanes_on_non_rdna() {
         S_ENDPGM,
     ];
     let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = super::TEST_RDNA.replace(Some(0));
-    let non_rdna = lower_wave(&words, vec![], vec![], false).unwrap();
-    super::TEST_RDNA.set(Some(1));
-    let rdna = lower_wave(&words, vec![], vec![], false).unwrap();
-    super::TEST_RDNA.set(prev_rdna);
+    let lowered = lower_wave(&words, vec![], vec![], false).unwrap();
     super::TEST_HOST_WAVE.set(prev_wave);
 
-    assert!(non_rdna.wave_ops && rdna.wave_ops);
+    assert!(lowered.wave_ops);
     assert!(
-        non_rdna.safe_lane_guards > 0 && rdna.safe_lane_guards == 0,
-        "non-RDNA ds_bpermute_b32 should emit active-lane ballot guard"
-    );
-    assert!(
-        non_rdna.dxil.len() > rdna.dxil.len(),
-        "non-RDNA ds_bpermute_b32 should emit more IR than bare RDNA WaveReadLaneAt"
+        lowered.safe_lane_guards > 0,
+        "ds_bpermute_b32 should emit active-lane ballot guard"
     );
 }
 
 #[test]
-fn single_wave_lds_emits_barriers_on_non_rdna_only() {
+fn single_wave_lds_emits_barriers() {
     // Single-wave [32,1,1] compute shader with LDS write+read and no explicit s_barrier.
     let words = [
         0x7E04_0280, // v_mov_b32 v2, 0
@@ -1086,23 +1074,15 @@ fn single_wave_lds_emits_barriers_on_non_rdna_only() {
         mesh_stride: 0,
     };
     let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = super::TEST_RDNA.replace(Some(0));
-    let non_rdna = lower(&parts).unwrap();
-    super::TEST_RDNA.set(Some(1));
-    let rdna = lower(&parts).unwrap();
-    super::TEST_RDNA.set(prev_rdna);
+    let lowered = lower(&parts).unwrap();
     super::TEST_HOST_WAVE.set(prev_wave);
 
     assert!(
-        non_rdna.barriers >= 3,
-        "single-wave LDS shader must emit dx.op.barrier on non-RDNA ITS hosts (got {})",
-        non_rdna.barriers
+        lowered.barriers >= 3,
+        "single-wave LDS shader must emit dx.op.barrier on ITS hosts (got {})",
+        lowered.barriers
     );
-    assert_eq!(
-        rdna.barriers, 0,
-        "single-wave LDS shader without s_barrier should not add extra barriers on RDNA hosts"
-    );
-    assert!(!non_rdna.lds_loose_single_wave);
+    assert!(!lowered.lds_loose_single_wave);
 }
 
 #[test]
@@ -1182,9 +1162,7 @@ fn single_wave_lds_single_thread_read_write_region_is_exact() {
         mesh_stride: 0,
     };
     let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = super::TEST_RDNA.replace(Some(0));
     let non_rdna = lower(&parts).unwrap();
-    super::TEST_RDNA.set(prev_rdna);
     super::TEST_HOST_WAVE.set(prev_wave);
 
     assert!(
@@ -1257,11 +1235,9 @@ fn single_wave_lds_two_distinct_single_threads_in_one_region_stays_loose() {
         mesh_stride: 0,
     };
     let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = super::TEST_RDNA.replace(Some(0));
     super::take_needs();
     let non_rdna = lower(&parts).unwrap();
     let needs = super::take_needs();
-    super::TEST_RDNA.set(prev_rdna);
     super::TEST_HOST_WAVE.set(prev_wave);
 
     assert!(
@@ -1288,9 +1264,7 @@ fn single_wave_lds_two_distinct_single_threads_in_one_region_stays_loose() {
         mesh_stride: 0,
     };
     let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = super::TEST_RDNA.replace(Some(0));
     let widened = lower(&parts_w).unwrap();
-    super::TEST_RDNA.set(prev_rdna);
     super::TEST_HOST_WAVE.set(prev_wave);
 
     assert!(
@@ -1305,10 +1279,9 @@ fn single_wave_lds_two_distinct_single_threads_in_one_region_stays_loose() {
 }
 
 #[test]
-fn dpp_guards_inactive_source_lane_on_non_rdna() {
+fn dpp_guards_inactive_source_lane() {
     // Compute wave32: `v_mov_b32_dpp v1, v0 row_shr:1 row_mask:0xf bank_mask:0xf`
-    // (fi=0, bound_ctrl=0) must emit a safe-lane ballot guard on non-RDNA hosts
-    // and omit it on RDNA hosts.
+    // (fi=0, bound_ctrl=0) must emit a safe-lane ballot guard.
     let words: [u32; 3] = [
         0x7E02_02FA, // v_mov_b32_dpp v1, v0 ...
         0xFF01_1100, // src0=v0, ctrl=0x111 (row_shr:1), fi=0, bound_ctrl=0, row=0xf, bank=0xf
@@ -1343,17 +1316,12 @@ fn dpp_guards_inactive_source_lane_on_non_rdna() {
         mesh_stride: 0,
     };
     let prev_wave = super::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = super::TEST_RDNA.replace(Some(0));
-    let non_rdna = lower(&parts).unwrap();
-    super::TEST_RDNA.set(Some(1));
-    let rdna = lower(&parts).unwrap();
-    super::TEST_RDNA.set(prev_rdna);
+    let lowered = lower(&parts).unwrap();
     super::TEST_HOST_WAVE.set(prev_wave);
 
     assert!(
-        non_rdna.safe_lane_guards > 0 && rdna.safe_lane_guards == 0,
-        "DPP must guard inactive source lanes on non-RDNA hosts (got non_rdna={}, rdna={})",
-        non_rdna.safe_lane_guards,
-        rdna.safe_lane_guards
+        lowered.safe_lane_guards > 0,
+        "DPP must guard inactive source lanes (got {})",
+        lowered.safe_lane_guards
     );
 }

@@ -105,6 +105,7 @@ impl Composer {
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
+            // SAFETY: live host device; valid CBV/SRV/UAV descriptor heap description.
             let heap = unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -190,6 +191,7 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

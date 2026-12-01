@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 pub mod census;
-pub mod opt;
+pub(crate) mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

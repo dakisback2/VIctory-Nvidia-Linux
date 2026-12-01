@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(windows)]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -83,29 +85,6 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// What the shader table and the pipeline library keep in memory:
-/// containers and their bytes, translations and their bytes, the bytes of
-/// the library's file (kept whole while the library lives) and what its
-/// last save wrote.
-#[cfg(windows)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn kept() -> [u64; 7] {
-    use std::sync::atomic::Ordering::Relaxed;
-    [
-        KEPT[0].load(Relaxed),
-        KEPT[1].load(Relaxed),
-        KEPT[2].load(Relaxed),
-        KEPT[3].load(Relaxed),
-        library::BLOB.load(Relaxed),
-        library::SAVED.load(Relaxed),
-        library::TRIMMED_BYTES.load(Relaxed),
-    ]
-}
-
 /// Whether `bytes` contains the embedded name of a one-shot ped/decoration
 /// texture bake shader (graphics or compute).
 fn is_bake_shader(bytes: &[u8]) -> bool {
@@ -136,8 +115,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -165,9 +142,6 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
-    /// Whether it stores through a view it picks from the heap by an index,
-    /// once asked (`crate::picked`).
-    pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(windows)]
@@ -178,20 +152,22 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let done = translate(&self.container);
-                // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                // `VICTORY_SHADER_SAVE=<dir>` (diagnostics builds only): each shader as the title
+                // gave it (`.cdxil`) and as translated (`.dxil`), by the hash crash reports name
+                // it with.
+                #[cfg(feature = "diagnostics")]
+                {
+                    static SAVE_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+                    if let Some(dir) = SAVE_DIR.get_or_init(|| {
+                        std::env::var_os("VICTORY_SHADER_SAVE").map(std::path::PathBuf::from)
+                    }) {
+                        let _ = std::fs::create_dir_all(dir);
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                        if let Ok(t) = &done {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        }
                     }
-                }
-                if let Ok(t) = &done {
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -211,17 +187,6 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
-    }
-}
-
-#[cfg(windows)]
-impl Shader {
-    /// The console programs of the container; `None` if they are not known.
-    pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
-        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
-        victory_shader::native_programs(part.data).ok()
     }
 }
 
@@ -260,7 +225,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
-        picks: Default::default(),
     })
 }
 

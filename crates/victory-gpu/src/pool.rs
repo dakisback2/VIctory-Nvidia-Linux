@@ -204,9 +204,6 @@ struct Block<B> {
     used_to: u64,
     /// The newest submission begun when it was made ([`Ripe`]).
     made: u64,
-    /// When that was (ms).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    since: u64,
 }
 
 struct Pool<B> {
@@ -345,7 +342,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made });
         i
     }
 
@@ -471,12 +468,6 @@ pub(crate) fn is_reuse_deferred() -> bool {
 
 pub(crate) fn take_reuse_deferred() -> bool {
     REUSE_DEFERRED.replace(false)
-}
-
-/// For the memory line: blocks of textures and of staging buffers, in MiB.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -627,13 +618,13 @@ pub(crate) unsafe fn texture(
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
         d.Alignment = 0;
+        // SAFETY: plain query.
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = if reuse_only() {
+    let (piece, heap, _) = if reuse_only() {
         lock(&TEXTURES).take_existing(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now())?
     } else {
         lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
@@ -667,24 +658,6 @@ pub(crate) unsafe fn texture(
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::book::made(&made, || "a texture in a block".into());
-                crate::book::block(&heap, &made, piece.start, BLOCK);
-                crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
-                    let (submission, since) = block.unwrap_or_default();
-                    format!(
-                        "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
-                        piece.start,
-                        piece.len,
-                        piece.block,
-                        heap.as_raw() as usize,
-                        now().saturating_sub(since) as f64 / 1e3,
-                        crate::host::submissions()
-                    )
-                });
-            }
             Some(made)
         }
         _ => {

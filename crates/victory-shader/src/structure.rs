@@ -2451,7 +2451,7 @@ mod tests {
         // Exact GTA 6 43e24028 pattern: save entry EXEC (live pixels), expand
         // to WQM, compute `exec & !saved` (helper lanes), restore Exact mode
         // before exporting.
-        let cnd = 128 | (129 << 9) | (0 << 18);
+        let cnd = 128 | (129 << 9);
         let p = build(
             &[
                 0xBE86_047E, // 0:  s_mov_b64 s[6:7], exec

@@ -370,11 +370,6 @@ fn wait(p: &Pending, frame: u64) {
             }
         }
     }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
 }
 
 const NOT_QUEUED: u8 = 0;

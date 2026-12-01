@@ -63,7 +63,7 @@ pub(super) struct Placed {
 
 impl Placed {
     /// Whether `prepare` reads `src` from title memory on the CPU.
-    pub(super) fn from_cpu(&self) -> bool {
+    pub(super) fn reads_from_cpu(&self) -> bool {
         self.from.is_some()
     }
 
@@ -191,7 +191,7 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written())
 }
 
 impl HostList {
@@ -204,7 +204,7 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64) else {
             return false;
         };
         let own = shaders_own(src, len);
@@ -219,8 +219,7 @@ impl HostList {
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
-        // SAFETY (both): an open list; live buffers (the list holds the
-        // copies and its scratch memory), ranges inside them.
+        // SAFETY: an open list; live buffers (the list holds the copies and its scratch memory), ranges inside them.
         unsafe { wait_for_all(host, &self.list) };
         match (&own, &scratch) {
             (Some(from), _) => {
@@ -230,6 +229,7 @@ impl HostList {
                     let Some(between) = self.between_reused(host, len as u64) else {
                         return false;
                     };
+                    // SAFETY: open list; `from`, `to`, and `between` are live buffers held on the list with valid offsets.
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -240,15 +240,20 @@ impl HostList {
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                     }
                 } else {
+                    // SAFETY: open list; distinct live buffers held on the list with valid offsets.
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
-            (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
-            },
+            (None, Some((from, offset, _))) => {
+                // SAFETY: open list; `from` is scratch upload memory held on the list, `to` is live.
+                unsafe {
+                    self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                }
+            }
             (None, None) => return false,
         }
+        // SAFETY: open list; global barrier after copy.
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -288,9 +293,7 @@ impl HostList {
             for step in deferred.copies.iter().rev() {
                 match step {
                     Step::Placed(p) if p.dst <= from && to <= p.dst + p.len => {
-                        if !p.shadow.in_place() {
-                            hit = Some(p.shadow.clone());
-                        }
+                        hit = Some(p.shadow.clone());
                         break;
                     }
                     Step::Placed(p) if p.dst < to && from < p.dst + p.len => break,

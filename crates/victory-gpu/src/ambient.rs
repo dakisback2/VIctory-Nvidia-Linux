@@ -99,25 +99,12 @@ pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the fallback alpha/particle shader writes the same 3D volume.
 pub(crate) const ALPHA_FALLBACK: (u8, u32) = (1, 56);
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Set {
-    Off,
-    Estimate(f32),
-    Constant(f32),
-}
-
-fn parse(set: &str) -> Set {
-    let set = set.trim();
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
-        None => number(set).map_or(Set::Off, Set::Estimate),
-    }
-}
+use crate::config::AmbientMode as Set;
+#[cfg(test)]
+use crate::config::{parse_ambient as parse, parse_multiple};
 
 fn set() -> Set {
-    static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+    crate::config::get().ambient
 }
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
@@ -126,58 +113,28 @@ pub(crate) fn on() -> bool {
 }
 
 /// The most the air scatters, as a multiple of the light around
-/// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+/// (`VICTORY_AMBIENT_AIR=<multiple>`; default `1.5`, `0`/`off` keeps title value).
 fn air() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
-    })
-}
-
-fn parse_multiple(raw: Option<&str>, default: f32) -> f32 {
-    match raw {
-        Some(set) => {
-            let trimmed = set.trim();
-            if trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
-                0.0
-            } else {
-                trimmed.parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(default)
-            }
-        }
-        None => default,
-    }
+    crate::config::get().ambient_air
 }
 
 /// The most missed RT specular reflections may shine, as a multiple of the
 /// surrounding room radiance (`VICTORY_AMBIENT_SPECULAR=<multiple>`; default
 /// `1.5`, `0`/`off` keeps the title's sky fallback untouched).
 fn specular() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| parse_multiple(std::env::var("VICTORY_AMBIENT_SPECULAR").ok().as_deref(), 1.5))
+    crate::config::get().ambient_specular
 }
 
 /// The most the 3D alpha/particle indirect irradiance volume may shine, as a
 /// multiple of the surrounding room radiance (`VICTORY_AMBIENT_ALPHA=<multiple>`;
 /// default `1.5`, `0`/`off` keeps the title's sky fallback untouched).
 fn alpha() -> f32 {
-    static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| parse_multiple(std::env::var("VICTORY_AMBIENT_ALPHA").ok().as_deref(), 1.5))
+    crate::config::get().ambient_alpha
 }
 
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
-    static SET: OnceLock<[f32; 2]> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6];
-        let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
-        for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse() {
-                *to = v;
-            }
-        }
-        shade
-    })
+    crate::config::get().ambient_shade
 }
 
 const SOURCE: &str = r#"

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Linux launcher: runs the Windows build under Proton-GE through umu-launcher,
-# with the same settings as Play-VIctory.cmd (pareto-residency, Series X 1440p by default).
+# Linux launcher: runs the Windows build under Proton-GE through umu-launcher
+# (Series X, 1440p, hardware DXR 1.1 RT by default; GPU defaults live in Rust).
 #
-#   VICTORY_GAME_DIR=~/Games/MyDump scripts/play-linux.sh [pareto-residency] [options]
+#   VICTORY_GAME_DIR=~/Games/MyDump scripts/play-linux.sh [options]
 #   scripts/play-linux.sh [--diag] shaders <the shader archives>   # translate every shader ahead of time
 #   scripts/play-linux.sh [--diag] warm --used                     # make pipelines earlier runs drew with
 #   scripts/play-linux.sh [--diag] exe <args...>                   # any other victory.exe command
@@ -12,29 +12,17 @@
 #   --series-x      shorthand for --console series-x
 #   --series-s      shorthand for --console series-s
 #   --diag          the diagnostics build (scripts/build-linux.sh --diag)
-#   --safe          without the newest, faster ways (scripts/play.ps1 -Safe)
-#   --ray-tracing   the title's ray-traced indirect light
-#   --hw-rt         hardware DXR 1.1 RT-core raytracing (default; VICTORY_HW_RT=1, VICTORY_AMBIENT=0)
-#   --no-hw-rt      disable hardware RT-core raytracing (VICTORY_HW_RT unset, default ambient fallback)
+#   --ray-tracing   enable the title's software BVH builder (VICTORY_BVH_BUILDER=1)
+#   --hw-rt         hardware DXR 1.1 RT-core raytracing (default)
+#   --no-hw-rt      disable hardware RT-core raytracing (VICTORY_HW_RT=0; enables ambient fallback)
 #   --bench <route> a scripted run: keys from scripts/bench/<route>.keys, stopped when it ends
-#   --skip-intro    press through the boot screens and logos (meeyao's timings, same
-#                   game build): Enter/A at 12-50 s, so the run reaches the load sooner
+#   --skip-intro    press through the boot screens and logos (Enter/A at 12-50 s)
 #   --proton-log    Wine's own log into the run folder (large)
-#   --new-game      start at the opening scene: the story save and player record are
-#                   moved to ~/.local/share/victory/save-backups/<time> first (settings stay),
-#                   then ~/.local/share/victory/save-templates/new-game is copied in (a player
-#                   record from just after the terms of service were accepted)
-#   --levels-on-demand  texture mip levels as draws need them
-#                   (VICTORY_LEVELS_ON_DEMAND=1; off by default since it used more memory)
+#   --new-game      start at the opening scene: backs up saves, copies new-game template if present
 #   --texture-waits wait longer for textures in the first frames and the first cutscene
-#                   (VICTORY_EARLY_TEXTURES_MS=40, VICTORY_BAKE_TEXTURES_MS=10000, the willy
-#                   build's; fewer faces popping in, a slower and darker start)
-#   --stock-wineserver  Proton-GE Latest as it is, even where the view-tree copy is
-#                   installed (by default the launcher uses that copy when it is there:
-#                   ~/.local/share/victory/proton/GE-Proton11-14-viewtree, GE-Proton11-14
-#                   with GE PR #1016's wineserver, memory views kept in a tree)
-#   --mangohud      also MangoHud's frame log (off by default: its NVIDIA thread
-#                   aborted the title under umu, `free(): invalid pointer`)
+#                   (VICTORY_EARLY_TEXTURES_MS=40, VICTORY_BAKE_TEXTURES_MS=10000)
+#   --stock-wineserver  Proton-GE Latest as it is, even where the view-tree copy is installed
+#   --mangohud      enable MangoHud overlay and frame log (off by default)
 #
 # Every game run leaves a folder in ~/.local/share/victory/runs/ (VICTORY_RUNS_DIR):
 # run.json, victory.log, frames.csv, system.csv, marks.csv, marks/ (mangohud.csv with --mangohud).
@@ -42,15 +30,13 @@
 # Ctrl-C stops the title cleanly (SIGTERM, never SIGKILL: killing it with its
 # mappings live can wedge the NVIDIA driver until a reboot).
 #
-# Every VICTORY_* default below can be overridden from the environment.
+# Every VICTORY_* default in victory-gpu/src/config.rs can be overridden from the environment.
 # Runner settings (overridable):
 #   PROTONPATH      Proton build to use (default: Proton-GE Latest from Steam's compatibilitytools.d)
 #   WINEPREFIX      prefix for VIctory alone (default: ~/.local/share/victory/prefix)
-#   VICTORY_EXE     victory.exe to run (default: the cross-built build, then a release exe beside this repo)
+#   VICTORY_EXE     victory.exe to run (default: the cross-built build)
 # The whole script is one block: bash reads it all before running any of it,
-# so a change to this file during a run cannot break that run (bash reads a
-# script as it goes; an edit mid-run once made it read "en" as a command at
-# Ctrl-C, and the run's end went unwritten).
+# so a change to this file during a run cannot break that run.
 {
 set -euo pipefail
 
@@ -62,21 +48,19 @@ winpath() { local p; p="$(realpath -m -- "$1")"; printf 'Z:%s' "${p//\//\\}"; }
 usage() { sed -n '2,8p' "$0" >&2; exit 2; }
 
 # Options that apply to every command, taken out first.
-profile=release console="${VICTORY_CONSOLE:-series-x}" safe=0 bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 hw_rt="${VICTORY_HW_RT:-1}" args=()
+profile=release console="${VICTORY_CONSOLE:-series-x}" bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 hw_rt="${VICTORY_HW_RT:-1}" args=()
 while (( $# )); do
   case "$1" in
     --console) shift; console="${1:?--console needs series-x or series-s}" ;;
     --series-x) console=series-x ;;
     --series-s) console=series-s ;;
     --diag) profile=diag ;;
-    --safe) safe=1 ;;
     --ray-tracing) export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-1}" ;;
     --hw-rt) hw_rt=1 ;;
     --no-hw-rt) hw_rt=0 ;;
     --bench) shift; bench="${1:?--bench needs a route name}" ;;
     --proton-log) proton_log=1 ;;
     --new-game) new_game=1 ;;
-    --levels-on-demand) export VICTORY_LEVELS_ON_DEMAND="${VICTORY_LEVELS_ON_DEMAND:-1}" ;;
     --texture-waits)
       export VICTORY_EARLY_TEXTURES_MS="${VICTORY_EARLY_TEXTURES_MS:-40}"
       export VICTORY_BAKE_TEXTURES_MS="${VICTORY_BAKE_TEXTURES_MS:-10000}" ;;
@@ -93,11 +77,8 @@ while (( $# )); do
 done
 set -- "${args[@]+"${args[@]}"}"
 
-if [[ "$hw_rt" == 1 ]]; then
-  export VICTORY_HW_RT=1
-  export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0}"
-else
-  unset VICTORY_HW_RT
+if [[ "$hw_rt" == 0 ]]; then
+  export VICTORY_HW_RT=0
 fi
 
 command -v umu-run >/dev/null || { echo "umu-run not found (README: install the umu-launcher zipapp)" >&2; exit 2; }
@@ -136,7 +117,6 @@ fi
 exe="${VICTORY_EXE:-}"
 if [[ -z "$exe" ]]; then
   for c in "$target/$profile/victory.exe" \
-           "$repo/victory-3d-rtx-pareto-residency.exe" \
            "$repo/target/release/victory.exe"; do
     [[ -f "$c" ]] && { exe="$c"; break; }
   done
@@ -191,19 +171,11 @@ cd "$repo"   # victory.toml is looked for in the working directory
 # work as they are, since the working directory is on Wine's Z: drive.
 win_exe="$(winpath "$exe")"
 
-# Keep normal backface culling by default: forcing CULL_MODE_NONE globally
-# causes thin folded cloth (e.g. blankets) to Z-fight with their own backfaces,
-# and GE-Proton11-14 renders character heads/hair properly without it.
-# Override with VICTORY_CULL_NONE=1 if an older Proton/vkd3d build needs it.
-[[ -n "${VICTORY_CULL_NONE:-}" ]] || export VICTORY_CULL_NONE=0
-
 case "${1:-}" in
   shaders|warm) exec umu-run "$win_exe" "$@" ;;
   exe) shift; exec umu-run "$win_exe" "$@" ;;
 esac
-for a in "$@"; do
-  [[ "$a" == pareto-residency ]] || usage
-done
+(( $# == 0 )) || usage
 
 game="${VICTORY_GAME_DIR:-}"
 [[ -n "$game" && -f "$game/game_scarlett_master.exe" ]] || {
@@ -211,62 +183,6 @@ game="${VICTORY_GAME_DIR:-}"
   exit 2
 }
 
-# The same defaults as Play-VIctory.cmd.
-d() { [[ -n "${!1:-}" ]] || export "$1=$2"; }
-d VICTORY_AMBIENT_AIR 1.5
-d VICTORY_TEXTURE_NO_WAIT 1
-d VICTORY_RELAY 2
-d VICTORY_WIDE_BACK 1
-d VICTORY_CARD_REHASH_RUNS 1
-d VICTORY_JOIN_COPIES 1
-d VICTORY_INDIRECT_WINDOW 1
-d VICTORY_RELAY_COPY 1
-d VICTORY_CARD_STEPS 2
-d VICTORY_INDIRECT_BATCH 2
-d VICTORY_MAP_THREADS 1
-d VICTORY_CARD_AWAKE 1
-d VICTORY_SHOW_AFTER 1
-# The indirect light's stand-in at 1.2 of its estimate: nights read better
-# (Jason under a street lamp, the car scene) at no cost a frame (runs
-# 20261126-232301 and -232829 against -231332).
-d VICTORY_AMBIENT 1.2
-# Not VICTORY_DYNAMIC_SLOTS=524288 (trustno1's) by default: on NVIDIA's
-# capped view heap it leaves 500,000 of the title's slots in place, and the
-# title uses slots up to about 720,000; a view read past them would meet
-# another draw's table. Unset, 2^18 dynamic slots keep 737,855 in place.
-if (( safe )); then
-  # scripts/play.ps1 -Safe: without the newer, faster ways.
-  d VICTORY_UNDER_WIDE 0
-  d VICTORY_LAND_ECHO 0
-  d VICTORY_SETTLE_PRESENT 1
-else
-  d VICTORY_THIN 1
-  d VICTORY_JOIN_PARTS 8
-  d VICTORY_UPLOAD_AHEAD 1
-  d VICTORY_SETTLE_PRESENT 0
-fi
-# Every texture's mip levels as the title loads it. On demand (1) used more
-# memory, stuttered more and left Jason's skin black in the first cutscene
-# (runs 20261126-220716 against -221207: title peak 23.0 -> 21.0 GB, swap
-# 11.2 -> 9.7 GB, 99th percentile frame 802 -> 578 ms); the willy build's
-# setting. --levels-on-demand turns it back on.
-d VICTORY_LEVELS_ON_DEMAND 0
-# The title's own short waits for textures in the first frames and the first
-# cutscene: with the willy build's longer ones (--texture-waits) the first
-# 20 s of the world were slow and the first car scene dark; without them the
-# start was black for about 5 s and faces popped in soon after (runs
-# 20261126-232829 against -233440).
-# Keep shader-written card buffers in VRAM (64 KiB+) and back 4 MiB loose windows
-# with VRAM card copies (1024 MiB budget, ~12.4 GB peak VRAM on 16 GB RTX 5080)
-# rather than CPU-mapped ReBAR windows so `VICTORY_FOLD_BUFFERS` folds both small
-# and big title buffers into their VRAM window without cross-shadow read stalls.
-d VICTORY_CARD_BUFFERS_MIN_KB 64
-d VICTORY_WINDOWS_BAR_MB 0
-d VICTORY_CARD_WINDOWS_MB 1024
-# Display mode reported to the title (DXGI mode list); 1440p by default.
-d VICTORY_DISPLAY_MODE 2560x1440
-# Remember the pipelines a run used, so `warm --used` can make them ahead.
-d VICTORY_PIPELINE_BOOK 1
 [[ -n "${VICTORY_LOG:-}${RUST_LOG:-}" ]] || export VICTORY_LOG=warn,victory_gpu=info
 
 # A scripted run: the route's keys, and how long it lasts.

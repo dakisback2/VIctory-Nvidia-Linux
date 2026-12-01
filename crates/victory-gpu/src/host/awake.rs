@@ -1,10 +1,10 @@
-//! Keeps the card's clocks up between submissions (`VICTORY_CARD_AWAKE=1`; off
-//! by default). The card stands idle half of every frame, some thirty times for
-//! a millisecond or two each, while the CPU prepares the next submission. The
-//! driver takes that for a light load and lowers the clocks, and what comes
-//! next starts slow: a captured frame whose lists take 30 ms sent in one go
-//! takes 38-40 ms with waits of 1.2-2.4 ms between its submissions
-//! (`victory replay --pace`).
+//! Keeps the card's clocks up between submissions (`VICTORY_CARD_AWAKE`; on by
+//! default outside tests, `0` to disable). The card stands idle half of every
+//! frame, some thirty times for a millisecond or two each, while the CPU
+//! prepares the next submission. The driver takes that for a light load and
+//! lowers the clocks, and what comes next starts slow: a frame whose lists
+//! take 30 ms sent in one go takes 38-40 ms with waits of 1.2-2.4 ms between
+//! its submissions.
 //!
 //! One group of 64 threads counts on a compute queue, over and
 //! over: it takes one or two of the card's few thousand wave slots, and the
@@ -47,39 +47,15 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn wanted() -> bool {
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
-    last != 0 && now + 1 < last + QUIET_MS && (mode() != Mode::ByTurns || now / TURN_MS % 2 == 1)
-}
-
-/// With `VICTORY_CARD_AWAKE=turns`: this long on, this long off.
-const TURN_MS: u64 = 20_000;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Off,
-    On,
-    /// On and off by turns, to compare the two in one run (the log says when).
-    ByTurns,
-}
-
-fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
-        Ok("1") => Mode::On,
-        Ok("turns") => Mode::ByTurns,
-        _ => Mode::Off,
-    })
+    last != 0 && now + 1 < last + QUIET_MS
 }
 
 /// A submission of the title's goes to `device`'s drawing queue.
 pub(super) fn sent(device: &ID3D12Device) {
-    if mode() == Mode::Off {
+    if !crate::config::get().card_awake {
         return;
     }
-    let now = now_ms();
-    let before = LAST.swap(now + 1, Ordering::Relaxed);
-    if mode() == Mode::ByTurns && before.saturating_sub(1) / TURN_MS != now / TURN_MS {
-        tracing::info!(on = now / TURN_MS % 2 == 1, "the card is kept awake, by turns");
-    }
+    LAST.store(now_ms() + 1, Ordering::Relaxed);
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         // Runs as long as the process does.

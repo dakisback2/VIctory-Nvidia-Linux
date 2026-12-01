@@ -137,6 +137,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip_supported: bool) -> D3D
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

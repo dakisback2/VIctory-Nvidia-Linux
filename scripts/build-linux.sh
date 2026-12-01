@@ -2,7 +2,7 @@
 # Cross-builds victory.exe on Linux with cargo-xwin (README, "Run on Linux").
 #
 #   scripts/build-linux.sh            release:  target/x86_64-pc-windows-msvc/release/victory.exe
-#   scripts/build-linux.sh --diag     diagnostics build (debug logging, GPU timing switches, panel):
+#   scripts/build-linux.sh --diag     diagnostics build (debug logging, GPU timing/capture switches):
 #                                     target/x86_64-pc-windows-msvc/diag/victory.exe
 #
 # Needs rustup (with the pinned toolchain), cargo-xwin, clang/lld/llvm, and

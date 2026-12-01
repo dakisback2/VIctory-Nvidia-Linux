@@ -345,8 +345,8 @@ fn unspill(
         read.push(from);
     }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
-    for reg in 0..256 {
-        let Some(last) = other[reg] else { continue };
+    for (reg, &entry) in other.iter().enumerate() {
+        let Some(last) = entry else { continue };
         let of = |p: &Option<(bool, u8, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
         let first = parks.iter().position(|p| of(p).is_some_and(|p| p.0));
         let late = first.is_some_and(|first| {
@@ -471,9 +471,9 @@ fn unspill(
             }
         } else {
             let mut of: HashMap<(u8, u32), usize> = HashMap::new();
-            for i in 0..list.len() {
+            for (i, dst) in first.iter_mut().enumerate().take(list.len()) {
                 if let Some(s) = slot(i) {
-                    first[i] = *of.entry(s).or_insert(i);
+                    *dst = *of.entry(s).or_insert(i);
                 }
             }
         }
@@ -969,7 +969,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     };
     let mut blocks = p.blocks.clone();
     let mut any = false;
-    for b in 0..n {
+    for (b, block) in blocks.iter_mut().enumerate().take(n) {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
@@ -977,8 +977,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             continue;
         }
         if ends(taken) || skipped(b, taken, not_taken).is_some() {
-            blocks[b].insts.pop();
-            blocks[b].exit = Exit::Jump(not_taken);
+            block.insts.pop();
+            block.exit = Exit::Jump(not_taken);
             any = true;
         }
     }

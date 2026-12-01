@@ -78,26 +78,13 @@ impl HostPolicy {
         if !self.allows(dll) {
             return None;
         }
-        let address = imp::resolve(dll, symbol)?;
-        // The title's copies of memory look where they write.
-        #[cfg(windows)]
-        if let ImportSymbol::Name { name, .. } = symbol {
-            let ours = victory_gpu::titlewrite::import(name, address);
-            if ours != address {
-                return Some(ours);
-            }
-        }
-        // With a timeline asked for, what threads wait with is wrapped.
-        #[cfg(all(windows, feature = "diagnostics"))]
-        if let ImportSymbol::Name { name, .. } = symbol {
-            return Some(victory_gpu::timeline::import(name, address));
-        }
-        Some(address)
+        imp::resolve(dll, symbol)
     }
 }
 
 /// The host's own `name` from the System32 DLL `dll`: what a title import
 /// of it is bound to when we do not override it.
+#[cfg(windows)]
 pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     let name = ImportSymbol::Name {
         hint: 0,

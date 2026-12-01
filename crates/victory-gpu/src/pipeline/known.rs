@@ -37,10 +37,9 @@ const PIPELINES: &str = "known-pipelines.bin";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
-/// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
+/// `VICTORY_PIPELINE_BOOK`: record title pipelines for `warm --used` (default on in non-test).
 fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+    crate::config::get().pipeline_book
 }
 
 struct Book {
@@ -61,7 +60,9 @@ fn book() -> Option<&'static Mutex<Book>> {
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
+            walk_shaders(&dir, |_, hash, _, _| {
+                let _ = shaders.insert(hash);
+            }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
@@ -224,11 +225,11 @@ const STATE_SWITCHES: [&str; 3] = ["VICTORY_CULL_NONE", "VICTORY_E5_TARGETS", "V
 #[cfg(test)]
 #[test]
 fn the_fingerprint_follows_the_pipeline_state_switches() {
-    // SAFETY: tests that read these switches do not run at the same time
-    // as this one (none reads them while the fingerprint is taken).
     let before = fingerprint();
+    // SAFETY: unit tests that read this switch do not run concurrently with this test.
     unsafe { std::env::set_var("VICTORY_CULL_NONE", "test-value") };
     let after = fingerprint();
+    // SAFETY: restores the environment variable set two lines above.
     unsafe { std::env::remove_var("VICTORY_CULL_NONE") };
     assert_ne!(before, after);
     assert_eq!(before, fingerprint());
@@ -246,7 +247,9 @@ pub fn use_translations(dir: PathBuf) {
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
@@ -417,8 +420,8 @@ impl GraphicsState {
             let (numbers, after) = after.split_first_chunk::<24>()?;
             rest = after;
             let mut v = [0u32; 6];
-            for (v, b) in v.iter_mut().zip(numbers.chunks_exact(4)) {
-                *v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for (v, &b) in v.iter_mut().zip(numbers.as_chunks::<4>().0.iter()) {
+                *v = u32::from_le_bytes(b);
             }
             elements.push((CString::new(name).ok()?, v));
         }
@@ -442,6 +445,7 @@ impl GraphicsState {
 }
 
 #[cfg(test)]
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

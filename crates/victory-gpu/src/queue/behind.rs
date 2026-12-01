@@ -542,17 +542,8 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
-        let _doing = crate::timeline::span(match self {
-            Job::Run(..) => "the line: a submission",
-            Job::Joined(..) => "the line: submissions joined",
-            Job::Present(..) => "the line: a present",
-            Job::Signal(..) => "the line: a signal",
-            _ => "the line: a wait that is met",
-        });
         if forced {
             STATS[FORCED].fetch_add(1, Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::Forced, 1);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a queue still stood at a wait at a present: it was not met"));
         }
@@ -663,23 +654,10 @@ thread_local! {
 /// (`VICTORY_ASYNC_SUBMIT=1`; needs flights with the present sent ahead, as
 /// the relay has them, and lists cut at their waits).
 pub(super) fn on() -> bool {
-    // Diagnostics: on and off while the title runs (`crate::ab`).
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_ASYNC_SUBMIT") {
-        return on && started();
-    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         (std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") || crate::list::thin::wanted()) && started()
     })
-}
-
-/// The line is about to be left for the way without it: everything in it is
-/// done first. (At a present, by the title's thread that submits.)
-#[cfg(feature = "diagnostics")]
-pub(super) fn leave() {
-    LANE.wait_presents(0);
-    LANE.drain();
 }
 
 /// Starts the thread, once: whether there is one.
@@ -785,7 +763,6 @@ pub(super) fn submit(this: This, lists: &[This]) {
 fn room(queued: u64) {
     if queued > runs_most() as u64 {
         let began = Instant::now();
-        let _waiting = crate::timeline::span("a submission waits for room in the line");
         LANE.wait_runs(runs_most());
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
@@ -804,7 +781,6 @@ fn pace_dynamic() {
         return;
     }
     let began = Instant::now();
-    let _waiting = crate::timeline::span("a submission waits for dynamic descriptor slots");
     let deadline = Duration::from_millis(120);
     while crate::descriptor::dynamic_low() && began.elapsed() < deadline {
         if let Some(ask) = LANE.first_untranslated() {
@@ -892,7 +868,6 @@ pub(super) fn present(
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
-    let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }

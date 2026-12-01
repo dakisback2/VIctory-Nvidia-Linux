@@ -120,7 +120,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -216,17 +216,17 @@ pub fn builder_fences() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
-/// Whether hardware RT-core raytracing is enabled (`VICTORY_HW_RT=1`): lifts
-/// GFX10 BVH traversal loops into SM 6.6 DXIL `RayQuery` instructions backed
-/// by native host DXR 1.1 acceleration structures. Part of the translation,
-/// so the shader cache keys on it (`switch_values`).
+/// Whether hardware RT-core raytracing is enabled (`VICTORY_HW_RT`, on by
+/// default; `0` disables): lifts GFX10 BVH traversal loops into SM 6.6 DXIL
+/// `RayQuery` instructions backed by native host DXR 1.1 acceleration
+/// structures. Part of the translation, so the shader cache keys on it.
 pub fn hw_rt() -> bool {
     #[cfg(test)]
     if let Some(on) = lower::TEST_HW_RT.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_none_or(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -260,57 +260,6 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
-/// On a host whose shaders run on the console's own kind of hardware (AMD
-/// RDNA, [`set_host_rdna`]): which of the console's float instructions are
-/// written as the one host operation the driver makes the same instruction
-/// of, instead of spelled out in operations every host agrees on.
-/// `VICTORY_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
-///
-/// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
-/// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
-/// without [`rdna::LEGACY`]. Tried and worth nothing there: `v_mad_f32` as one
-/// multiply-add, a fast reciprocal, scalar buffer loads of four dwords at once,
-/// a wave size for every compute program (32, 64, the console's).
-///
-/// Part of the translation: the shader cache keys on it ([`host_settings`]).
-pub fn rdna_float() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
-    })
-}
-
-/// The bits of [`rdna_float`].
-pub mod rdna {
-    /// `v_max_f32` and the like: the host's FMax and FMin, without the code
-    /// that orders -0 below +0.
-    pub const MAX_MIN: u32 = 1;
-    /// `v_mul_legacy_f32` and the like (0 times anything is 0): a plain product
-    /// where no factor can be an infinity or no number where the other is 0,
-    /// and one comparison where it can. A zero may have the other sign.
-    pub const LEGACY: u32 = 2;
-    /// `v_med3_f32` of a value between two ordered constants: a minimum of a
-    /// maximum.
-    pub const MED3: u32 = 4;
-    /// `v_fract_f32`: the host's Frc as it is.
-    pub const FRACT: u32 = 8;
-    pub const ALL: u32 = 15;
-}
-
-/// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
-/// testing.
-fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(unset, |n| n & all)
-}
-
 /// The name and value of every `VICTORY_*` switch the translator's source
 /// reads (found by `build.rs`), for a cache key: a switch left out of one
 /// serves translations made with another value (`VICTORY_WAVE_LDS_LOOSE`
@@ -328,26 +277,39 @@ pub fn switch_values() -> Vec<u8> {
     out
 }
 
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    out.extend_from_slice(&switch_values());
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out.push(group_sync());
-    out.extend_from_slice(&shader_opt().to_le_bytes());
-    out
+/// Resolves an optional local `known-shaders.bin` cache for integration tests
+/// without embedding machine-specific usernames: honors `VICTORY_KNOWN_SHADERS`,
+/// then `XDG_CACHE_HOME` / `HOME` (or `Z:\home\$USER` under Wine/Proton).
+#[cfg(test)]
+pub(crate) fn cached_known_shaders_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("VICTORY_KNOWN_SHADERS") {
+        let pb = std::path::PathBuf::from(p);
+        return pb.is_file().then_some(pb);
+    }
+    let rel = "victory/cache-pareto/pipelines/known-shaders.bin";
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let pb = std::path::PathBuf::from(xdg).join(rel);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let pb = std::path::PathBuf::from(home).join(".cache").join(rel);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if cfg!(windows) {
+        for var in ["WINEUSERNAME", "USER", "USERNAME"] {
+            if let Ok(user) = std::env::var(var) {
+                let pb = std::path::PathBuf::from(format!(r"Z:\home\{user}\.cache\victory\cache-pareto\pipelines\known-shaders.bin"));
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
@@ -1394,6 +1356,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -1543,6 +1506,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
@@ -2074,6 +2038,7 @@ mod tests {
     }
 
     /// A pixel program of `words` with no user data.
+    #[cfg(windows)]
     fn emit_native(words: &[u32], input_addr: u32) -> NativeProgram {
         NativeProgram {
             stage: HwStage::Ps,
@@ -2309,6 +2274,7 @@ mod tests {
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
             let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            let _ = &ms;
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
                 v.validate(&mut ms.dxil.clone())
@@ -2778,7 +2744,10 @@ mod tests {
             mesh_stride: 0,
         })
         .unwrap();
+        #[cfg(windows)]
         let mut dxil = l.dxil;
+        #[cfg(not(windows))]
+        let _ = &l.dxil;
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),

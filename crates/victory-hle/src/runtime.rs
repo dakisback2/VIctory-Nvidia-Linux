@@ -10,7 +10,6 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
-    crate::image_watch::start(base);
 }
 
 pub fn main_image() -> Option<usize> {
@@ -27,7 +26,14 @@ static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 /// own path (`GetModuleFileName`) to find its data, and must not get our
 /// cache copy.
 pub fn set_image_path(base: usize, path: &Path) {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let win_abs = path
+        .to_str()
+        .is_some_and(|s| s.as_bytes().get(1) == Some(&b':') && matches!(s.as_bytes().get(2), Some(b'\\' | b'/')));
+    let path = if win_abs {
+        path.to_owned()
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+    };
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
     paths.push((base, path));
@@ -52,7 +58,11 @@ pub fn image_named(file: &str) -> Option<usize> {
     let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths
         .iter()
-        .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
+        .find(|(_, p)| {
+            p.to_str()
+                .and_then(|s| s.rsplit(['\\', '/']).next())
+                .is_some_and(|n| n.eq_ignore_ascii_case(file))
+        })
         .map(|(b, _)| *b)
 }
 

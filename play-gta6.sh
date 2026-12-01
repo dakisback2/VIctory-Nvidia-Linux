@@ -6,5 +6,4 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$HOME/Downloads/GTA6}"
 export VICTORY_CONSOLE="${VICTORY_CONSOLE:-series-x}"
-export VICTORY_DISPLAY_MODE="${VICTORY_DISPLAY_MODE:-2560x1440}"
 exec "$repo/scripts/play-linux.sh" "$@"

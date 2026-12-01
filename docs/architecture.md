@@ -1,8 +1,8 @@
 # Architecture
 
 ```
- user's files (outside repo)             VIctory
- ───────────────────────────             ─────────────────────────────────────────
+ user's files (outside repo)             VIctory Nvidia Linux (Proton + vkd3d-proton)
+ ───────────────────────────             ────────────────────────────────────────────
  game assets ──────────────────────────► victory-pipeline + victory-game
                                          (victory-formats, victory-shader)
                                                     │
@@ -12,10 +12,10 @@
  game executable ─► victory-loader ────► title code (native x86-64)
                     prepare, map, bind      │ imports
                                             ▼
-                                         victory-hle ── host Windows (shared APIs)
+                                         victory-hle ── host Win32/Wine (shared APIs)
                                             │ D3D12.X
                                             ▼
-                                         victory-gpu ─► host D3D12
+                                         victory-gpu ─► host D3D12 (vkd3d-proton -> NVIDIA Vulkan)
                                             │ shaders at pipeline creation
                                             ▼
                                          victory-shader ◄─► cache_dir
@@ -23,7 +23,7 @@
 
 Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
-Converting them ahead of time from files is only a warm-up.
+Converting them ahead of time (`shaders` / `warm`) is only a warm-up.
 
 ## Crates
 
@@ -31,19 +31,32 @@ Converting them ahead of time from files is only a warm-up.
 |-------|------|
 | `victory-core` | config, asset-policy guard, logging |
 | `victory-pe` | read-only PE32+ and import-library analysis |
-| `victory-loader` | prepare, map, bind and start the title image |
-| `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `victory-shader` | Xbox shader containers → host shaders |
-| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
+| `victory-loader` | prepare, map, bind and start the title image (`crash`, `tls`, `console_insn`) |
+| `victory-hle` | console API implementations (`xmem`, `dstorage`, `d3d12x`, `xboxbvh`, `files`, `lifecycle`, etc.) |
+| `victory-gpu` | D3D12.X objects, command lists, GPU memory sync, hardware DXR 1.1 RT (`hwrt`), and typed config (`config`) |
+| `victory-shader` | Xbox RDNA2 (`gfx10`) shader containers → host DXIL (SM 6.6 + DXR 1.1 `RayQuery` + software BVH fallback) |
+| `victory-formats` | GPU texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | the title-specific formats, build identities, hooks |
-| `apps/victory` | command-line front end |
+| `victory-game` | title-specific formats, build identities, hooks |
+| `apps/victory` | command-line front end (`run`, `shaders`, `warm`, `translate`) |
 | `xtask` | asset-policy check, git hooks |
-| `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
+| `tests/fixtures/hle-probe` | stand-in "title" (our own code) for loader tests |
 
 Everything except `victory-game` is platform-level and can be tested with
 any Xbox Series title.
+
+## Key Submodule Layouts
+
+Large subsystems in `victory-shader` and `victory-gpu` are organized into focused submodules:
+
+- **`victory-shader::emit::lower/`**: `mod.rs` (orchestrator & state), `valu.rs` (VALU ops), `sop.rs` (scalar ops), `mem.rs` (buffer/image/LDS/raw memory), `wave.rs` (wave32/wave64 cross-lane ops), `io_ops.rs` (export/interpolation/sampling), alongside `intersect.rs` (software BVH ray-node intersection) and `wave32.rs`.
+- **`victory-shader::emit::rayquery/`**: `mod.rs`, `detect.rs` (BVH loop detection), `callback.rs` (inline ray-query callback), `attrs.rs` (Near+Far hit attributes), `emit.rs` (DXIL `RayQuery` emission).
+- **`victory-gpu::config`**: centralized `OnceLock<GpuConfig>` holding promoted NVIDIA/Linux defaults and `VICTORY_*` overrides.
+- **`victory-gpu::host/`**: `mod.rs` (device/queue/residency/trail), `util.rs` (list scratch/shader compile/DRED), `relay.rs` (async flights & relay copy-back), `submit.rs` (execution & settle), `list.rs` (`HostList` recording), `batch.rs` (refresh batching & mapped memory I/O), `present.rs` (swap chain & presenter), plus `aside.rs`, `awake.rs`, `card_steps.rs`, `frames_csv.rs`, `place.rs`, `send.rs`.
+- **`victory-gpu::descriptor::host/`**: `mod.rs` (slots/spans/flips/texture queue), `heap.rs` (`HostHeap` allocation & dynamic slots), `sync.rs` (mirroring & TLAS refresh), `views.rs` (SRV/UAV/CBV creation & raw twins).
+- **`victory-gpu::hwrt/`**: `mod.rs`, `types.rs`, `build.rs` (DXR 1.1 BLAS/TLAS build & GPU refit), `api.rs` (`unsafe` FFI entry points called by `victory-hle::modules::xboxbvh`).
+- **`victory-gpu::draw/`**: `mod.rs`, `bind.rs` (roots & heaps), `textures.rs` (texture/bake sync), `dispatch.rs` (draw/dispatch & indirect clamping), `helpers.rs`.
+- **`victory-gpu::resource/`**, **`victory-gpu::shadow/`**, **`victory-gpu::watch/`**, **`victory-gpu::views`**: host texture/buffer tracking, shadow buffer coherence, page write-watch guards, and multi-view section tracking.
 
 ## Import resolution
 
@@ -76,24 +89,20 @@ An exe's code reaches its static TLS as slot 0; mapped as a DLL it gets
 another slot, so the loader redirects those loads (`victory-loader::tls`).
 `victory run --execute` installs a crash reporter that names faults as
 `module+rva` and unwinds the faulting thread's stack
-(`victory-loader::crash`).
-
-`victory census` shows this classification without running anything (it
-does not map title DLLs; `victory run` without `--execute` does).
+(`victory-loader::crash`), and handles console-only CPU instructions such as
+Intel/Xbox monitor/wait (`victory-loader::console_insn`).
 
 ## Shaders
 
-`victory_shader::ir::build` turns a native program into SSA, one
-instruction per machine instruction. `victory_shader::structure` then
-removes EXEC: lane masks become per-lane booleans, wave-wide mask tests
+`victory_shader::ir::build` turns a native RDNA2 (`gfx10`) program into SSA,
+one instruction per machine instruction. `victory_shader::structure` then
+removes `EXEC`: lane masks become per-lane booleans, wave-wide mask tests
 become per-lane branches, and vector instructions keep a guard only where
-a lane can reach them with its EXEC bit clear. `victory_shader::resource`
+a lane can reach them with its `EXEC` bit clear. `victory_shader::resource`
 traces each descriptor and scalar memory address to the root parameter it
 comes from (table, heap, root descriptor or constant). A descriptor a
 waterfall loop reads from the first lane (`v_readfirstlane_b32`) is traced
-to the per-lane load or choice that gives each lane its own (a mask's
-`v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
-the lanes take, from structurisation), and accessed with a non-uniform heap
-index in one pass. `victory translate`
-runs every shader it finds (containers, SGD5 files) through these and
-lists what they cannot handle yet.
+to the per-lane load or choice that gives each lane its own and accessed
+with a non-uniform heap index in one pass. `victory translate` runs every
+shader it finds (containers, SGD5 files) through these passes and lists what
+they cannot handle yet.

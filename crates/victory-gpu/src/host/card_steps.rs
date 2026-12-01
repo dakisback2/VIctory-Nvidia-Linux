@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
-/// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
+/// The stage (`VICTORY_CARD_STEPS`; default `2` outside tests, `0` in tests): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
 /// submission that depend on them. Only with the relay's second stage
@@ -75,12 +75,7 @@ use crate::shadow::Shadow;
 /// The landing tells the guards (`crate::watch::landing`), so a texture
 /// made from older bytes is made again. This is why stage 2 is its own.
 pub(super) fn stage() -> u32 {
-    static STAGE: OnceLock<u32> = OnceLock::new();
-    *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
-        Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
-    })
+    crate::config::get().card_steps
 }
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
@@ -95,10 +90,6 @@ pub(super) fn stage() -> u32 {
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
 fn placed_order() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
-        return on;
-    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
 }
@@ -616,7 +607,7 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)
@@ -691,7 +682,7 @@ fn does_of(
                         len: p.len,
                         waits_yes: matches!(waits, place::Waits::Yes),
                         waits_readers: matches!(waits, place::Waits::ForReaders),
-                        from_cpu: p.from_cpu(),
+                        from_cpu: p.reads_from_cpu(),
                     }
                 }
                 Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => continue,
@@ -981,7 +972,6 @@ impl Host {
         runs: &[&HostList],
         has_cross: bool,
     ) -> Result<Option<Taken>, &'static str> {
-        let mut spent = crate::timeline::span("steps on the card: chosen");
         #[cfg(feature = "diagnostics")]
         let mut phase_t = std::time::Instant::now();
         let (does, steps, mut fill_tos) = does_of(written, runs, true);
@@ -1078,8 +1068,7 @@ impl Host {
                             if !colliding.contains(&ptr) {
                                 continue;
                             }
-                            if shadow.in_place()
-                                || shadow.carded()
+                            if shadow.carded()
                                 || shadow.writes_pending()
                                 || gpu_written.contains(&ptr)
                             {
@@ -1119,7 +1108,6 @@ impl Host {
             PHASE_US[0].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
             phase_t = std::time::Instant::now();
         }
-        spent.next("steps on the card: what holds their bytes");
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len() + cross_targets.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
@@ -1237,7 +1225,6 @@ impl Host {
             PHASE_US[1].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
             phase_t = std::time::Instant::now();
         }
-        spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
@@ -1293,7 +1280,6 @@ impl Host {
             PHASE_US[2].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
             phase_t = std::time::Instant::now();
         }
-        spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order, pre-bucketed so each worker locks `SHADER_HEAPS` and `RETIRED` once.)
@@ -1317,7 +1303,6 @@ impl Host {
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
-        spent.end();
         let mut taken_steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
             std::collections::HashSet::with_capacity_and_hasher(chosen.len() + cross_steps.len(), Default::default());
         taken_steps.extend(chosen.iter().map(|&(i, _)| steps[i]));

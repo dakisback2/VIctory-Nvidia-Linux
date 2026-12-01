@@ -172,7 +172,7 @@ static VTABLE: Methods<8> = Methods([
     prompt_result as *const (),    // 0x38
 ]);
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
@@ -205,14 +205,17 @@ mod tests {
         let drive = std::str::from_utf8(&buffer[..3]).unwrap();
         assert!(drive.ends_with(":\\"), "{drive}");
         // Title file calls on it reach the folder.
-        let path = format!("{drive}save.dat\0");
-        let mut attributes = [0u8; 36];
-        let get_attributes = super::super::files::GetFileAttributesExW;
-        let wide: Vec<u16> = path.encode_utf16().collect();
-        assert_ne!(
-            get_attributes(wide.as_ptr(), 0, attributes.as_mut_ptr().cast()),
-            0
-        );
+        #[cfg(windows)]
+        {
+            let path = format!("{drive}save.dat\0");
+            let mut attributes = [0u8; 36];
+            let get_attributes = super::super::files::GetFileAttributesExW;
+            let wide: Vec<u16> = path.encode_utf16().collect();
+            assert_ne!(
+                get_attributes(wide.as_ptr(), 0, attributes.as_mut_ptr().cast()),
+                0
+            );
+        }
 
         let mut info = SpaceInfo {
             available_free: 0,

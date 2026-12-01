@@ -7,8 +7,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
+#[cfg(windows)]
 use victory_shader::emit::host::{self, Host};
-use victory_shader::emit::{self, validator::Validator};
+#[cfg(windows)]
+use victory_shader::emit::validator::Validator;
+use victory_shader::emit;
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
@@ -148,7 +151,9 @@ struct Checks {
     /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
+    #[cfg(windows)]
     validator: Option<Validator>,
+    #[cfg(windows)]
     host: Option<(Host, emit::HostShader)>,
 }
 
@@ -245,14 +250,12 @@ pub fn run(
         victory_core::ensure_outside_repo(Path::new(&dir))?;
     }
     let paths = crate::default_paths(paths)?;
-    // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = host_max_wave_from_env() {
         victory_shader::emit::set_host_max_wave(n);
     }
-    // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
-    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
+    #[cfg(windows)]
     let dll = validate.then(Validator::default_path).flatten();
+    #[cfg(windows)]
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
         println!(
@@ -261,8 +264,13 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
+    #[cfg(windows)]
     if pipelines {
         Host::new(false).map_err(anyhow::Error::msg)?;
+    }
+    #[cfg(not(windows))]
+    if validate || pipelines {
+        anyhow::bail!("--validate and --pipelines require the Windows/Wine build");
     }
     let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
         .unwrap_or_default()
@@ -297,9 +305,11 @@ pub fn run(
                         };
                         let mut checks = Checks {
                             keep: (!pairs.is_empty()).then(|| kept.clone()),
+                            #[cfg(windows)]
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
+                            #[cfg(windows)]
                             host: pipelines
                                 .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
@@ -362,6 +372,7 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    #[cfg(windows)]
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -704,61 +715,71 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
-        let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+    #[cfg(windows)]
+    {
+        if let Some((h, stub_ps)) = &checks.host {
+            let made = match shader.stage {
+                HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+                HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+                HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+                _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+            };
+            match made {
+                Ok(()) => {
+                    *counter(t, shader.stage, 3) += 1;
+                    if t.list {
+                        t.lines.push(format!("{}  pipeline created", label()));
+                    }
+                }
+                Err(e) => t.fail(format!("pipeline: {e}"), &label),
+            }
+        }
+        let Some(v) = checks.validator.as_mut() else {
+            if t.list && checks.host.is_none() {
+                t.lines.push(format!("{}  emitted", label()));
+            }
+            return;
         };
-        match made {
+        match v.validate(&mut shader.dxil) {
             Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
+                *counter(t, shader.stage, 2) += 1;
                 if t.list {
-                    t.lines.push(format!("{}  pipeline created", label()));
+                    t.lines.push(format!("{}  validated", label()));
                 }
             }
-            Err(e) => t.fail(format!("pipeline: {e}"), &label),
+            Err(text) => {
+                let first = text
+                    .lines()
+                    .find(|l| l.contains("error"))
+                    .unwrap_or(text.lines().next().unwrap_or(""))
+                    .to_owned();
+                if let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") {
+                    let n = t
+                        .failed
+                        .get(&format!("validator: {first}"))
+                        .map_or(0, |f| f.0);
+                    if n < 3 {
+                        let name = format!(
+                            "{dir}/{}_{n}",
+                            first
+                                .chars()
+                                .filter(char::is_ascii_alphanumeric)
+                                .take(40)
+                                .collect::<String>()
+                        );
+                        let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
+                        let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
+                    }
+                }
+                t.fail(format!("validator: {first}"), label);
+            }
         }
     }
-    let Some(v) = checks.validator.as_mut() else {
-        if t.list && checks.host.is_none() {
+    #[cfg(not(windows))]
+    {
+        let _ = &mut shader;
+        if t.list {
             t.lines.push(format!("{}  emitted", label()));
-        }
-        return;
-    };
-    match v.validate(&mut shader.dxil) {
-        Ok(()) => {
-            *counter(t, shader.stage, 2) += 1;
-            if t.list {
-                t.lines.push(format!("{}  validated", label()));
-            }
-        }
-        Err(text) => {
-            let first = text
-                .lines()
-                .find(|l| l.contains("error"))
-                .unwrap_or(text.lines().next().unwrap_or(""))
-                .to_owned();
-            if let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") {
-                let n = t
-                    .failed
-                    .get(&format!("validator: {first}"))
-                    .map_or(0, |f| f.0);
-                if n < 3 {
-                    let name = format!(
-                        "{dir}/{}_{n}",
-                        first
-                            .chars()
-                            .filter(char::is_ascii_alphanumeric)
-                            .take(40)
-                            .collect::<String>()
-                    );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
-                }
-            }
-            t.fail(format!("validator: {first}"), label);
         }
     }
 }
@@ -937,12 +958,37 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
     }
 }
 
+/// `VICTORY_HOST_WAVE=32` (fallback: `VICTORY_HOST_MAX_WAVE`): translate as
+/// for a host GPU whose waves have at most that many lanes.
+pub(crate) fn host_max_wave_from_env() -> Option<u32> {
+    parse_host_max_wave(
+        std::env::var("VICTORY_HOST_WAVE").ok().as_deref(),
+        std::env::var("VICTORY_HOST_MAX_WAVE").ok().as_deref(),
+    )
+}
+
+fn parse_host_max_wave(primary: Option<&str>, fallback: Option<&str>) -> Option<u32> {
+    primary
+        .and_then(|v| v.trim().parse().ok())
+        .or_else(|| fallback.and_then(|v| v.trim().parse().ok()))
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_max_wave_prefers_primary_and_falls_back() {
+        assert_eq!(super::parse_host_max_wave(Some("32"), Some("64")), Some(32));
+        assert_eq!(super::parse_host_max_wave(None, Some("32")), Some(32));
+        assert_eq!(super::parse_host_max_wave(Some(""), Some("32")), Some(32));
+        assert_eq!(super::parse_host_max_wave(Some("bad"), Some(" 64 ")), Some(64));
+        assert_eq!(super::parse_host_max_wave(None, None), None);
+        assert_eq!(super::parse_host_max_wave(Some("bad"), Some("")), None);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {

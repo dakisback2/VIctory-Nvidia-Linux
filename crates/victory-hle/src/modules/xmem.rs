@@ -679,9 +679,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    victory_gpu::title_memory_section(handle as usize, size as u64);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -816,6 +814,7 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
 /// Where the title sees the pages under bytes `[offset, offset + len)` now,
 /// in order (for the streaming trace: whether that changed while a request
 /// wrote them).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
     let numbers = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
     let slices: Vec<Slice> = {
@@ -971,8 +970,10 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
 /// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
 /// and by system call (unmap, split, map, commit) how many and their
 /// milliseconds.
+#[cfg(feature = "diagnostics")]
 static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn map_costs() -> Option<String> {
     let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
@@ -987,7 +988,8 @@ pub(crate) fn map_costs() -> Option<String> {
     })
 }
 
-/// The system calls that change a mapping, as [`MAPPING`] counts them.
+/// The system calls that change a mapping, as `MAPPING` counts them in
+/// diagnostics builds.
 #[derive(Clone, Copy)]
 enum Call {
     Unmap = 7,
@@ -997,6 +999,7 @@ enum Call {
 }
 
 /// Runs `f`, a system call, and counts it while the streaming log is on.
+#[cfg(feature = "diagnostics")]
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
     if !super::dstorage::stream_log::on() {
         return f();
@@ -1008,7 +1011,14 @@ fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
     done
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn counted<T>(_call: Call, f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 /// Counts a mapping call when dropped.
+#[cfg(feature = "diagnostics")]
 struct Costed {
     started: std::time::Instant,
     /// `None`: a copy of mappings.
@@ -1016,12 +1026,14 @@ struct Costed {
     waited: u64,
 }
 
+#[cfg(feature = "diagnostics")]
 impl Costed {
     fn begin(pages: Option<usize>) -> Option<Costed> {
         super::dstorage::stream_log::on().then(|| Costed { started: std::time::Instant::now(), pages, waited: 0 })
     }
 }
 
+#[cfg(feature = "diagnostics")]
 impl Drop for Costed {
     fn drop(&mut self) {
         let ns = self.started.elapsed().as_nanos() as u64;
@@ -1092,10 +1104,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    #[cfg(feature = "diagnostics")]
     let mut costed = Costed::begin(Some(n));
-    let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let mut physical = physical();
+    #[cfg(feature = "diagnostics")]
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -1183,6 +1196,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    #[cfg(feature = "diagnostics")]
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
@@ -1206,6 +1220,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    #[cfg(feature = "diagnostics")]
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
@@ -1253,9 +1268,11 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
     let mut at = 0;
     while at < wanted.len() {
         let _busy = Busy::begin();
+        #[cfg(feature = "diagnostics")]
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
         let mut physical = physical();
+        #[cfg(feature = "diagnostics")]
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -1275,6 +1292,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
                 at += 1;
             }
         }
+        #[cfg(feature = "diagnostics")]
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
@@ -1288,7 +1306,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
 const GROUP: usize = 64;
 
 /// How many threads map a group of pages side by side (`VICTORY_MAP_THREADS`;
-/// 8 unless set; 1: the caller alone, a page after the other; `auto`: 1 while
+/// 1 unless set: the caller alone, a page after the other; `auto`: 1 while
 /// mapping takes little of the time, [`WIDE`] while the title streams as fast
 /// as its pages are mapped, [`Busy`]).
 ///
@@ -1304,11 +1322,6 @@ const GROUP: usize = 64;
 /// queue once at a time. In a bench (60,000 views, five threads changing
 /// protections) one thread mapped 1,500 pages a second, eight 30,000.
 fn side_by_side() -> usize {
-    // Diagnostics: 1 and 8 by turns.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(on) = victory_gpu::switched("VICTORY_MAP_THREADS") {
-        return if on { 8 } else { 1 };
-    }
     match asked_threads() {
         Some(n) => n,
         None if BUSY.2.load(Ordering::Relaxed) => WIDE,
@@ -1325,7 +1338,7 @@ fn asked_threads() -> Option<usize> {
     static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
         match std::env::var("VICTORY_MAP_THREADS") {
             Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
+            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 32)),
         }
     });
     *ASKED
@@ -2182,8 +2195,8 @@ mod tests {
             std::thread::scope(|s| {
                 let title = s.spawn(|| {
                     let mut n = 0u64;
-                    // SAFETY (the block): the first page is the title's all
-                    // the time; a fault would end the process.
+                    // SAFETY: the first page is the title's all the time;
+                    // a fault would end the process.
                     unsafe {
                         while !stop.load(Ordering::Relaxed) {
                             assert_eq!((first as *const u64).read_volatile(), n);

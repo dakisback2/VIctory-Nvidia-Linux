@@ -30,6 +30,7 @@ use super::{
 };
 use crate::{HleModule, hle_export};
 
+#[allow(clippy::upper_case_acronyms)]
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.

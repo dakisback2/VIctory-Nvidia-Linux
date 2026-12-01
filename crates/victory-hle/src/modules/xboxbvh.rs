@@ -51,7 +51,8 @@ extern "system" fn get_prebuild_info(
     stream_desc: *const u8,
     out: *mut XboxPrebuildInfo,
 ) {
-    victory_gpu::hwrt::prebuild_info(inputs, stream_desc, out);
+    // SAFETY: ABI boundary called by title with D3D12X prebuild pointers.
+    unsafe { victory_gpu::hwrt::prebuild_info(inputs, stream_desc, out) };
 }
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructure(...)`.
@@ -62,7 +63,8 @@ extern "system" fn build_single(
     num_postbuild: u32,
     postbuild: *const XboxPostbuildDesc,
 ) {
-    victory_gpu::hwrt::build_single(list, desc, num_postbuild, postbuild);
+    // SAFETY: ABI boundary called by title with command list and build descriptors.
+    unsafe { victory_gpu::hwrt::build_single(list, desc, num_postbuild, postbuild) };
 }
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(...)`.
@@ -72,7 +74,8 @@ extern "system" fn build_batched2(
     num_descs: u32,
     descs: *const XboxBatchedBuildDesc2,
 ) {
-    victory_gpu::hwrt::build_batched2(list, num_descs, descs);
+    // SAFETY: ABI boundary called by title with command list and batched build descriptors.
+    unsafe { victory_gpu::hwrt::build_batched2(list, num_descs, descs) };
 }
 
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure(...)`.
@@ -83,7 +86,8 @@ extern "system" fn copy_as(
     src_va: u64,
     mode: u32,
 ) {
-    victory_gpu::hwrt::copy_as(list, dest_va, src_va, mode);
+    // SAFETY: ABI boundary called by title with command list pointer.
+    unsafe { victory_gpu::hwrt::copy_as(list, dest_va, src_va, mode) };
 }
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(...)`.
@@ -94,7 +98,8 @@ extern "system" fn rehydrate_batched2(
     descs: *const XboxBuildDesc,
     src_vas: *const u64,
 ) -> HRESULT {
-    victory_gpu::hwrt::rehydrate_batched2(list, num_descs, descs, src_vas)
+    // SAFETY: ABI boundary called by title with command list and build descriptors.
+    unsafe { victory_gpu::hwrt::rehydrate_batched2(list, num_descs, descs, src_vas) }
 }
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatchedX(...)`.
@@ -104,7 +109,8 @@ extern "system" fn rehydrate_batched(
     num_descs: u32,
     descs: *const XboxBuildDesc,
 ) -> HRESULT {
-    victory_gpu::hwrt::rehydrate_batched2(list, num_descs, descs, std::ptr::null())
+    // SAFETY: ABI boundary called by title with command list and build descriptors.
+    unsafe { victory_gpu::hwrt::rehydrate_batched2(list, num_descs, descs, std::ptr::null()) }
 }
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureX(...)`.

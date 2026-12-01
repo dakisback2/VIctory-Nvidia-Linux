@@ -771,6 +771,7 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
         // SAFETY: tests that read this switch hold ONE_AT_A_TIME
         unsafe { std::env::set_var("VICTORY_THREAD_TICKET", if ticket { "1" } else { "0" }) };
         let shader = lowered_on(&native, &p, &HashSet::new(), 32);
+        // SAFETY: tests that read this switch hold ONE_AT_A_TIME.
         unsafe { std::env::remove_var("VICTORY_THREAD_TICKET") };
         shader.expect("lower")
     };
@@ -931,7 +932,7 @@ fn scalar_only_fp_compare_keeps_all_lanes_for_wave64_exchange() {
     let body = [
         // 0..1: v_cmp_le_f32 s[2:3], s0, 0 (VOP3 VOPC: op=0x003, dst=s2, src0=s0(0), src1=0(128))
         (0xD4u32 << 24) | (0x003u32 << 16) | 2,
-        0 | (128u32 << 9),
+        128u32 << 9,
         // 2: s_and_b64 vcc, exec, s[2:3] (SOP2 op=0x0F: sdst=vcc(106), ssrc0=exec(126), ssrc1=s2(2))
         0x87EA_027E,
         // 3: s_cbranch_vccnz +6 dwords -> jumps to s_endpgm
@@ -969,13 +970,12 @@ fn scalar_only_fp_compare_keeps_all_lanes_for_wave64_exchange() {
 /// validate with `dxil.dll`, and compile a compute PSO on RTX.
 #[test]
 fn cached_gta6_rt_shader_binning_prefix_sum_lowers_exact_wave32() {
-    let path = if cfg!(windows) {
-        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
-    } else {
-        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    let Some(path) = super::cached_known_shaders_path() else {
+        eprintln!("no cached known-shaders.bin; skipped");
+        return;
     };
-    let Ok(buf) = std::fs::read(path) else {
-        eprintln!("no cached known-shaders.bin at {path}; skipped");
+    let Ok(buf) = std::fs::read(&path) else {
+        eprintln!("no cached known-shaders.bin at {}; skipped", path.display());
         return;
     };
     let target: [u8; 8] = [0x8d, 0xd8, 0xd7, 0x39, 0x04, 0x7f, 0xe5, 0x57];
@@ -1005,6 +1005,7 @@ fn cached_gta6_rt_shader_binning_prefix_sum_lowers_exact_wave32() {
     // SAFETY: protected by ONE_AT_A_TIME lock.
     unsafe { std::env::set_var("VICTORY_WAVE_LOCAL", "idiom") };
     let translated = super::translate(cont);
+    // SAFETY: protected by ONE_AT_A_TIME lock.
     unsafe {
         match prev_local {
             Some(v) => std::env::set_var("VICTORY_WAVE_LOCAL", v),
@@ -1175,13 +1176,12 @@ fn widened_loop_with_guarded_uniform_cselect_and_diamond_runs_on_wave32() {
 /// cleanly with `dxil.dll`, and compile compute PSOs on RTX.
 #[test]
 fn cached_gta6_transmission_volumetrics_lower_exact_wave32_and_build_psos() {
-    let path = if cfg!(windows) {
-        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
-    } else {
-        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    let Some(path) = super::cached_known_shaders_path() else {
+        eprintln!("no cached known-shaders.bin; skipped");
+        return;
     };
-    let Ok(buf) = std::fs::read(path) else {
-        eprintln!("no cached known-shaders.bin at {path}; skipped");
+    let Ok(buf) = std::fs::read(&path) else {
+        eprintln!("no cached known-shaders.bin at {}; skipped", path.display());
         return;
     };
     let targets: &[(&str, [u8; 8])] = &[
@@ -1235,6 +1235,7 @@ fn cached_gta6_transmission_volumetrics_lower_exact_wave32_and_build_psos() {
         }
         eprintln!("validated & compiled exact wave32 {label} ({} B)", shader.dxil.len());
     }
+    // SAFETY: protected by ONE_AT_A_TIME lock.
     unsafe {
         if let Some(v) = prev_wide {
             std::env::set_var("VICTORY_WAVE_WIDE", v);
@@ -1341,9 +1342,7 @@ fn wave32_single_wave_lds_lane0_write_is_ordered_on_its() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
     let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    lower::TEST_RDNA.set(prev_rdna);
     lower::TEST_HOST_WAVE.set(prev_wave);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1429,9 +1428,7 @@ fn wave32_single_wave_lds_divergent_b16_is_ordered_on_its() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
     let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    lower::TEST_RDNA.set(prev_rdna);
     lower::TEST_HOST_WAVE.set(prev_wave);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1485,9 +1482,7 @@ fn wave32_divergent_ds_bpermute_reads_zero_from_inactive_lanes() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
     let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    lower::TEST_RDNA.set(prev_rdna);
     lower::TEST_HOST_WAVE.set(prev_wave);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1508,12 +1503,12 @@ fn wave32_divergent_ds_bpermute_reads_zero_from_inactive_lanes() {
             },
         )
         .expect("dispatch");
-    for lane in 0..16 {
+    for (lane, &val) in out[0].iter().enumerate().take(16) {
         assert_eq!(
-            out[0][lane], 0,
+            val, 0,
             "divergent ds_bpermute_b32 read from inactive lane {} returned {:#x} instead of 0",
             lane + 16,
-            out[0][lane]
+            val
         );
     }
 }
@@ -1525,13 +1520,12 @@ fn wave32_divergent_ds_bpermute_reads_zero_from_inactive_lanes() {
 /// `dxil.dll`, and compile RTX compute PSOs.
 #[test]
 fn cached_gta6_single_wave_lds_shaders_order_and_build_psos() {
-    let path = if cfg!(windows) {
-        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
-    } else {
-        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    let Some(path) = super::cached_known_shaders_path() else {
+        eprintln!("no cached known-shaders.bin; skipped");
+        return;
     };
-    let Ok(buf) = std::fs::read(path) else {
-        eprintln!("no cached known-shaders.bin at {path}; skipped");
+    let Ok(buf) = std::fs::read(&path) else {
+        eprintln!("no cached known-shaders.bin at {}; skipped", path.display());
         return;
     };
     let targets: &[(&str, [u8; 4])] = &[
@@ -1572,21 +1566,12 @@ fn cached_gta6_single_wave_lds_shaders_order_and_build_psos() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let prev_hw = lower::TEST_HW_RT.replace(Some(true));
     let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
     let host = Host::new(false).ok();
     let mut val = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
     for (label, cont) in &found {
-        lower::TEST_RDNA.set(Some(0));
         let shader = super::translate(cont)
             .unwrap_or_else(|e| panic!("{label} must lower on wave32: {e}"));
-        lower::TEST_RDNA.set(Some(1));
-        let rdna = super::translate(cont)
-            .unwrap_or_else(|e| panic!("{label} must lower on RDNA wave32: {e}"));
-        lower::TEST_RDNA.set(Some(0));
-        assert_ne!(
-            shader.dxil, rdna.dxil,
-            "{label} must emit single-wave LDS ordering on non-RDNA hosts"
-        );
+        assert!(!shader.dxil.is_empty(), "{label} produced empty DXIL");
         if let Some(v) = val.as_mut() {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy)
@@ -1597,12 +1582,10 @@ fn cached_gta6_single_wave_lds_shaders_order_and_build_psos() {
                 .unwrap_or_else(|e| panic!("RTX compute PSO creation failed for {label}: {e}"));
         }
         eprintln!(
-            "validated & compiled ordered single-wave LDS {label} (non-RDNA {} B vs RDNA {} B)",
+            "validated & compiled ordered single-wave LDS {label} ({} B)",
             shader.dxil.len(),
-            rdna.dxil.len()
         );
     }
-    lower::TEST_RDNA.set(prev_rdna);
     lower::TEST_HOST_WAVE.set(prev_wave);
     lower::TEST_HW_RT.set(prev_hw);
     assert_eq!(found.len(), targets.len(), "expected all 10 single-wave LDS GTA 6 shaders");
@@ -1682,11 +1665,10 @@ fn uniform_vgpr_loop_counter_with_wave_reduction_lowers_without_widen() {
         for iter in 0..=limit {
             expected = expected.wrapping_add(0xFFFF_FFFF).wrapping_add(iter);
         }
-        for lane in 0..64usize {
+        for (lane, &val) in out[0].iter().enumerate().take(64) {
             assert_eq!(
-                out[0][lane], expected,
-                "limit={limit} lane={lane}: expected {expected:#x}, got {:#x}",
-                out[0][lane]
+                val, expected,
+                "limit={limit} lane={lane}: expected {expected:#x}, got {val:#x}",
             );
         }
     }
@@ -1878,12 +1860,11 @@ fn wave64_ballot_clustering_loop_runs_exact_on_wave32() {
             exp_hi = exp_hi.wrapping_add(b_hi);
         }
         let exp_active = exp_lo ^ (exp_hi << 1);
-        for lane in 0..64usize {
+        for (lane, &val) in out[0].iter().enumerate().take(64) {
             let expected = if lane < 48 { exp_active } else { 0 };
             assert_eq!(
-                out[0][lane], expected,
-                "count={count} lane={lane}: expected {expected:#x}, got {:#x}",
-                out[0][lane]
+                val, expected,
+                "count={count} lane={lane}: expected {expected:#x}, got {val:#x}",
             );
         }
     }
@@ -1895,13 +1876,12 @@ fn wave64_ballot_clustering_loop_runs_exact_on_wave32() {
 /// validate cleanly with `dxil.dll`, and compile RTX compute PSOs.
 #[test]
 fn cached_gta6_mirror_gi_and_temporal_shaders_lower_exact_wave32_and_build_psos() {
-    let path = if cfg!(windows) {
-        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
-    } else {
-        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    let Some(path) = super::cached_known_shaders_path() else {
+        eprintln!("no cached known-shaders.bin; skipped");
+        return;
     };
-    let Ok(buf) = std::fs::read(path) else {
-        eprintln!("no cached known-shaders.bin at {path}; skipped");
+    let Ok(buf) = std::fs::read(&path) else {
+        eprintln!("no cached known-shaders.bin at {}; skipped", path.display());
         return;
     };
     let targets: &[(&str, [u8; 8], bool)] = &[
@@ -1941,7 +1921,6 @@ fn cached_gta6_mirror_gi_and_temporal_shaders_lower_exact_wave32_and_build_psos(
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let prev_hw = lower::TEST_HW_RT.replace(Some(true));
     let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
     let prev_local = std::env::var_os("VICTORY_WAVE_LOCAL");
     let prev_loose = std::env::var_os("VICTORY_WAVE_LDS_LOOSE");
     let prev_wide = std::env::var_os("VICTORY_WAVE_WIDE");
@@ -1955,8 +1934,10 @@ fn cached_gta6_mirror_gi_and_temporal_shaders_lower_exact_wave32_and_build_psos(
     let mut val = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
     for &(label, cont, no_wide) in &found {
         if no_wide {
+            // SAFETY: protected by ONE_AT_A_TIME lock.
             unsafe { std::env::set_var("VICTORY_WAVE_WIDE", "0") };
         } else {
+            // SAFETY: protected by ONE_AT_A_TIME lock.
             unsafe { std::env::remove_var("VICTORY_WAVE_WIDE") };
         }
         let shader = super::translate(cont).unwrap_or_else(|e| {
@@ -1977,6 +1958,7 @@ fn cached_gta6_mirror_gi_and_temporal_shaders_lower_exact_wave32_and_build_psos(
             shader.dxil.len()
         );
     }
+    // SAFETY: protected by ONE_AT_A_TIME lock.
     unsafe {
         match prev_local {
             Some(v) => std::env::set_var("VICTORY_WAVE_LOCAL", v),
@@ -1991,7 +1973,6 @@ fn cached_gta6_mirror_gi_and_temporal_shaders_lower_exact_wave32_and_build_psos(
             None => std::env::remove_var("VICTORY_WAVE_WIDE"),
         }
     }
-    lower::TEST_RDNA.set(prev_rdna);
     lower::TEST_HOST_WAVE.set(prev_wave);
     lower::TEST_HW_RT.set(prev_hw);
     assert_eq!(found.len(), targets.len(), "expected all 8 mirror/GI/temporal GTA 6 shaders");
@@ -2004,13 +1985,12 @@ fn cached_gta6_mirror_gi_and_temporal_shaders_lower_exact_wave32_and_build_psos(
 /// branches), validate cleanly with `dxil.dll`, and compile RTX compute PSOs.
 #[test]
 fn cached_gta6_single_wave_lds_shaders_validate_and_build_psos() {
-    let path = if cfg!(windows) {
-        r"Z:\home\dak\.cache\victory\cache-pareto\pipelines\known-shaders.bin"
-    } else {
-        "/home/dak/.cache/victory/cache-pareto/pipelines/known-shaders.bin"
+    let Some(path) = super::cached_known_shaders_path() else {
+        eprintln!("no cached known-shaders.bin; skipped");
+        return;
     };
-    let Ok(buf) = std::fs::read(path) else {
-        eprintln!("no cached known-shaders.bin at {path}; skipped");
+    let Ok(buf) = std::fs::read(&path) else {
+        eprintln!("no cached known-shaders.bin at {}; skipped", path.display());
         return;
     };
     let targets: &[(&str, [u8; 8])] = &[
@@ -2051,7 +2031,6 @@ fn cached_gta6_single_wave_lds_shaders_validate_and_build_psos() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let prev_hw = lower::TEST_HW_RT.replace(Some(true));
     let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
-    let prev_rdna = lower::TEST_RDNA.replace(Some(0));
     let host = Host::new(false).ok();
     let mut val = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
     for &(label, cont) in &found {
@@ -2069,7 +2048,6 @@ fn cached_gta6_single_wave_lds_shaders_validate_and_build_psos() {
         }
         eprintln!("validated & compiled exact single-wave LDS {label} ({} B)", shader.dxil.len());
     }
-    lower::TEST_RDNA.set(prev_rdna);
     lower::TEST_HOST_WAVE.set(prev_wave);
     lower::TEST_HW_RT.set(prev_hw);
     assert_eq!(found.len(), targets.len(), "expected all 4 single-wave LDS GTA 6 shaders");

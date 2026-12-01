@@ -7,8 +7,8 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
-pub mod dxbc;
-pub mod dxil;
+mod dxbc;
+mod dxil;
 pub mod emit;
 pub mod gfx10;
 pub mod io;

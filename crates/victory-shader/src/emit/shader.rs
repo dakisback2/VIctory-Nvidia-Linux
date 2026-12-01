@@ -1512,6 +1512,7 @@ mod ray_query_tests {
                         state: D3D12_RESOURCE_STATES|
          -> ID3D12Resource {
             let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: valid D3D12 buffer creation on the test host device.
             unsafe {
                 host.device
                     .CreateCommittedResource(
@@ -1543,6 +1544,7 @@ mod ray_query_tests {
             res.unwrap()
         };
 
+        // SAFETY: self-contained D3D12 DXR test harness on our own resources.
         unsafe {
             let dev5: ID3D12Device5 = host.device.cast().expect("ID3D12Device5");
             // Root signature: param 0 = SRV t240 space1 (TLAS), param 1 = UAV u0 space1.
@@ -1756,7 +1758,7 @@ mod ray_query_tests {
                 },
                 None,
             );
-            list.ResourceBarrier(&[uav_barrier.clone()]);
+            list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
             list.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: tlas_buf.GetGPUVirtualAddress(),

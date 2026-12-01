@@ -21,22 +21,18 @@ mod ambient;
 mod capture;
 #[cfg(windows)]
 mod compose;
+mod config;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod copystat;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod faultbook;
 #[cfg(windows)]
 mod cores;
-pub mod descriptor;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
-pub mod dxgi;
-pub mod fence;
-pub mod frame;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod book;
+mod dxgi;
+mod fence;
+mod frame;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -44,26 +40,25 @@ pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
-mod inplace;
-#[cfg(windows)]
 mod land;
-pub mod list;
-pub mod object;
-pub mod pipeline;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod list;
 #[cfg(windows)]
-mod picked;
+mod memory;
+pub mod object;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod pipeline;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
 mod primitive;
-pub mod query;
-pub mod queue;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub mod replay;
+mod query;
+mod queue;
 #[cfg(windows)]
 mod residency;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -73,46 +68,25 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
-mod memory;
-#[cfg(windows)]
 mod shadow;
-#[cfg(windows)]
-mod tiles;
-pub mod signature;
+mod signature;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
 #[cfg(windows)]
-mod tdr;
+mod texback;
 #[cfg(windows)]
 mod texture;
-pub mod timeline;
-#[cfg(windows)]
-pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
-mod watch;
+mod views;
 #[cfg(windows)]
-mod texback;
+mod watch;
 
 #[cfg(windows)]
 pub use host::on_failure;
-
-/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
-/// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
-}
-
-/// What the frame is at (`copystat::phase`), for the sampling profiler.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn frame_phase() -> u32 {
-    copystat::phase()
-}
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use views::{title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_placeholder, title_memory_reading,

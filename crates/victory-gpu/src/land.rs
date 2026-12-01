@@ -24,7 +24,7 @@
 //!
 //! With `VICTORY_LAND_BESIDE` (on by default) title memory that is a view of
 //! the title's physical pages is written through a view of our own of the
-//! same pages ([`crate::inplace::beside`]). The guards (`crate::watch`) are
+//! same pages ([`crate::views::beside`]). The guards (`crate::watch`) are
 //! read-only title views: they stay as they are, no protection changes, and
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
@@ -276,10 +276,8 @@ impl Pool {
                 if i >= count {
                     break;
                 }
-                let working = crate::timeline::span("a landing's job");
                 // SAFETY: counted in `running`, so `each` has not returned.
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-                working.end();
                 if ran.is_err() {
                     panicked = true;
                     self.next.store(count, Ordering::Relaxed);
@@ -302,7 +300,6 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
-        let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
@@ -591,6 +588,7 @@ pub(crate) unsafe fn piece(
 ///
 /// # Safety
 /// [`piece`]'s.
+#[allow(clippy::too_many_arguments)]
 unsafe fn piece_at(
     title: usize,
     now: *const u8,
@@ -609,7 +607,7 @@ unsafe fn piece_at(
     // a change is under way, what the record of the views says now does
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let beside = if reading.is_some() || beside && anytime() { crate::views::beside(title, end) } else { None };
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
