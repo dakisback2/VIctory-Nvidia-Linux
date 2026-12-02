@@ -278,6 +278,12 @@ const BLAS_POOL_MAX_ITEM: u64 = 16 << 20;
 const BLAS_POOL_MIN_ITEM: u64 = 64 << 10;
 /// Maximum idle VRAM retained in [`BLAS_POOL`] when VRAM is not pressured.
 const BLAS_POOL_MAX_BYTES: u64 = 128 << 20;
+/// Minimum submission lag before a dropped BLAS buffer may be overwritten or
+/// released from [`BLAS_POOL`]. Titles like GTA 6 submit ~40 flights/frame and
+/// live TLASes embed raw host BLAS GPU VAs without holding `Arc<HostAs>`, so
+/// waiting at least ~3 frames of submissions prevents overwriting or freeing a
+/// BLAS still referenced by a live TLAS before its next rebuild.
+const BLAS_POOL_REUSE_LAG: u64 = 128;
 
 fn blas_alloc_size(need: u64) -> u64 {
     if need <= BLAS_POOL_MAX_ITEM {
@@ -383,9 +389,10 @@ impl Drop for HostAs {
         BVH_BYTES.fetch_sub(self.size, Ordering::Relaxed);
         if self.kind == AsKind::Blas && blas_poolable(self.size) {
             let (started, _) = crate::host::submissions();
+            let lag = crate::host::bury_lag().max(BLAS_POOL_REUSE_LAG);
             let ready_sub = started
                 .saturating_add(crate::queue::queued())
-                .saturating_add(crate::host::bury_lag());
+                .saturating_add(lag);
             let entry = PooledBlas {
                 ready_sub,
                 size: self.size,
@@ -1445,7 +1452,7 @@ impl HwRtManager {
     /// 1. Harvests any completed GPU BLAS liveness sample.
     /// 2. Evicts idle/excess dynamic `decoded_ibs` UPLOAD buffers and caps `validated_ibs`.
     /// 3. Evicts BLASes whose console memory is no longer mapped (`shown_bytes == None` & `!title_readable`).
-    /// 4. Under VRAM pressure (or past 1.5 GiB BVH), LRU-evicts BLASes not observed in any TLAS for >= 45 s.
+    /// 4. Under heavy VRAM pressure (>= 85%) or past 1.5 GiB BVH, LRU-evicts BLASes not observed in any TLAS for >= 5 min (when all live TLASes are actively rebuilt).
     pub(super) fn let_go_idle(&self) {
         self.harvest_used_sample();
         let now_ms = crate::host::coarse_ms();
@@ -1571,35 +1578,49 @@ impl HwRtManager {
             EVICT_KINDS[1].fetch_add(unmapped_n, Ordering::Relaxed);
         }
 
-        // 4. Trim idle pooled BLAS buffers under VRAM pressure, and once enough
-        //    coprime TLAS liveness samples cover all active TLASes, LRU-evict
-        //    cold BLASes not observed in any TLAS for >= 60 s.
+        // 4. Trim idle pooled BLAS buffers under heavy VRAM pressure (>= 85%),
+        //    and only LRU-evict mapped BLASes that exceed generous headroom
+        //    (1 GiB pressured / 1.5 GiB normal) AND have not been observed in
+        //    any TLAS for >= 5 minutes while every live TLAS is actively
+        //    rebuilt within that window (preventing dangling BLAS GPU VAs
+        //    inside long-lived TLASes and `remap_missed` RT dropouts).
         let pressured = crate::host::host()
             .and_then(|h| h.video_memory())
             .is_some_and(|[budget, used, ..]| {
-                budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 78
+                budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85
             });
         if pressured {
             let finished = crate::host::submissions().1;
             let trimmed = BLAS_POOL
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .trim_ready(finished, 16 << 20);
-            drop(trimmed);
+                .trim_ready(finished, 32 << 20);
+            if !trimmed.is_empty() {
+                crate::host::retire_resources(trimmed);
+            }
         }
         if LIVENESS_SAMPLES.load(Ordering::Relaxed) < 16 {
             return;
         }
-        let target_bvh: u64 = if pressured { 256 << 20 } else { 512 << 20 };
+        let target_bvh: u64 = if pressured { 1024 << 20 } else { 1536 << 20 };
         let cur_bvh = BVH_BYTES.load(Ordering::Relaxed);
         if cur_bvh <= target_bvh {
             return;
         }
-        const BLAS_IDLE_MS: u64 = 60_000;
+        const BLAS_IDLE_MS: u64 = 300_000;
         let mut to_reclaim = cur_bvh - target_bvh;
         let mut lru_evicted: Vec<Arc<HostAs>> = Vec::new();
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+            let oldest_tlas_age = map
+                .values()
+                .filter(|e| e.kind == AsKind::Tlas)
+                .map(|e| now_ms.saturating_sub(e.last_used_ms.load(Ordering::Relaxed)))
+                .max()
+                .unwrap_or(0);
+            if oldest_tlas_age >= BLAS_IDLE_MS {
+                return;
+            }
             let mut cold: Vec<(u64, u64, u64)> = map
                 .iter()
                 .filter_map(|(&va, e)| {

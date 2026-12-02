@@ -1770,9 +1770,10 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
                 list.Close()?;
+                // NORMAL priority avoids hardware GR/DXR context-switch preemption timeouts (Xid 109).
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
                     ..Default::default()
                 })?;
                 Ok(((allocator, list), queue))

@@ -332,9 +332,10 @@ fn flush_aside(device: &ID3D12Device, aside: &mut Option<Aside>) -> windows::cor
             };
             let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            // NORMAL priority avoids hardware GR/DXR context-switch preemption timeouts (Xid 109).
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
                 ..Default::default()
             })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
@@ -364,10 +365,10 @@ fn flush_aside(device: &ID3D12Device, aside: &mut Option<Aside>) -> windows::cor
 }
 
 /// New memory of the card is mapped into its address space when this
-/// returns: a copy of a few bytes is sent to a high-priority Copy queue of
-/// ours after the memory was made, which the system starts only when all
-/// mappings asked for so far are done, and waited for. (`MakeResident` came
-/// back before that: run n11 was lost as n08 was with it alone.) Concurrent
+/// returns: a copy of a few bytes is sent to a Copy queue of ours after
+/// the memory was made, which the system starts only when all mappings
+/// asked for so far are done, and waited for. (`MakeResident` came back
+/// before that: run n11 was lost as n08 was with it alone.) Concurrent
 /// callers arriving while a flush is in progress coalesce into a single
 /// follow-up flush (strictly starting after every coalesced caller created
 /// its resource), eliminating multi-thread Copy-queue convoys.

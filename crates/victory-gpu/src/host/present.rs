@@ -1410,7 +1410,7 @@ impl Host {
     }
 }
 
-/// Private high-priority Copy-queue DMA puller for Stage C (`VICTORY_LAZY_LAND=1`)
+/// Private Copy-queue DMA puller for Stage C (`VICTORY_LAZY_LAND=1`)
 /// single-64 KiB on-demand GPU-to-CPU reads. Owns its own queue, allocator, list,
 /// fence, event, and persistently mapped 64 KiB `READBACK` buffer behind a leaf
 /// mutex so VEH demand faults never touch `host.submitted`, `CARD_WORK`,
@@ -1434,12 +1434,13 @@ impl DemandPuller {
     const MAX_BYTES: usize = 64 << 10;
 
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
-        // SAFETY: plain creation of a private HIGH-priority Copy queue,
+        // SAFETY: plain creation of a private NORMAL-priority Copy queue,
         // allocator, list, fence, event, and 64 KiB READBACK buffer.
+        // NORMAL priority avoids hardware GR/DXR context-switch preemption timeouts (Xid 109).
         unsafe {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
                 ..Default::default()
             })?;
             let allocator: ID3D12CommandAllocator =
