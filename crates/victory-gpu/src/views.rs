@@ -24,6 +24,19 @@ pub(crate) struct WholeView {
     base: usize,
 }
 
+/// Shared handle to a whole-section view mapped by [`title_memory_section_window`]
+/// (reused by [`beside`] so HLE DirectStorage and GPU landings never map the
+/// same multi-GiB section twice).
+#[derive(Clone)]
+pub struct SectionWindow(Arc<WholeView>);
+
+impl SectionWindow {
+    /// Base virtual address of the mapped whole-section view.
+    pub fn base(&self) -> usize {
+        self.0.base
+    }
+}
+
 impl Drop for WholeView {
     fn drop(&mut self) {
         if self.base != 0 {
@@ -128,40 +141,33 @@ pub fn title_memory_section_gone(section: usize) {
     drop(whole);
 }
 
-/// The runtime mapped `[at, at + len)` as a view of `section` from
-/// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
-pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    {
-        let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
+fn insert_view(v: &mut Views, at: usize, len: usize, section: usize, offset: u64) -> bool {
+    v.views.insert(at, (len, section, offset));
+    let mut aliased = false;
+    for k in 0..len.div_ceil(K64) {
+        let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
+        shown.push(at + k * K64);
+        if shown.len() >= 2 {
+            aliased = true;
+            if shown.len() == 2 {
+                v.pages_twice += 1;
+            }
         }
-        PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
-        VIEWS_COUNT.store(v.views.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    // This view is writable from now on: a guard over the same bytes at
-    // another view must look at them again, and the pages are noted written
-    // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    aliased
 }
 
-/// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
-/// the views that touch it are forgotten (the runtime tells again those it
-/// maps anew).
-pub(crate) fn views_gone(at: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let mut v = views_mut();
-    if v.views.is_empty() {
+fn remove_views_in(v: &mut Views, at: usize, len: usize) {
+    if len == 0 || v.views.is_empty() {
         return;
     }
     let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+    let first = v
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > at)
+        .map(|(base, _)| *base);
     let tail_start = at.saturating_add(1);
     let mut gone: Vec<usize> = first.into_iter().collect();
     if tail_start < end {
@@ -184,6 +190,78 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
+    }
+}
+
+/// The runtime mapped `[at, at + len)` as a view of `section` from
+/// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
+pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let aliased = {
+        let mut v = views_mut();
+        let aliased = insert_view(&mut v, at, len, section, offset);
+        PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
+        VIEWS_COUNT.store(v.views.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        aliased
+    };
+    // This view is writable from now on: if another view shows any of the same
+    // physical bytes, guards over those other views must open and re-check.
+    if aliased {
+        crate::watch::views_mapped(section, offset, len);
+    }
+}
+
+/// Replaces any views overlapping `entries` `(at, len, section, offset)` and
+/// inserts all new entries under a single `VIEWS` write lock, returning only
+/// those `(section, offset, len)` entries that share physical pages with
+/// another view (`shown.len() >= 2`).
+pub(crate) fn replace_views(entries: &[(usize, usize, usize, u64)]) -> Vec<(usize, u64, usize)> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut aliased = Vec::new();
+    let mut v = views_mut();
+    for &(at, len, section, offset) in entries {
+        if len == 0 {
+            continue;
+        }
+        remove_views_in(&mut v, at, len);
+        if insert_view(&mut v, at, len, section, offset) {
+            aliased.push((section, offset, len));
+        }
+    }
+    PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
+    VIEWS_COUNT.store(v.views.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    aliased
+}
+
+/// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
+/// the views that touch it are forgotten (the runtime tells again those it
+/// maps anew).
+pub(crate) fn views_gone(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut v = views_mut();
+    if v.views.is_empty() {
+        return;
+    }
+    remove_views_in(&mut v, at, len);
+    PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
+    VIEWS_COUNT.store(v.views.len() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Batched [`views_gone`] across multiple `(at, len)` ranges under one `VIEWS`
+/// write lock.
+pub(crate) fn views_gone_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut v = views_mut();
+    if v.views.is_empty() {
+        return;
+    }
+    for &(at, len) in ranges {
+        remove_views_in(&mut v, at, len);
     }
     PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
     VIEWS_COUNT.store(v.views.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -361,6 +439,36 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
     if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
 }
 
+fn ensure_whole_view(v: &mut Views, section: usize) -> Option<Arc<WholeView>> {
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return Some(w.1.clone());
+    }
+    let &(_, bytes) = v.sections.iter().find(|s| s.0 == section)?;
+    // SAFETY: the whole of a section the runtime made and still holds.
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if base == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    }
+    let whole = Arc::new(WholeView { base });
+    v.whole.push((section, whole.clone()));
+    Some(whole)
+}
+
+/// Returns (mapping lazily on first use) a refcounted whole-section view of
+/// `section`, shared with [`beside`] so HLE DirectStorage and GPU landings
+/// reuse a single VA mapping per physical-page section.
+pub fn title_memory_section_window(section: usize) -> Option<SectionWindow> {
+    {
+        let v = views();
+        if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+            return (w.1.base != 0).then(|| SectionWindow(w.1.clone()));
+        }
+    }
+    let mut v = views_mut();
+    let whole = ensure_whole_view(&mut v, section)?;
+    (whole.base != 0).then_some(SectionWindow(whole))
+}
+
 /// Another address of the title memory `[at, at + len)`, if it is a view of
 /// the title's pages, all of it one run of a section: in a view of ours of
 /// the whole section, which is never guarded (`crate::watch`) nor changed.
@@ -384,21 +492,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<(usize, Arc<WholeView>)> {
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
         return None;
     };
-    let whole = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1.clone(),
-        None => {
-            let &(_, bytes) = v.sections.iter().find(|s| s.0 == section)?;
-            // SAFETY: the whole of a section the runtime made; a view the
-            // title sees is of it, so its handle is open.
-            let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
-            if base == 0 {
-                tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
-            }
-            let whole = Arc::new(WholeView { base });
-            v.whole.push((section, whole.clone()));
-            whole
-        }
-    };
+    let whole = ensure_whole_view(&mut v, section)?;
     (whole.base != 0).then(|| (whole.base + offset as usize, whole))
 }
 

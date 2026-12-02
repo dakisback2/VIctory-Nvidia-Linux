@@ -88,10 +88,13 @@ mod watch;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
-pub use views::{title_memory_section, title_memory_section_gone, title_memory_view};
+pub use views::{
+    SectionWindow, title_memory_section, title_memory_section_gone, title_memory_section_window,
+    title_memory_view,
+};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_placeholder, title_memory_reading,
-    title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    title_memory_remapped, title_memory_remapped_views, title_memory_remapping, title_memory_splitting,
+    title_memory_unmapping, title_memory_unmapping_batch, title_memory_written, writing as kernel_will_write,
 };

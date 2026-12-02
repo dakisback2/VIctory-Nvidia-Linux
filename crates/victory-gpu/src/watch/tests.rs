@@ -953,34 +953,48 @@ use super::*;
         assert!(!landed.since(usize::MAX / 4096, 0, 1));
     }
 
-    /// The set of blocks against another of the same.
+    /// The shard-compact set of blocks against a `BTreeSet` oracle, including
+    /// automatic reclamation of emptied 4 GiB pieces.
     #[test]
     fn blocks_are_a_set() {
-        let (mut set, mut other) = (Blocks::new(), BTreeSet::new());
-        let mut seed = 1u64;
-        let mut next = |n: usize| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 33) as usize % n
-        };
-        for round in 0..40_000usize {
-            // About the ends of pieces and words.
-            let block = [0, 63, Blocks::IN_PIECE, 3 * Blocks::IN_PIECE - 70][next(4)] + next(140);
-            if next(3) == 0 {
-                assert_eq!(set.remove(block), other.remove(&block));
-            } else {
-                assert_eq!(set.insert(block), other.insert(block));
+        for shard in [0usize, 7, 63] {
+            let (mut set, mut other) = (Blocks::new_for_shard(shard), BTreeSet::new());
+            let mut seed = 1u64 ^ (shard as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            };
+            for round in 0..15_000usize {
+                // Blocks belonging to `shard` around piece and slot boundaries.
+                let piece = [0usize, 1, 3][next(3)];
+                let slot = [0usize, 1, 15][next(3)];
+                let bit = next(64);
+                let block = (piece << 16) | (slot << 12) | (shard << 6) | bit;
+                if next(3) == 0 {
+                    assert_eq!(set.remove(block), other.remove(&block));
+                } else {
+                    assert_eq!(set.insert(block), other.insert(block));
+                }
+                assert_eq!(set.contains(block), other.contains(&block));
+                if round.is_multiple_of(64) {
+                    let a = [0, 63, Blocks::IN_PIECE, 3 * Blocks::IN_PIECE - 70][next(4)] + next(140);
+                    let b = a + [next(10), next(300), 2 * Blocks::IN_PIECE + next(100)][next(3)];
+                    assert!(set.range(a..b).eq(other.range(a..b).copied()), "{a}..{b}");
+                    assert!(set.range(a..).eq(other.range(a..).copied()) && set.range(..).eq(other.iter().copied()));
+                    assert!(set.range(a..=b).eq(other.range(a..=b).copied()));
+                    assert_eq!(set.len(), other.len());
+                }
             }
-            assert_eq!(set.contains(block), other.contains(&block));
-            if round.is_multiple_of(64) {
-                let a = [0, 63, Blocks::IN_PIECE, 3 * Blocks::IN_PIECE - 70][next(4)] + next(140);
-                let b = a + [next(10), next(300), 2 * Blocks::IN_PIECE + next(100)][next(3)];
-                assert!(set.range(a..b).eq(other.range(a..b).copied()), "{a}..{b}");
-                assert!(set.range(a..).eq(other.range(a..).copied()) && set.range(..).eq(other.iter().copied()));
-                assert!(set.range(a..=b).eq(other.range(a..=b).copied()));
-                assert_eq!(set.len(), other.len());
-            }
+            assert_eq!(set.range(5..usize::MAX).next(), other.range(5..).next().copied());
+            // `insert_all` and `remove_all` across wide ranges touch only `shard`'s stripes
+            // and reclaim emptied pieces completely.
+            let stripe = (2 << 16) | (5 << 12) | (shard << 6);
+            set.insert_all(stripe..stripe + 64);
+            assert!(set.all(stripe, stripe + 64));
+            set.remove_all(0..usize::MAX);
+            assert_eq!(set.len(), 0);
+            assert_eq!(set.piece_count(), 0, "emptied pieces must be reclaimed");
         }
-        assert_eq!(set.range(5..usize::MAX).next(), other.range(5..).next().copied());
     }
 
     /// What is known of a block by its bit is so at every view of its page:
@@ -1834,5 +1848,59 @@ mod many_askers_tests {
         super::title_memory_unmapping(at, size);
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// `crosses_reservation` must detect interior reservations/gaps wholly
+    /// inside `[a_first, b_last)`, not only endpoint straddling.
+    #[test]
+    fn crosses_reservation_detects_interior_gaps() {
+        use super::bits::crosses_reservation;
+        let bounds = [(10, 20), (30, 40), (60, 70)];
+        // Wholly inside one reservation: does not cross.
+        assert!(!crosses_reservation(&bounds, 10, 20));
+        assert!(!crosses_reservation(&bounds, 12, 18));
+        // Wholly outside any known reservation: does not cross.
+        assert!(!crosses_reservation(&bounds, 0, 10));
+        assert!(!crosses_reservation(&bounds, 20, 30));
+        assert!(!crosses_reservation(&bounds, 70, 90));
+        // Endpoint straddling: crosses.
+        assert!(crosses_reservation(&bounds, 5, 15));
+        assert!(crosses_reservation(&bounds, 15, 25));
+        assert!(crosses_reservation(&bounds, 15, 35));
+        // Interior reservation strictly inside `[a_first, b_last)`: MUST cross!
+        assert!(crosses_reservation(&bounds, 25, 45));
+        assert!(crosses_reservation(&bounds, 5, 50));
+    }
+
+    /// `title_memory_freed` prunes `JOURNAL.written` and `JOURNAL.parts`, and
+    /// `track()` heals stale `NON_WATCHED` bits if a VA is reused as
+    /// `MEM_WRITE_WATCH`.
+    #[test]
+    fn journal_pruned_on_free_and_non_watched_self_heals() {
+        use super::{NON_WATCHED, PAGE, journal, title_memory_freed, track};
+        use windows_sys::Win32::System::Memory::*;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let size = 2 * PAGE;
+        // SAFETY: fresh write-watched allocation.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!p.is_null());
+        let at = p as usize;
+        let first = at / PAGE;
+        let last = first + 2;
+        // Poison `NON_WATCHED` as if an earlier non-watched allocation lived here.
+        NON_WATCHED.set_range(first, last);
+        // `track()` must clear the stale `NON_WATCHED` bit and track writes.
+        let tracked = track(at, size, true).expect("track must heal stale NON_WATCHED");
+        // SAFETY: committed allocation.
+        unsafe { (at as *mut u8).write_volatile(0x42) };
+        let dirty = tracked.take(at, at + size);
+        assert!(!dirty.is_empty());
+        assert!(journal().written.contains_key(&first));
+        // Freeing must prune `JOURNAL.written` and `JOURNAL.parts`.
+        title_memory_freed(at, size);
+        assert!(!journal().written.contains_key(&first));
+        assert!(!journal().parts.contains_key(&first));
+        // SAFETY: our allocation.
+        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
     }
 }

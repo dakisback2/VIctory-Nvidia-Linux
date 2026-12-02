@@ -233,27 +233,24 @@ pub(super) fn clear_reservations(first: usize, last: usize) {
     }
 }
 
-/// Whether `[a_first, b_last)` crosses a cached reservation boundary.
+/// Whether `[a_first, b_last)` crosses a cached reservation boundary (including
+/// an interior reservation or gap wholly inside `[a_first, b_last)`).
 pub(super) fn crosses_reservation(bounds: &[(usize, usize)], a_first: usize, b_last: usize) -> bool {
     if bounds.is_empty() || a_first >= b_last {
         return false;
     }
-    let idx = bounds.partition_point(|&(_, end)| end <= a_first);
-    if let Some(&(lo, hi)) = bounds.get(idx)
-        && a_first >= lo
-        && b_last > hi
-    {
-        return true;
+    // `bounds` is sorted and disjoint `(lo, hi)` with `lo < hi`.
+    // Find the first interval with `hi > a_first`.
+    let idx = bounds.partition_point(|&(_, hi)| hi <= a_first);
+    let Some(&(lo, hi)) = bounds.get(idx) else {
+        return false;
+    };
+    // No interval overlaps `[a_first, b_last)`.
+    if lo >= b_last {
+        return false;
     }
-    let last_page = b_last - 1;
-    let idx2 = bounds.partition_point(|&(_, end)| end <= last_page);
-    if let Some(&(lo, _)) = bounds.get(idx2)
-        && last_page >= lo
-        && a_first < lo
-    {
-        return true;
-    }
-    false
+    // Overlaps `[a_first, b_last)`: crosses a boundary unless it wholly contains it.
+    lo > a_first || hi < b_last
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
@@ -489,26 +486,48 @@ pub(super) fn guard_lock_timed(shard: usize) -> std::sync::MutexGuard<'static, G
     g
 }
 
-/// A set of blocks, a bit each: a fault, or a look at a range of thousands of
-/// blocks, is a few words of it and no walk through a tree of every guarded
-/// block there is.
-pub(super) struct Blocks(pub(super) BTreeMap<usize, Box<[u64; Blocks::WORDS]>>);
+/// A shard-compact set of blocks, one bit per 64 KiB block belonging to
+/// `self.shard`: because each 64-block stripe (`STRIPE_SHIFT = 6`) is owned by
+/// a single guard shard (`GUARD_SHARDS = 64`), only 16 of the 1,024 words in
+/// each 4 GiB piece belong to a given shard (128 B inline vs 8 KiB boxed =
+/// 64× memory reduction, with empty pieces reclaimed automatically).
+pub(super) struct Blocks {
+    shard: usize,
+    pieces: BTreeMap<usize, [u64; Blocks::SHARD_WORDS]>,
+}
+
+const _: () = assert!(
+    (1 << STRIPE_SHIFT) == 64
+        && GUARD_SHARDS == 64
+        && Blocks::WORDS == GUARD_SHARDS * Blocks::SHARD_WORDS
+);
 
 impl Blocks {
-    /// The words of 4 GiB.
+    /// Total 64-block words across all shards in 4 GiB.
     pub(super) const WORDS: usize = 1 << 10;
+    #[cfg(test)]
     pub(super) const IN_PIECE: usize = Blocks::WORDS * 64;
+    /// Words owned by a single shard in each 4 GiB piece (`1024 / 64 = 16`).
+    const SHARD_WORDS: usize = Blocks::WORDS / GUARD_SHARDS;
 
-    pub(super) const fn new() -> Blocks {
-        Blocks(BTreeMap::new())
+    pub(super) const fn new_for_shard(shard: usize) -> Blocks {
+        Blocks {
+            shard,
+            pieces: BTreeMap::new(),
+        }
     }
 
     pub(super) fn word(&self, word: usize) -> u64 {
-        self.0.get(&(word / Blocks::WORDS)).map_or(0, |piece| piece[word % Blocks::WORDS])
+        if (word & (GUARD_SHARDS - 1)) != self.shard {
+            return 0;
+        }
+        self.pieces
+            .get(&(word >> 10))
+            .map_or(0, |piece| piece[(word >> 6) & 15])
     }
 
     pub(super) fn contains(&self, block: usize) -> bool {
-        self.word(block / 64) >> (block % 64) & 1 != 0
+        (self.word(block >> 6) >> (block & 63)) & 1 != 0
     }
 
     /// Word-at-a-time check that every block in `[first, last)` is present.
@@ -527,87 +546,147 @@ impl Blocks {
 
     /// Whether it was not there.
     pub(super) fn insert(&mut self, block: usize) -> bool {
-        let piece = self.0.entry(block / Blocks::IN_PIECE).or_insert_with(|| Box::new([0; Blocks::WORDS]));
-        let word = &mut piece[block % Blocks::IN_PIECE / 64];
+        debug_assert_eq!(guard_shard(block), self.shard);
+        let piece = self
+            .pieces
+            .entry(block >> 16)
+            .or_insert([0; Blocks::SHARD_WORDS]);
+        let word = &mut piece[(block >> 12) & 15];
         let was = *word;
-        *word |= 1 << (block % 64);
+        *word |= 1u64 << (block & 63);
         was != *word
     }
 
     /// Whether it was there.
     pub(super) fn remove(&mut self, block: usize) -> bool {
-        let Some(piece) = self.0.get_mut(&(block / Blocks::IN_PIECE)) else {
+        if guard_shard(block) != self.shard {
+            return false;
+        }
+        let piece_idx = block >> 16;
+        let Some(piece) = self.pieces.get_mut(&piece_idx) else {
             return false;
         };
-        let word = &mut piece[block % Blocks::IN_PIECE / 64];
+        let word = &mut piece[(block >> 12) & 15];
         let was = *word;
-        *word &= !(1 << (block % 64));
-        was != *word
+        *word &= !(1u64 << (block & 63));
+        if was == *word {
+            return false;
+        }
+        if *piece == [0; Blocks::SHARD_WORDS] {
+            self.pieces.remove(&piece_idx);
+        }
+        true
     }
 
     pub(super) fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        let (mut block, last) = (blocks.start, blocks.end);
-        while block < last {
-            let piece_idx = block / Blocks::IN_PIECE;
-            let piece_end = ((piece_idx + 1) * Blocks::IN_PIECE).min(last);
-            let piece = self.0.entry(piece_idx).or_insert_with(|| Box::new([0; Blocks::WORDS]));
-            while block < piece_end {
-                let word = (block % Blocks::IN_PIECE) / 64;
-                let until = ((block / 64 + 1) * 64).min(piece_end);
-                let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
-                piece[word] |= mask;
-                block = until;
+        let (first, last) = (blocks.start, blocks.end);
+        if first >= last {
+            return;
+        }
+        let first_word = first >> 6;
+        let last_word = last.div_ceil(64);
+        let base = first_word & !(GUARD_SHARDS - 1);
+        let mut word = if (first_word & (GUARD_SHARDS - 1)) <= self.shard {
+            base + self.shard
+        } else {
+            match base.checked_add(GUARD_SHARDS + self.shard) {
+                Some(w) => w,
+                None => return,
+            }
+        };
+        while word < last_word {
+            let stripe_base = word << 6;
+            let mask = in_word(stripe_base, first, last);
+            if mask != 0 {
+                let piece = self
+                    .pieces
+                    .entry(word >> 10)
+                    .or_insert([0; Blocks::SHARD_WORDS]);
+                piece[(word >> 6) & 15] |= mask;
+            }
+            match word.checked_add(GUARD_SHARDS) {
+                Some(next) => word = next,
+                None => break,
             }
         }
     }
 
     pub(super) fn remove_all(&mut self, blocks: std::ops::Range<usize>) {
-        let (mut block, last) = (blocks.start, blocks.end);
-        while block < last {
-            let piece_idx = block / Blocks::IN_PIECE;
-            let piece_end = ((piece_idx + 1) * Blocks::IN_PIECE).min(last);
-            if let Some(piece) = self.0.get_mut(&piece_idx) {
-                while block < piece_end {
-                    let word = (block % Blocks::IN_PIECE) / 64;
-                    let until = ((block / 64 + 1) * 64).min(piece_end);
-                    let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
-                    piece[word] &= !mask;
-                    block = until;
+        let (first, last) = (blocks.start, blocks.end);
+        if first >= last || self.pieces.is_empty() {
+            return;
+        }
+        let first_piece = first >> 16;
+        let last_piece = (last - 1) >> 16;
+        let mut empty: Vec<usize> = Vec::new();
+        for (&piece_idx, words) in self.pieces.range_mut(first_piece..=last_piece) {
+            let mut non_zero = false;
+            for (slot, word) in words.iter_mut().enumerate() {
+                if *word != 0 {
+                    let stripe_base = (piece_idx << 16) | (slot << 12) | (self.shard << 6);
+                    let mask = in_word(stripe_base, first, last);
+                    if mask != 0 {
+                        *word &= !mask;
+                    }
+                    if *word != 0 {
+                        non_zero = true;
+                    }
                 }
-            } else {
-                block = piece_end;
             }
+            if !non_zero {
+                empty.push(piece_idx);
+            }
+        }
+        for piece_idx in empty {
+            self.pieces.remove(&piece_idx);
         }
     }
 
-    /// Those of `range`, in order.
+    /// Those of `range`, in ascending block order.
     pub(super) fn range(&self, range: impl RangeBounds<usize>) -> impl Iterator<Item = usize> + '_ {
         let first = match range.start_bound() {
             Bound::Included(&first) => first,
             Bound::Excluded(&before) => before.saturating_add(1),
             Bound::Unbounded => 0,
         };
-        // (Exclusive. No block's number is near the top.)
         let last = match range.end_bound() {
             Bound::Included(&last) => last.saturating_add(1),
             Bound::Excluded(&last) => last,
             Bound::Unbounded => usize::MAX,
         }
         .max(first);
-        self.0.range(first / Blocks::IN_PIECE..=last / Blocks::IN_PIECE).flat_map(move |(&piece, words)| {
-            let base = piece * Blocks::IN_PIECE;
-            let from = first.max(base) - base;
-            let to = last.min(base + Blocks::IN_PIECE).saturating_sub(base);
-            let words = if from < to { &words[from / 64..to.div_ceil(64)] } else { &[][..] };
-            words.iter().enumerate().flat_map(move |(k, &bits)| {
-                let at = (from / 64 + k) * 64;
-                BitsOf(bits & in_word(at, from, to)).map(move |bit| base + at + bit)
+        let shard = self.shard;
+        let first_piece = first >> 16;
+        let last_piece = last.saturating_sub(1) >> 16;
+        let iter = if first < last {
+            Some(self.pieces.range(first_piece..=last_piece))
+        } else {
+            None
+        };
+        iter.into_iter().flatten().flat_map(move |(&piece_idx, words)| {
+            words.iter().enumerate().flat_map(move |(slot, &bits)| {
+                let stripe_base = (piece_idx << 16) | (slot << 12) | (shard << 6);
+                let masked = if bits == 0 {
+                    0
+                } else {
+                    bits & in_word(stripe_base, first, last)
+                };
+                BitsOf(masked).map(move |bit| stripe_base + bit)
             })
         })
     }
 
     pub(super) fn len(&self) -> usize {
-        self.0.values().flat_map(|piece| piece.iter()).map(|word| word.count_ones() as usize).sum()
+        self.pieces
+            .values()
+            .flat_map(|piece| piece.iter())
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn piece_count(&self) -> usize {
+        self.pieces.len()
     }
 }
 
@@ -709,17 +788,17 @@ pub(super) struct Guards {
 }
 
 impl Guards {
-    pub(super) const fn new() -> Guards {
+    pub(super) const fn new(shard: usize) -> Guards {
         Guards {
-            protected: Blocks::new(),
-            clean: Blocks::new(),
-            absent: Blocks::new(),
-            held: Blocks::new(),
-            placeholders: Blocks::new(),
+            protected: Blocks::new_for_shard(shard),
+            clean: Blocks::new_for_shard(shard),
+            absent: Blocks::new_for_shard(shard),
+            held: Blocks::new_for_shard(shard),
+            placeholders: Blocks::new_for_shard(shard),
             foreign: BTreeSet::new(),
             kernel: Vec::new(),
             changing: Vec::new(),
-            aliased: Blocks::new(),
+            aliased: Blocks::new_for_shard(shard),
             opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
         }
     }
@@ -766,7 +845,18 @@ impl Guards {
     }
 }
 
-pub(super) static GUARDS: [Mutex<Guards>; GUARD_SHARDS] = [const { Mutex::new(Guards::new()) }; GUARD_SHARDS];
+macro_rules! guard_shards {
+    ($($i:literal),* $(,)?) => {
+        [$(Mutex::new(Guards::new($i))),*]
+    };
+}
+
+pub(super) static GUARDS: [Mutex<Guards>; GUARD_SHARDS] = guard_shards!(
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+);
 
 #[inline]
 pub(super) fn guard_lock(shard: usize) -> std::sync::MutexGuard<'static, Guards> {

@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -602,6 +601,7 @@ struct Job {
     lane: u64,
     seq: u64,
     request: Request,
+    file: Option<FileRef>,
     #[cfg(feature = "diagnostics")]
     note: Note,
     staging: u64,
@@ -741,7 +741,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -756,6 +756,9 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Release the file COM ref outside `scheduler.lock()` so `CloseHandle`
+        // never runs under the scheduler mutex.
+        drop(job.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -811,21 +814,21 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(
-            seq,
-            Read {
-                request,
-                #[cfg(feature = "diagnostics")]
-                note,
-            },
-        ) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (
+            seq,
+            Read {
+                request,
+                file,
+                #[cfg(feature = "diagnostics")]
+                note,
+            },
+        ) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -837,6 +840,7 @@ impl Lanes {
             lane: id,
             seq,
             request,
+            file,
             #[cfg(feature = "diagnostics")]
             note,
             staging,
@@ -946,11 +950,17 @@ impl Lane {
 /// destination, memory sources need none (as on the console).
 fn staging_bytes(request: &Request) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let source = if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
-    }
+    };
+    let intermediate = if request.options & ZLIB != 0 && request.options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else {
+        0
+    };
+    source.saturating_add(intermediate)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1017,10 +1027,32 @@ enum Command {
     Status(Status),
 }
 
+/// Holds a COM reference on a request's `IDStorageFileX` source while the
+/// request is queued or running so a title calling `file->Release()` right
+/// after `EnqueueRequest` cannot cause a use-after-free on worker threads.
+struct FileRef(*mut Instance<File>);
+
+impl FileRef {
+    fn retain(request: &Request) -> Option<FileRef> {
+        if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>().cast_mut();
+        add_ref_instance(file);
+        Some(FileRef(file))
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
+    file: Option<FileRef>,
     #[cfg(feature = "diagnostics")]
     note: Note,
 }
@@ -1260,12 +1292,14 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    let file = FileRef::retain(&request);
     #[cfg(feature = "diagnostics")]
     let note = Note::enqueued(&request);
     queue(
         this,
         Command::Read(Read {
             request,
+            file,
             #[cfg(feature = "diagnostics")]
             note,
         }),
@@ -1379,6 +1413,48 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Reusable per-worker scratch buffers so compressed and scattered-page
+/// requests do not allocate, zero-fault, and free multi-MiB vectors per read.
+/// Oversized buffers above [`SCRATCH_KEEP`] are released right after use so
+/// outlier reads never pin RSS across all worker threads.
+const SCRATCH_KEEP: usize = 4 << 20;
+
+thread_local! {
+    static SRC_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MID_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_scratch<R>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    len: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    slot.with_borrow_mut(|buf| {
+        buf.resize(len, 0);
+        let out = f(&mut buf[..len]);
+        if buf.capacity() > SCRATCH_KEEP {
+            *buf = Vec::new();
+        }
+        out
+    })
+}
+
+/// Runs `f` on a compressed request's source bytes (borrowed directly from
+/// memory, or read into the worker's reusable `SRC_SCRATCH`).
+fn with_source<R>(request: &Request, f: impl FnOnce(&[u8]) -> Result<R, HRESULT>) -> Result<R, HRESULT> {
+    let size = request.source_size as usize;
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `size` bytes until completion.
+        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return f(bytes);
+    }
+    with_scratch(&SRC_SCRATCH, size, |bytes| {
+        read_into(request, bytes)?;
+        f(bytes)
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1413,22 +1489,30 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
+    if bc != 0 && options & ZLIB != 0 {
+        // Two-stage decode: inflate into `MID_SCRATCH`, then release `SRC_SCRATCH`
+        // before running `into_destination` so peak scratch never holds all 3 buffers.
+        let tables = tables.expect("bc != 0 loaded tables");
+        with_scratch(&MID_SCRATCH, request.intermediate_size as usize, |mid| {
+            let n = with_source(request, |src| inflate(src, mid))
+                .map_err(|hr| fail(hr, "reading or inflating the source"))?;
+            into_destination(request, size, |out| {
+                bcpack::decode(bc, &mid[..n], out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            })
+        })?;
     } else {
-        source
-    };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+        with_source(request, |source| {
+            into_destination(request, size, |out| match tables {
+                Some(tables) => bcpack::decode(bc, source, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            })
+        })
+        .map_err(|hr| fail(hr, "reading or decoding the source"))?;
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1523,20 +1607,6 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
     Tables::parse(&bytes).map_err(|e| e.to_string())
-}
-
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1662,44 +1732,57 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
-    // A page the title has just made, or a view the host refuses for a moment (commit
-    // or address space short while a load maps many at once), can come right a little
-    // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
-    // about 1.5 s in all).
-    static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let retries = *RETRIES.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
-    });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
-    let mut tries = 0;
-    while !written && tries < retries {
-        std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
-        tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
-    }
-    if written {
-        super::xmem::pages_written(pages, offset, n);
-        if tries > 0 {
-            tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
+    with_scratch(&DST_SCRATCH, len, |data| {
+        let n = fill(data)?;
+        // A page the title has just made, or a view the host refuses for a moment (commit
+        // or address space short while a load maps many at once), can come right a little
+        // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
+        // about 1.5 s in all).
+        static RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let retries = *RETRIES.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_RETRIES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(12)
+        });
+        let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+        let mut tries = 0;
+        while !written && tries < retries {
+            std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
+            tries += 1;
+            written = super::xmem::write_physical(pages, offset, &data[..n]);
         }
-        Ok(())
-    } else {
-        let known = super::xmem::pages_known(pages, offset, len);
-        tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
-        // Said aloud: the title never reads a request's result
-        // (it only polls for completion), so a destination left unwritten
-        // is a model or texture that silently holds whatever its pages
-        // held before.
-        tracing::warn!(
-            offset,
-            len,
-            pages = pages.len(),
-            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
-        );
-        Err(E_INVALIDARG)
-    }
+        if written {
+            super::xmem::pages_written(pages, offset, n);
+            if tries > 0 {
+                tracing::info!(
+                    offset,
+                    len,
+                    tries,
+                    "dstorage: a destination's physical pages written after a retry"
+                );
+            }
+            Ok(())
+        } else {
+            let known = super::xmem::pages_known(pages, offset, len);
+            tracing::warn!(
+                known,
+                last_error = std::io::Error::last_os_error().raw_os_error(),
+                "dstorage: retries used up"
+            );
+            // Said aloud: the title never reads a request's result
+            // (it only polls for completion), so a destination left unwritten
+            // is a model or texture that silently holds whatever its pages
+            // held before.
+            tracing::warn!(
+                offset,
+                len,
+                pages = pages.len(),
+                "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
+            );
+            Err(E_INVALIDARG)
+        }
+    })
 }
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.
@@ -2236,6 +2319,7 @@ mod tests {
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read {
             request: r,
+            file: None,
             #[cfg(feature = "diagnostics")]
             note,
         }));
@@ -2567,5 +2651,43 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn enqueued_request_keeps_file_alive_after_title_release() {
+        let plain = pattern(128 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("released.bin");
+        std::fs::write(&path, &plain).unwrap();
+        let mut wide: Vec<u16> = path.to_str().unwrap().encode_utf16().collect();
+        wide.push(0);
+        let mut file_ptr = std::ptr::null_mut();
+        assert_eq!(
+            open_file(&FACTORY_OBJECT, wide.as_ptr(), &FACTORY, &mut file_ptr),
+            S_OK
+        );
+        assert!(!file_ptr.is_null());
+        let file = file_ptr.cast::<Instance<File>>();
+
+        let q = new_queue(0).cast::<Instance<Queue>>();
+        let status = status_array(1).cast::<Instance<StatusArray>>();
+        let mut dst = vec![0u8; plain.len()];
+        let req = request(0, dst.as_mut_ptr().cast(), plain.len(), file_ptr, 0, plain.len());
+        super::enqueue_request(q, &req);
+        super::enqueue_status(q, status, 0);
+        // Title releases its reference BEFORE submit — `FileRef` must keep the
+        // file object alive until the worker completes the read!
+        assert_eq!(release(file), 1, "queued request should hold one ref on File");
+        submit(q);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !is_complete(status, 0) {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for read");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(status_result(status, 0), S_OK);
+        assert_eq!(dst, plain);
+        close(q);
+        release(q);
+        release(status);
     }
 }

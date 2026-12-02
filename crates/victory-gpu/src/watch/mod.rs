@@ -43,8 +43,8 @@ pub(crate) use bits::{light, look_at_holes};
 use bits::*;
 pub use fault::{
     kernel_writing, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing,
+    title_memory_remapped_views, title_memory_remapping, title_memory_splitting,
+    title_memory_unmapping, title_memory_unmapping_batch, title_memory_written, writing,
 };
 pub(crate) use fault::{
     WRITTEN, again_after_change, change_over, changes, install, lost, page_writes,
@@ -133,14 +133,51 @@ pub(crate) struct Tracked {
 /// `views` is true. Other process memory is not tracked.
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     let end = start.checked_add(len)?;
-    if len == 0 || writes(start, end, views).is_none() {
+    if len == 0 {
         return None;
     }
+    // Heal stale `NON_WATCHED` hints if a previously non-watched VA was freed
+    // and reused as `MEM_WRITE_WATCH` without calling `title_memory_freed`.
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if NON_WATCHED.any(first, last) {
+        NON_WATCHED.clear_range(first, last);
+    }
+    writes(start, end, views)?;
     Some(Tracked {
         start,
         end,
         seen: Mutex::default(),
     })
+}
+
+/// Drops stale `JOURNAL` entries for pages in `[first, last)` (in `PAGE`
+/// units). Always clears `parts` (safe fallback: `parts_since` returns
+/// `WHOLE`); also drops `written` when `drop_written` is true (on
+/// `title_memory_freed`). Must be called outside `GUARDS` locks.
+pub(super) fn forget_journal(first: usize, last: usize, drop_written: bool) {
+    if first >= last {
+        return;
+    }
+    let mut j = journal_mut();
+    if j.written.is_empty() && j.parts.is_empty() {
+        return;
+    }
+    if drop_written {
+        let gone: Vec<usize> = j.written.range(first..last).map(|(&p, _)| p).collect();
+        for p in gone {
+            j.written.remove(&p);
+            j.parts.remove(&p);
+        }
+    }
+    if !j.parts.is_empty() {
+        if last - first <= j.parts.len() {
+            for p in first..last {
+                j.parts.remove(&p);
+            }
+        } else {
+            j.parts.retain(|&p, _| !(first..last).contains(&p));
+        }
+    }
 }
 
 struct Journal {
@@ -939,8 +976,23 @@ pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Optio
     let is_light = light();
     let non_watched_hint = guarded && is_light && NON_WATCHED.any(first, last);
     let view_hint = guarded && is_light && VIEW_BLOCKS.any(first, last);
-    let refused = non_watched_hint
-        || (guarded && is_light && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last) || view_hint));
+    let protected_or_placeholder =
+        guarded && is_light && (PROTECTED.any(first, last) || PLACEHOLDERS.any(first, last));
+    // Periodic self-healing probe when only `non_watched_hint` is set: skips
+    // both `GetWriteWatch` and `guard()` on 255/256 hits while preventing
+    // permanent poisoning if an address is reused as `MEM_WRITE_WATCH` without
+    // `title_memory_freed`.
+    static NON_WATCHED_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let probe_non_watched = non_watched_hint
+        && !view_hint
+        && !protected_or_placeholder
+        && NON_WATCHED_PROBES
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(256);
+    if non_watched_hint && !view_hint && !protected_or_placeholder && !probe_non_watched {
+        return None;
+    }
+    let refused = !probe_non_watched && (non_watched_hint || view_hint || protected_or_placeholder);
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => {
             if VIEW_BLOCKS.any(first, last) {
@@ -967,7 +1019,12 @@ pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Optio
                 slow(guarding.elapsed().as_micros() as u64);
             }
             match written {
-                Some(pages) => pages,
+                Some(pages) => {
+                    if non_watched_hint {
+                        NON_WATCHED.clear_range(first, last);
+                    }
+                    pages
+                }
                 None if view_hint => {
                     // Address was reused as ordinary write-watched memory without `title_memory_freed`.
                     VIEW_BLOCKS.clear_range(first, last);

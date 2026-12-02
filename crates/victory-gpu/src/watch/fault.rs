@@ -501,16 +501,79 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let _ = try_open_in_set(&mut set, at, at.saturating_add(len));
 }
 
+/// Batched [`title_memory_remapped`] + [`crate::views::title_memory_view`] for
+/// multiple newly-mapped physical-page views `(at, len, section, offset)`.
+/// Acquires `GUARDS` once and `VIEWS` write lock once across the whole batch
+/// instead of per page, and only scans aliased views when at least one page
+/// actually exists in multiple views.
+pub fn title_memory_remapped_views(entries: &[(usize, usize, usize, u64)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut mask = 0u64;
+    for &(at, len, _, _) in entries {
+        if len == 0 {
+            continue;
+        }
+        crate::hwrt::title_memory_freed(at, len);
+        crate::texback::remapped(at, len);
+        crate::descriptor::host::remapped(at, len);
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+        mask |= shards_in(first, last);
+    }
+    if mask != 0 {
+        let mut set = GuardSet::lock(mask);
+        for &(at, len, _, _) in entries {
+            if len == 0 {
+                continue;
+            }
+            let first = at / BLOCK;
+            let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+            NON_WATCHED.clear_range(first, last);
+            clear_reservations(first, last);
+            set.for_stripes_mut(first, last, |a, b, g| {
+                let absent: Vec<usize> = g.absent.range(a..b).collect();
+                for block in absent {
+                    g.absent.remove(block);
+                    if g.held.remove(block) {
+                        PUBLISHED.clear(block);
+                    }
+                }
+                let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
+                for block in foreign {
+                    g.foreign.remove(&block);
+                }
+                let aliased: Vec<usize> = g.aliased.range(a..b).collect();
+                for block in aliased {
+                    g.aliased.remove(block);
+                }
+            });
+            let _ = try_open_in_set(&mut set, at, at.saturating_add(len));
+        }
+    }
+    let aliased = crate::views::replace_views(entries);
+    for (section, offset, len) in aliased {
+        views_mapped(section, offset, len);
+    }
+}
+
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
 /// nothing of ours any more. Its protection goes with it. Until the change
 /// is done ([`Remapping`]) no refresh guards what is there: one that did
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    let (first, last) = (
+        at / BLOCK,
+        at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS),
+    );
+    if len != 0 {
+        forget_journal(first, last, false);
+    }
     crate::hwrt::title_memory_freed(at, len);
     crate::texback::remapped(at, len);
     let mut set = title_memory_changed(at, len);
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len != 0 {
         VIEW_BLOCKS.clear_range(first, last);
     }
@@ -536,6 +599,77 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     }
 }
 
+/// Batched [`title_memory_unmapping`] for multiple `(at, len)` ranges: acquires
+/// `VIEWS` write lock once and `GUARDS` once across the whole batch.
+pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut mask = 0u64;
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+        forget_journal(first, last, false);
+        crate::hwrt::title_memory_freed(at, len);
+        crate::texback::remapped(at, len);
+        crate::descriptor::host::remapped(at, len);
+        mask |= shards_in(first, last);
+    }
+    crate::views::views_gone_batch(ranges);
+    if mask == 0 {
+        return;
+    }
+    let mut set = GuardSet::lock(mask);
+    let (in_changing, mut touched_mask) = CHANGING.get();
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+        NON_WATCHED.clear_range(first, last);
+        VIEW_BLOCKS.clear_range(first, last);
+        clear_reservations(first, last);
+        set.for_stripes_mut(first, last, |a, b, g| {
+            let absent: Vec<usize> = g.absent.range(a..b).collect();
+            for block in absent {
+                g.absent.remove(block);
+                if g.held.remove(block) {
+                    PUBLISHED.clear(block);
+                }
+            }
+            let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
+            for block in foreign {
+                g.foreign.remove(&block);
+            }
+            let aliased: Vec<usize> = g.aliased.range(a..b).collect();
+            for block in aliased {
+                g.aliased.remove(block);
+            }
+            if in_changing {
+                touched_mask |= 1u64 << guard_shard(a);
+                match g.changing.last_mut() {
+                    Some(before) if before.1 == a => before.1 = b,
+                    _ => g.changing.push((a, b)),
+                }
+            }
+            let blocks: Vec<usize> = g.protected.range(a..b).collect();
+            for block in blocks {
+                g.protected.remove(block);
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+            }
+        });
+    }
+    if in_changing {
+        CHANGING.set((true, touched_mask));
+    }
+}
+
 /// The title is about to free or decommit memory of its own,
 /// `[at, at + len)`, or with no length the whole allocation at `at`: what
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
@@ -543,11 +677,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     let first = at / BLOCK;
     if len != 0 {
+        let end = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+        forget_journal(first, end, true);
         crate::hwrt::title_memory_freed(at, len);
         crate::texback::remapped(at, len);
         crate::descriptor::host::remapped(at, len);
         crate::views::views_gone(at, len);
-        let end = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
         VIEW_BLOCKS.clear_range(first, end);
         NON_WATCHED.clear_range(first, end);
         clear_reservations(first, end);
@@ -598,6 +733,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let alloc_end = allocation_end(at, at);
     if alloc_end > at {
         let actual_len = alloc_end - at;
+        let end = alloc_end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+        forget_journal(first, end, true);
         crate::hwrt::title_memory_freed(at, actual_len);
         crate::texback::remapped(at, actual_len);
         crate::descriptor::host::remapped(at, actual_len);
