@@ -2,6 +2,86 @@
 
 use super::*;
 
+const SYNC_AS_READ: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+        | D3D12_BARRIER_SYNC_RAYTRACING.0
+        | D3D12_BARRIER_SYNC_ALL_SHADING.0,
+);
+const ACCESS_AS_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+);
+
+/// Builds a whole-buffer Enhanced Barrier descriptor borrowing `res` inside
+/// `ManuallyDrop`.
+///
+/// # Safety
+/// `res` must remain alive until the enclosing `ID3D12GraphicsCommandList7::Barrier`
+/// call returns.
+#[inline]
+unsafe fn buf_barrier(
+    res: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) -> D3D12_BUFFER_BARRIER {
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        // SAFETY: non-owning borrow inside `ManuallyDrop`; caller guarantees liveness.
+        pResource: unsafe { std::mem::transmute_copy(res) },
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
+/// Emits one Enhanced Buffer Barrier group on `list7`.
+///
+/// # Safety
+/// `list7` must be open and every borrowed `pResource` in `barriers` must be live.
+#[inline]
+unsafe fn emit_buffer_barriers(
+    list7: &ID3D12GraphicsCommandList7,
+    barriers: &[D3D12_BUFFER_BARRIER],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    // SAFETY: caller's invariants.
+    unsafe {
+        list7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: barriers.as_ptr(),
+            },
+        }]);
+    }
+}
+
+/// Emits one Enhanced Global Barrier group on `list7`.
+///
+/// # Safety
+/// `list7` must be open.
+#[inline]
+unsafe fn emit_global_barrier(list7: &ID3D12GraphicsCommandList7, barrier: D3D12_GLOBAL_BARRIER) {
+    // SAFETY: caller's invariants.
+    unsafe {
+        list7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: &barrier,
+            },
+        }]);
+    }
+}
+
 impl HwRtManager {
     /// Looks up or decodes a Rockstar meshlet index buffer (`IndexFormat == 53`)
     /// into a cached host `UPLOAD` buffer (in system RAM under `no_upload_hvv`),
@@ -161,10 +241,40 @@ impl HwRtManager {
                 );
             }
         }
-        // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
-        // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
-        list.note_uav_clean();
+        // Complete all concurrent BLAS builds/refits in this wave. Under Enhanced
+        // Barriers, synchronize only `scratch` and the wave's `dest_as` buffers
+        // instead of draining graphics/mesh/pixel/ROP queues via legacy `UAV(NULL)`.
+        // When a wave requests postbuild info (rare new builds, never per-frame
+        // refits), use legacy `UAV(NULL)` so `vkd3d-proton`'s `CURRENT_SIZE`
+        // internal AS header read always observes the completed BVH build.
+        let has_postbuild = wave.iter().any(|r| !r.postbuild.is_empty());
+        if !has_postbuild && let Some(list7) = self.enhanced_list7(list) {
+            let mut barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(wave.len() + 1);
+            // SAFETY: `scratch` and every `r.dest_as.buffer` stay live through `emit_buffer_barriers`.
+            unsafe {
+                barriers.push(buf_barrier(
+                    &scratch,
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                ));
+                for r in wave.iter() {
+                    barriers.push(buf_barrier(
+                        &r.dest_as.buffer,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        SYNC_AS_READ,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        ACCESS_AS_RW,
+                    ));
+                }
+                emit_buffer_barriers(&list7, &barriers);
+            }
+        } else {
+            // SAFETY: open list.
+            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+            list.note_uav_clean();
+        }
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         let mut builds = 0u64;
@@ -234,13 +344,37 @@ impl HwRtManager {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
         };
-        // Ensure prior skinning/compute writes to VBs/IBs and prior BLAS builds
+        // Ensure prior skinning/compute/copy writes to VBs/IBs and prior BLAS builds
         // are visible to this batch (skip when no UAV writes occurred since the
         // last UAV barrier on this list).
         if list.is_uav_dirty() {
-            // SAFETY: open list.
-            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
-            list.note_uav_clean();
+            if let Some(list7) = self.enhanced_list7(list) {
+                // Stage-scoped global barrier: sync prior shading/copy/AS writes
+                // only into `BUILD_RAYTRACING_ACCELERATION_STRUCTURE` without
+                // stalling graphics/pixel pipelines or clearing `uav_dirty`.
+                // SAFETY: open list.
+                unsafe {
+                    emit_global_barrier(
+                        &list7,
+                        D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
+                                | D3D12_BARRIER_SYNC_COPY
+                                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                | D3D12_BARRIER_ACCESS_COPY_DEST
+                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                | ACCESS_AS_RW,
+                        },
+                    );
+                }
+            } else {
+                // SAFETY: open list.
+                unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+                list.note_uav_clean();
+            }
         }
 
         const ALLOW_UPDATE: i32 =
@@ -1121,12 +1255,20 @@ impl HwRtManager {
                 if tlas_n.is_multiple_of(SAMPLE_STRIDE) {
                     self.harvest_used_sample();
                 }
-                // Snapshot-at-submit hash table of all currently live BLAS mappings!
-                // Rebuilt in cached CPU RAM only when `as_map_version` changes and
-                // sequentially copied into the upload chunk (zero WC memory reads).
+                // Snapshot-at-submit persistent versioned BLAS remap table ring:
+                // 85–95% of TLAS builds reuse the already-resident ring slot with
+                // zero `plane_upload` allocation and zero 128–256 KiB WC `memcpy`,
+                // writing only an 8-byte `(slot_byte_off, table_mask)` descriptor
+                // into `list.scratch(16)` at submit time.
                 let approx_blas = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
-                let cap = self.tlas_table_cap(approx_blas);
-                let table_bytes = u64::from(cap) * 16;
+                let rec_cap = self.tlas_table_cap(approx_blas);
+                let Some(table_ring) = self.ensure_table_ring(list, rec_cap) else {
+                    return;
+                };
+                let Some((meta_gpu_va, meta_ptr)) = list.scratch(16) else {
+                    return;
+                };
+                let sample_cap = table_ring.slot_cap;
 
                 let (stats_buf, sample_plan) = {
                     let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -1141,7 +1283,9 @@ impl HwRtManager {
                         let zero = zero.clone();
                         list.keep(&rb);
                         list.keep(&zero);
-                        let words = (cap as usize).min((USED_BITSET_BYTES as usize) * 8).div_ceil(32);
+                        let words = (sample_cap as usize)
+                            .min((USED_BITSET_BYTES as usize) * 8)
+                            .div_ceil(32);
                         let bitset_bytes = (words as u64 * 4).min(USED_BITSET_BYTES);
                         let ready_at_sub = Arc::new(AtomicU64::new(0));
                         let vas = Arc::new(Mutex::new(Vec::new()));
@@ -1157,26 +1301,16 @@ impl HwRtManager {
                     };
                     (pool.stats.clone(), plan)
                 };
-                let sample_used = sample_plan.is_some();
-                let (sample_ready, sample_vas) = match &sample_plan {
-                    Some((_, _, _, r, v)) => (Some(r.clone()), Some(v.clone())),
-                    None => (None, None),
-                };
-                let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
-                    let Some(mgr) = manager() else { return };
-                    let t0 = std::time::Instant::now();
-                    mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2], sample_vas.as_deref());
-                    if let Some(ref ready) = sample_ready {
-                        ready.store(crate::host::submissions().0.saturating_add(2), Ordering::Release);
-                    }
-                    STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                }) else {
-                    if sample_used {
-                        self.pool.lock().unwrap_or_else(|e| e.into_inner()).pending_sample = None;
-                    }
-                    return;
-                };
-                Some((ibytes, src_shadow, dst_inst_buf, cap, stats_buf, sample_plan, table_buf))
+                Some((
+                    ibytes,
+                    src_shadow,
+                    dst_inst_buf,
+                    table_ring,
+                    meta_gpu_va,
+                    meta_ptr as usize,
+                    stats_buf,
+                    sample_plan,
+                ))
             } else {
                 None
             };
@@ -1195,25 +1329,60 @@ impl HwRtManager {
             ) else {
                 if remap_ready
                     .as_ref()
-                    .is_some_and(|(_, _, _, _, _, plan, _)| plan.is_some())
+                    .is_some_and(|(_, _, _, _, _, _, _, plan)| plan.is_some())
                 {
                     self.pool.lock().unwrap_or_else(|e| e.into_inner()).pending_sample = None;
                 }
                 return;
             };
 
-            // Phase 2 (infallible): Record GPU remap dispatch + TLAS build + barriers.
+            let list7 = self.enhanced_list7(list);
+
+            // Phase 2 (infallible): Record submit-time table metadata write,
+            // GPU remap dispatch, TLAS build, and stage-scoped barriers.
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
-            if let Some((ibytes, src_shadow, dst_inst_buf, cap, stats_buf, sample_plan, table_buf)) =
-                remap_ready
+            if let Some((
+                ibytes,
+                src_shadow,
+                dst_inst_buf,
+                table_ring,
+                meta_gpu_va,
+                meta_addr,
+                stats_buf,
+                sample_plan,
+            )) = remap_ready
             {
                 src_shadow.refresh(list, b.instance_descs_va, ibytes);
                 list.keep(&src_shadow.buffer);
                 let src_gpu = src_shadow.gpu(b.instance_descs_va);
                 let src_bias = (src_gpu & 15) as u32;
                 let src_aligned = src_gpu & !15;
-                list.keep(&table_buf);
+                let ring_va = table_ring.gpu_va;
+                #[cfg(feature = "diagnostics")]
+                let ring_cap = table_ring.slot_cap;
+                let (sample_ready, sample_vas) = match &sample_plan {
+                    Some((_, _, _, r, v)) => (Some(r.clone()), Some(v.clone())),
+                    None => (None, None),
+                };
+                list.defer_host(move || {
+                    let Some(mgr) = manager() else { return };
+                    let t0 = std::time::Instant::now();
+                    let (slot_byte_off, table_mask) =
+                        mgr.publish_blas_table(&table_ring, sample_vas.as_deref());
+                    let packed = u64::from(slot_byte_off) | (u64::from(table_mask) << 32);
+                    // SAFETY: `meta_addr` is a 256-byte aligned 16-byte slice
+                    // from `list.scratch(16)` owned by this `HostList` until
+                    // `reset()` (which drops `deferred.copies` before returning
+                    // scratch chunks).
+                    unsafe {
+                        (meta_addr as *mut u64).write(packed);
+                    }
+                    if let Some(ref ready) = sample_ready {
+                        ready.store(crate::host::submissions().0, Ordering::Release);
+                    }
+                    STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                });
 
                 let sample_used = sample_plan.is_some();
                 let record_counts = want_log;
@@ -1221,122 +1390,229 @@ impl HwRtManager {
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
                 // Bit 0: `g_stats[0..16)` counts (1 of 600); bit 1: `g_stats[16..)` BLAS liveness bitset (1 of 29).
                 let record_stats = u32::from(record_counts) | (u32::from(sample_used) << 1);
-                let params: [u32; 4] = [n, cap - 1, src_bias, record_stats];
-                let inst_to_read = D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            // SAFETY: non-owning borrow inside `ManuallyDrop`; `dst_inst_buf` outlives the barrier call.
-                            pResource: unsafe { std::mem::transmute_copy(&dst_inst_buf) },
-                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        }),
-                    },
-                };
+                let params: [u32; 4] = [n, 0, src_bias, record_stats];
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| "hwrt tlas remap".into());
                 #[cfg(feature = "diagnostics")]
-                list.gpu_breadcrumb("hwrt_remap", "remap", [n, cap, src_bias]);
+                list.gpu_breadcrumb("hwrt_remap", "remap", [n, ring_cap, src_bias]);
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
-                    if let Some((_, ref zero_buf, bitset_bytes, _, _)) = sample_plan {
-                        let stats_to_dest = D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                Transition: std::mem::ManuallyDrop::new(
-                                    D3D12_RESOURCE_TRANSITION_BARRIER {
-                                        pResource: std::mem::transmute_copy(&stats_buf),
-                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                        StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
-                                    },
-                                ),
-                            },
-                        };
-                        let stats_to_uav = D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                Transition: std::mem::ManuallyDrop::new(
-                                    D3D12_RESOURCE_TRANSITION_BARRIER {
-                                        pResource: std::mem::transmute_copy(&stats_buf),
-                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
-                                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                    },
-                                ),
-                            },
-                        };
-                        list4.ResourceBarrier(&[stats_to_dest]);
-                        list4.CopyBufferRegion(&stats_buf, USED_BITSET_OFFSET, zero_buf, 0, bitset_bytes);
-                        list4.ResourceBarrier(&[stats_to_uav]);
-                    }
-                    if list.is_uav_dirty() {
-                        list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
-                        list.note_uav_clean();
+                    if let Some(ref list7) = list7 {
+                        if let Some((_, ref zero_buf, bitset_bytes, _, _)) = sample_plan {
+                            let to_dest = buf_barrier(
+                                &stats_buf,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                D3D12_BARRIER_ACCESS_COPY_DEST,
+                            );
+                            emit_buffer_barriers(list7, &[to_dest]);
+                            list4.CopyBufferRegion(
+                                &stats_buf,
+                                USED_BITSET_OFFSET,
+                                zero_buf,
+                                0,
+                                bitset_bytes,
+                            );
+                            let to_uav = buf_barrier(
+                                &stats_buf,
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                D3D12_BARRIER_ACCESS_COPY_DEST,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            );
+                            if list.is_uav_dirty() {
+                                let src_sync = buf_barrier(
+                                    &src_shadow.buffer,
+                                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                        | D3D12_BARRIER_ACCESS_COPY_DEST,
+                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                );
+                                emit_buffer_barriers(list7, &[to_uav, src_sync]);
+                            } else {
+                                emit_buffer_barriers(list7, &[to_uav]);
+                            }
+                        } else if list.is_uav_dirty() {
+                            let src_sync = buf_barrier(
+                                &src_shadow.buffer,
+                                D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                    | D3D12_BARRIER_ACCESS_COPY_DEST,
+                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                            );
+                            emit_buffer_barriers(list7, &[src_sync]);
+                        }
+                    } else {
+                        if let Some((_, ref zero_buf, bitset_bytes, _, _)) = sample_plan {
+                            let stats_to_dest = D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    Transition: std::mem::ManuallyDrop::new(
+                                        D3D12_RESOURCE_TRANSITION_BARRIER {
+                                            pResource: std::mem::transmute_copy(&stats_buf),
+                                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+                                        },
+                                    ),
+                                },
+                            };
+                            let stats_to_uav = D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    Transition: std::mem::ManuallyDrop::new(
+                                        D3D12_RESOURCE_TRANSITION_BARRIER {
+                                            pResource: std::mem::transmute_copy(&stats_buf),
+                                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        },
+                                    ),
+                                },
+                            };
+                            list4.ResourceBarrier(&[stats_to_dest]);
+                            list4.CopyBufferRegion(
+                                &stats_buf,
+                                USED_BITSET_OFFSET,
+                                zero_buf,
+                                0,
+                                bitset_bytes,
+                            );
+                            list4.ResourceBarrier(&[stats_to_uav]);
+                        }
+                        if list.is_uav_dirty() {
+                            list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                            list.note_uav_clean();
+                        }
                     }
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
-                    list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
-                    list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
-                    list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
+                    list4.SetComputeRootShaderResourceView(2, ring_va);
+                    list4.SetComputeRootShaderResourceView(3, meta_gpu_va);
+                    list4.SetComputeRootUnorderedAccessView(4, dst_inst_buf.GetGPUVirtualAddress());
+                    list4.SetComputeRootUnorderedAccessView(5, stats_buf.GetGPUVirtualAddress());
                     list4.Dispatch(n.div_ceil(64), 1, 1);
-                    if let Some((ref rb, _, bitset_bytes, _, _)) = sample_plan {
-                        let stats_to_src = D3D12_RESOURCE_BARRIER {
+
+                    if let Some(ref list7) = list7 {
+                        let inst_to_build = buf_barrier(
+                            &dst_inst_buf,
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        );
+                        if let Some((ref rb, _, bitset_bytes, _, _)) = sample_plan {
+                            let stats_to_src = buf_barrier(
+                                &stats_buf,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            );
+                            emit_buffer_barriers(list7, &[inst_to_build, stats_to_src]);
+                            if want_log {
+                                list4.CopyBufferRegion(
+                                    rb,
+                                    0,
+                                    &stats_buf,
+                                    0,
+                                    USED_BITSET_OFFSET + bitset_bytes,
+                                );
+                                stats_copied_with_sample = true;
+                            } else {
+                                list4.CopyBufferRegion(
+                                    rb,
+                                    USED_BITSET_OFFSET,
+                                    &stats_buf,
+                                    USED_BITSET_OFFSET,
+                                    bitset_bytes,
+                                );
+                            }
+                            let stats_to_uav = buf_barrier(
+                                &stats_buf,
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            );
+                            emit_buffer_barriers(list7, &[stats_to_uav]);
+                        } else {
+                            emit_buffer_barriers(list7, &[inst_to_build]);
+                        }
+                    } else {
+                        let inst_to_read = D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                                 Transition: std::mem::ManuallyDrop::new(
                                     D3D12_RESOURCE_TRANSITION_BARRIER {
-                                        pResource: std::mem::transmute_copy(&stats_buf),
+                                        pResource: std::mem::transmute_copy(&dst_inst_buf),
                                         Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                         StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                     },
                                 ),
                             },
                         };
-                        let stats_to_uav = D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                Transition: std::mem::ManuallyDrop::new(
-                                    D3D12_RESOURCE_TRANSITION_BARRIER {
-                                        pResource: std::mem::transmute_copy(&stats_buf),
-                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                    },
-                                ),
-                            },
-                        };
-                        list4.ResourceBarrier(&[inst_to_read, stats_to_src]);
-                        if want_log {
-                            list4.CopyBufferRegion(
-                                rb,
-                                0,
-                                &stats_buf,
-                                0,
-                                USED_BITSET_OFFSET + bitset_bytes,
-                            );
-                            stats_copied_with_sample = true;
+                        if let Some((ref rb, _, bitset_bytes, _, _)) = sample_plan {
+                            let stats_to_src = D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    Transition: std::mem::ManuallyDrop::new(
+                                        D3D12_RESOURCE_TRANSITION_BARRIER {
+                                            pResource: std::mem::transmute_copy(&stats_buf),
+                                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        },
+                                    ),
+                                },
+                            };
+                            let stats_to_uav = D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    Transition: std::mem::ManuallyDrop::new(
+                                        D3D12_RESOURCE_TRANSITION_BARRIER {
+                                            pResource: std::mem::transmute_copy(&stats_buf),
+                                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        },
+                                    ),
+                                },
+                            };
+                            list4.ResourceBarrier(&[inst_to_read, stats_to_src]);
+                            if want_log {
+                                list4.CopyBufferRegion(
+                                    rb,
+                                    0,
+                                    &stats_buf,
+                                    0,
+                                    USED_BITSET_OFFSET + bitset_bytes,
+                                );
+                                stats_copied_with_sample = true;
+                            } else {
+                                list4.CopyBufferRegion(
+                                    rb,
+                                    USED_BITSET_OFFSET,
+                                    &stats_buf,
+                                    USED_BITSET_OFFSET,
+                                    bitset_bytes,
+                                );
+                            }
+                            list4.ResourceBarrier(&[stats_to_uav]);
                         } else {
-                            list4.CopyBufferRegion(
-                                rb,
-                                USED_BITSET_OFFSET,
-                                &stats_buf,
-                                USED_BITSET_OFFSET,
-                                bitset_bytes,
-                            );
+                            list4.ResourceBarrier(&[inst_to_read]);
                         }
-                        list4.ResourceBarrier(&[stats_to_uav]);
-                    } else {
-                        list4.ResourceBarrier(&[inst_to_read]);
                     }
                     host_inst_va = dst_inst_buf.GetGPUVirtualAddress();
                 }
@@ -1374,26 +1650,58 @@ impl HwRtManager {
                     },
                     None,
                 );
-                if let Some(ref dst_inst_buf) = dst_inst_used {
-                    let inst_to_uav = D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            Transition: std::mem::ManuallyDrop::new(
-                                D3D12_RESOURCE_TRANSITION_BARRIER {
-                                    pResource: std::mem::transmute_copy(dst_inst_buf),
-                                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                    StateBefore: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                    StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                },
-                            ),
-                        },
-                    };
-                    list4.ResourceBarrier(&[uav_barrier, inst_to_uav]);
+                if let Some(ref list7) = list7 {
+                    let as_done = buf_barrier(
+                        &dest_as.buffer,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        SYNC_AS_READ,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        ACCESS_AS_RW,
+                    );
+                    let scratch_done = buf_barrier(
+                        &scratch,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    );
+                    if let Some(ref dst_inst_buf) = dst_inst_used {
+                        let inst_done = buf_barrier(
+                            dst_inst_buf,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        );
+                        emit_buffer_barriers(list7, &[as_done, scratch_done, inst_done]);
+                    } else {
+                        emit_buffer_barriers(list7, &[as_done, scratch_done]);
+                    }
+                    if !b.postbuild.is_empty() {
+                        list4.ResourceBarrier(&[uav_barrier]);
+                    }
                 } else {
-                    list4.ResourceBarrier(&[uav_barrier]);
+                    if let Some(ref dst_inst_buf) = dst_inst_used {
+                        let inst_to_uav = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(
+                                    D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(dst_inst_buf),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    },
+                                ),
+                            },
+                        };
+                        list4.ResourceBarrier(&[uav_barrier, inst_to_uav]);
+                    } else {
+                        list4.ResourceBarrier(&[uav_barrier]);
+                    }
+                    list.note_uav_clean();
                 }
-                list.note_uav_clean();
             }
             self.emit_postbuild_batch(list, &list4, &[(dest_as.gpu_va, &b.postbuild)]);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1413,41 +1721,64 @@ impl HwRtManager {
                         if !stats_copied_with_sample && pool.pending_sample.is_none() {
                             list.keep(&pool.stats);
                             list.keep(rb);
-                            let to_src = D3D12_RESOURCE_BARRIER {
-                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                    Transition: std::mem::ManuallyDrop::new(
-                                        D3D12_RESOURCE_TRANSITION_BARRIER {
-                                            // SAFETY: non-owning borrow inside `ManuallyDrop`; `pool.stats` outlives the barrier call.
-                                            pResource: unsafe { std::mem::transmute_copy(&pool.stats) },
-                                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                            StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        },
-                                    ),
-                                },
-                            };
-                            let to_uav = D3D12_RESOURCE_BARRIER {
-                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                    Transition: std::mem::ManuallyDrop::new(
-                                        D3D12_RESOURCE_TRANSITION_BARRIER {
-                                            // SAFETY: non-owning borrow inside `ManuallyDrop`; `pool.stats` outlives the barrier call.
-                                            pResource: unsafe { std::mem::transmute_copy(&pool.stats) },
-                                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                            StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                        },
-                                    ),
-                                },
-                            };
-                            // SAFETY: open list, buffers kept on list.
-                            unsafe {
-                                list4.ResourceBarrier(&[to_src]);
-                                list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 16);
-                                list4.ResourceBarrier(&[to_uav]);
+                            if let Some(ref list7) = list7 {
+                                // SAFETY: open list, buffers kept on list.
+                                unsafe {
+                                    let to_src = buf_barrier(
+                                        &pool.stats,
+                                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                        D3D12_BARRIER_SYNC_COPY,
+                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                                    );
+                                    let to_uav = buf_barrier(
+                                        &pool.stats,
+                                        D3D12_BARRIER_SYNC_COPY,
+                                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                    );
+                                    emit_buffer_barriers(list7, &[to_src]);
+                                    list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 16);
+                                    emit_buffer_barriers(list7, &[to_uav]);
+                                }
+                            } else {
+                                let to_src = D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        Transition: std::mem::ManuallyDrop::new(
+                                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                                // SAFETY: non-owning borrow inside `ManuallyDrop`; `pool.stats` outlives the barrier call.
+                                                pResource: unsafe { std::mem::transmute_copy(&pool.stats) },
+                                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            },
+                                        ),
+                                    },
+                                };
+                                let to_uav = D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        Transition: std::mem::ManuallyDrop::new(
+                                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                                // SAFETY: non-owning borrow inside `ManuallyDrop`; `pool.stats` outlives the barrier call.
+                                                pResource: unsafe { std::mem::transmute_copy(&pool.stats) },
+                                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            },
+                                        ),
+                                    },
+                                };
+                                // SAFETY: open list, buffers kept on list.
+                                unsafe {
+                                    list4.ResourceBarrier(&[to_src]);
+                                    list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 16);
+                                    list4.ResourceBarrier(&[to_uav]);
+                                }
                             }
                         }
                         (matched, missed, miss_va)
@@ -1457,7 +1788,15 @@ impl HwRtManager {
                 };
                 let live = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
                 let decoded_ibs = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).len();
-                let active_blas = self.pool.lock().unwrap_or_else(|e| e.into_inner()).active_blas_last;
+                let active_blas = self
+                    .pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_blas_recent
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
                 tracing::info!(
                     tlas_builds = tlas_n,
                     blas_builds = STATS[0].load(Ordering::Relaxed),
@@ -1466,6 +1805,8 @@ impl HwRtManager {
                     blas_waves = STATS[11].load(Ordering::Relaxed),
                     blas_prep_ms = STATS[12].load(Ordering::Relaxed) / 1000,
                     tlas_prep_ms = STATS[13].load(Ordering::Relaxed) / 1000,
+                    tbl_hits = STATS[14].load(Ordering::Relaxed),
+                    tbl_ups = STATS[15].load(Ordering::Relaxed),
                     rehydrates = STATS[3].load(Ordering::Relaxed),
                     copies = STATS[4].load(Ordering::Relaxed),
                     evictions = STATS[5].load(Ordering::Relaxed),
@@ -1600,6 +1941,7 @@ impl HwRtManager {
                 }
                 list4.ResourceBarrier(std::slice::from_ref(&to_uav));
             }
+            list.note_uav_dirty();
         }
     }
 

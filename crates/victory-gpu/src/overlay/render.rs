@@ -714,15 +714,18 @@ impl OverlayController {
         } else {
             None
         };
+        let display_mode = crate::config::get().display_mode;
         let mut ctrl = Self {
             mode: cfg.mode,
             pos: cfg.pos,
             scale: cfg.scale,
-            last_height: 1440,
+            last_height: display_mode.1.max(1),
             cfg,
             tracker: MetricsTracker::new(),
             canvas: Canvas::new(),
             snapshot: OverlaySnapshot {
+                resolution: display_mode,
+                display_mode,
                 active_scale: cfg.scale,
                 ..Default::default()
             },
@@ -912,6 +915,7 @@ impl OverlayController {
             let (mem, sys) = self.collect_memory_and_sys(host, now);
             let now_ms = now.duration_since(self.started_at).as_millis() as u64;
             let mut snap = self.tracker.snapshot_at((width, height), mem, sys, now_ms);
+            snap.display_mode = crate::config::get().display_mode;
             snap.gpu_name = self
                 .adapter_name
                 .get_or_insert_with(|| host.adapter_name())
@@ -1137,6 +1141,7 @@ impl OverlayController {
         let mem = MemorySnapshot {
             vram_local_used_mb: self.last_vram[1] as f64 / MIB,
             vram_local_budget_mb: self.last_vram[0] as f64 / MIB,
+            vram_nonlocal_budget_mb: self.last_vram[2] as f64 / MIB,
             vram_nonlocal_used_mb: self.last_vram[3] as f64 / MIB,
             vram_rt_mb: vram_rt_b as f64 / MIB,
             vram_tex_mb: vram_tex_b as f64 / MIB,

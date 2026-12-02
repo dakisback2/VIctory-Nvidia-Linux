@@ -66,6 +66,7 @@ pub(crate) struct FrameSample {
 pub(crate) struct MemorySnapshot {
     pub(crate) vram_local_used_mb: f64,
     pub(crate) vram_local_budget_mb: f64,
+    pub(crate) vram_nonlocal_budget_mb: f64,
     pub(crate) vram_nonlocal_used_mb: f64,
     /// VRAM breakdown by resource kind (MiB).
     pub(crate) vram_rt_mb: f64,
@@ -199,7 +200,10 @@ impl Bottleneck {
 /// Complete, formatted-ready telemetry snapshot consumed by the canvas renderer.
 #[derive(Clone, Debug)]
 pub(crate) struct OverlaySnapshot {
+    /// Actual swapchain backbuffer dimensions `(width, height)` presented by the title.
     pub(crate) resolution: (u32, u32),
+    /// Configured DXGI display mode reported to the title (`VICTORY_DISPLAY_MODE`).
+    pub(crate) display_mode: (u32, u32),
     pub(crate) cpu_name: &'static str,
     pub(crate) gpu_name: String,
     pub(crate) total_frames: u64,
@@ -267,6 +271,7 @@ impl Default for OverlaySnapshot {
     fn default() -> Self {
         Self {
             resolution: (2560, 1440),
+            display_mode: (2560, 1440),
             cpu_name: "",
             gpu_name: String::new(),
             total_frames: 0,
@@ -505,6 +510,7 @@ impl MetricsTracker {
 
         let mut snap = OverlaySnapshot {
             resolution,
+            display_mode: resolution,
             cpu_name: cpu_brand_name(),
             total_frames: self.total_frames,
             hitches_10s: self.hitches.len() as u32,
@@ -759,19 +765,11 @@ pub(crate) fn classify_raw(snap: &OverlaySnapshot, samples: usize) -> (Bottlenec
     let sys = &snap.sys;
     let frame = snap.avg_ms.max(1e-3);
 
-    // 1. Critical VRAM exhaustion / PCIe non-local spill.
-    let local_vram_ratio = if mem.vram_local_budget_mb > 1.0 {
-        mem.vram_local_used_mb / mem.vram_local_budget_mb
-    } else {
-        0.0
-    };
-    let nvidia_vram_ratio = if sys.has_gpu_hw && sys.nvidia_vram_total_mb > 1.0 {
-        sys.nvidia_vram_used_mb / sys.nvidia_vram_total_mb
-    } else {
-        0.0
-    };
-    if mem.vram_nonlocal_used_mb >= 1024.0 || local_vram_ratio >= 0.94 || nvidia_vram_ratio >= 0.96
-    {
+    // 1. Critical VRAM capacity exhaustion (local VRAM pressure or shared-segment
+    //    budget overrun). Normal DXGI NonLocal host-RAM staging/upload/readback
+    //    usage (~5–8 GiB in VIctory) must NOT trigger a false alarm while local
+    //    VRAM still has comfortable headroom.
+    if is_vram_capacity_pressure(mem, sys) {
         let (d, t) = describe_bottleneck(Bottleneck::MemVramBound, snap);
         return (Bottleneck::MemVramBound, d, t);
     }
@@ -823,10 +821,13 @@ pub(crate) fn classify_raw(snap: &OverlaySnapshot, samples: usize) -> (Bottlenec
     };
 
     // 6. Clear GPU-bound: card saturated and submitting thread waits for GPU
-    //    or has ample headroom.
+    //    or has ample headroom (scale the GPU-wait threshold down proportionally
+    //    for 100–240+ FPS frames where 2 ms would exceed 25–50% of the frame).
+    let wait_gpu_thresh = (frame * 0.12).clamp(0.3, 2.0);
     if (snap.gpu_busy_pct >= 88.0
         || (sys.has_gpu_hw && sys.gpu_util_pct >= 94.0 && idle_ratio < 0.14))
-        && (snap.waits_for_gpu_ms >= 2.0 || (submit_ratio < 0.65 && idle_behind_ratio < 0.12))
+        && (snap.waits_for_gpu_ms >= wait_gpu_thresh
+            || (submit_ratio < 0.65 && idle_behind_ratio < 0.12))
     {
         let (d, t) = describe_bottleneck(Bottleneck::GpuBound, snap);
         return (Bottleneck::GpuBound, d, t);
@@ -876,6 +877,28 @@ pub(crate) fn classify_raw(snap: &OverlaySnapshot, samples: usize) -> (Bottlenec
     };
     let (d, t) = describe_bottleneck(kind, snap);
     (kind, d, t)
+}
+
+fn is_vram_capacity_pressure(mem: &MemorySnapshot, sys: &SystemTelemetry) -> bool {
+    let local_vram_ratio = if mem.vram_local_budget_mb > 1.0 {
+        mem.vram_local_used_mb / mem.vram_local_budget_mb
+    } else {
+        0.0
+    };
+    let nvidia_vram_ratio = if sys.has_gpu_hw && sys.nvidia_vram_total_mb > 1.0 {
+        sys.nvidia_vram_used_mb / sys.nvidia_vram_total_mb
+    } else {
+        0.0
+    };
+    let nonlocal_vram_ratio = if mem.vram_nonlocal_budget_mb > 1.0 {
+        mem.vram_nonlocal_used_mb / mem.vram_nonlocal_budget_mb
+    } else {
+        0.0
+    };
+    local_vram_ratio >= 0.94
+        || nvidia_vram_ratio >= 0.96
+        || (local_vram_ratio >= 0.88 && mem.vram_nonlocal_used_mb >= 1024.0)
+        || nonlocal_vram_ratio >= 0.92
 }
 
 fn describe_bottleneck(kind: Bottleneck, snap: &OverlaySnapshot) -> (String, String) {
@@ -961,7 +984,9 @@ fn describe_bottleneck(kind: Bottleneck, snap: &OverlaySnapshot) -> (String, Str
             }
         }
         Bottleneck::MemVramBound => {
-            if sys.has_gpu_hw && sys.gpu_mem_util_pct >= 90.0 && mem.vram_nonlocal_used_mb < 1024.0
+            if sys.has_gpu_hw
+                && sys.gpu_mem_util_pct >= 90.0
+                && !is_vram_capacity_pressure(mem, sys)
             {
                 (
                     format!(
@@ -973,20 +998,30 @@ fn describe_bottleneck(kind: Bottleneck, snap: &OverlaySnapshot) -> (String, Str
                     format!("MC {:.0}%", sys.gpu_mem_util_pct),
                 )
             } else {
-                let pct = if mem.vram_local_budget_mb > 1.0 {
-                    100.0 * mem.vram_local_used_mb / mem.vram_local_budget_mb
+                let (used_gb, budget_gb, pct) = if mem.vram_local_budget_mb > 1.0 {
+                    (
+                        mem.vram_local_used_mb / 1024.0,
+                        mem.vram_local_budget_mb / 1024.0,
+                        100.0 * mem.vram_local_used_mb / mem.vram_local_budget_mb,
+                    )
+                } else if sys.has_gpu_hw && sys.nvidia_vram_total_mb > 1.0 {
+                    (
+                        sys.nvidia_vram_used_mb / 1024.0,
+                        sys.nvidia_vram_total_mb / 1024.0,
+                        100.0 * sys.nvidia_vram_used_mb / sys.nvidia_vram_total_mb,
+                    )
                 } else {
-                    0.0
+                    (0.0, 0.0, 0.0)
                 };
                 (
                     format!(
-                        "VRAM {:.1}/{:.1}G ({:.0}%) | Spill {:.1}G",
-                        mem.vram_local_used_mb / 1024.0,
-                        mem.vram_local_budget_mb / 1024.0,
+                        "VRAM {:.1}/{:.1}G ({:.0}%) | Shared {:.1}G",
+                        used_gb,
+                        budget_gb,
                         pct,
                         mem.vram_nonlocal_used_mb / 1024.0
                     ),
-                    format!("SPILL {:.1}G", mem.vram_nonlocal_used_mb / 1024.0),
+                    format!("VRAM {:.0}%", pct),
                 )
             }
         }
@@ -1423,15 +1458,67 @@ mod tests {
             tracker.snapshot((2560, 1440), MemorySnapshot::default(), SystemTelemetry::default());
         assert_eq!(s0.bottleneck, Bottleneck::GpuBound);
 
-        // VRAM non-local spill > 1 GiB overrides immediately (urgent).
-        let spill_mem = MemorySnapshot {
+        // Normal DXGI NonLocal host-RAM staging (~7 GiB) with healthy local VRAM
+        // (78% = 11.4/14.6 GiB) must NOT trigger a false MemVramBound alarm.
+        let healthy_shared_mem = MemorySnapshot {
+            vram_local_used_mb: 11_670.0,
+            vram_local_budget_mb: 14_950.0,
+            vram_nonlocal_budget_mb: 65_536.0,
+            vram_nonlocal_used_mb: 7_168.0,
+            ..Default::default()
+        };
+        let s_ok =
+            tracker.snapshot((3840, 2160), healthy_shared_mem, SystemTelemetry::default());
+        assert_eq!(s_ok.bottleneck, Bottleneck::GpuBound);
+
+        // VRAM memory-controller saturation with normal 7 GiB NonLocal must report
+        // bandwidth (MC %), not capacity/spill (verify via classify_raw directly so
+        // hysteresis cannot mask transitions).
+        let mut mc_snap = s_ok.clone();
+        mc_snap.sys = SystemTelemetry {
+            has_gpu_hw: true,
+            gpu_util_pct: 80.0,
+            gpu_mem_util_pct: 95.0,
+            nvidia_vram_used_mb: 11_670.0,
+            nvidia_vram_total_mb: 16_303.0,
+            ..Default::default()
+        };
+        let (mc_kind, mc_detail, mc_tag) = classify_raw(&mc_snap, 10);
+        assert_eq!(mc_kind, Bottleneck::MemVramBound);
+        assert!(
+            mc_detail.contains("VRAM BW MC 95%"),
+            "unexpected MC detail: {mc_detail}"
+        );
+        assert_eq!(mc_tag, "MC 95%");
+
+        // NonLocal exceeding >= 92% of its own DXGI budget triggers MemVramBound.
+        let mut nl_snap = s_ok.clone();
+        nl_snap.memory = MemorySnapshot {
+            vram_local_used_mb: 10_000.0,
+            vram_local_budget_mb: 15_000.0,
+            vram_nonlocal_budget_mb: 8_000.0,
+            vram_nonlocal_used_mb: 7_500.0,
+            ..Default::default()
+        };
+        assert_eq!(classify_raw(&nl_snap, 10).0, Bottleneck::MemVramBound);
+
+        // Real local VRAM pressure (92% local + >= 1 GiB NonLocal) overrides
+        // GpuBound immediately on the tracker (urgent).
+        let pressured_mem = MemorySnapshot {
             vram_local_used_mb: 13800.0,
             vram_local_budget_mb: 15000.0,
+            vram_nonlocal_budget_mb: 65_536.0,
             vram_nonlocal_used_mb: 1536.0,
             ..Default::default()
         };
-        let s_vram = tracker.snapshot((2560, 1440), spill_mem, SystemTelemetry::default());
+        let s_vram = tracker.snapshot((2560, 1440), pressured_mem, SystemTelemetry::default());
         assert_eq!(s_vram.bottleneck, Bottleneck::MemVramBound);
+        assert!(
+            s_vram.bottleneck_detail.contains("Shared 1.5G"),
+            "expected Shared label in {}",
+            s_vram.bottleneck_detail
+        );
+        assert_eq!(s_vram.bottleneck_right_tag, "VRAM 92%");
 
         // Host RAM pressure overrides immediately.
         let ram_mem = MemorySnapshot {
@@ -1850,5 +1937,83 @@ unknown_key=123
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn high_fps_60_to_300_metrics_percentiles_and_gpu_bound_scale_cleanly() {
+        for target_fps in [60.0f64, 90.0, 100.0, 120.0, 144.0, 180.0, 240.0, 300.0] {
+            let base_ms = 1000.0 / target_fps;
+            let p95_ms = base_ms * 1.15;
+            let p99_ms = base_ms * 1.60;
+            let spike_ms = (base_ms * 3.5).max(base_ms + 10.0);
+
+            let mut tracker = MetricsTracker::new();
+            // Fill full HISTORY_LEN (240):
+            // - 227 frames at base_ms
+            // - 10 frames at p95_ms (indices 227..=236 -> P95 at sorted[228])
+            // - 2 frames at p99_ms (indices 237..=238 -> P99 at sorted[237])
+            // - 1 frame at spike_ms (index 239 -> MAX & P99.9 at sorted[239])
+            for i in 0..HISTORY_LEN {
+                let frame_ms = if i == 10 {
+                    spike_ms
+                } else if i == 40 || i == 80 {
+                    p99_ms
+                } else if i % 24 == 5 {
+                    p95_ms
+                } else {
+                    base_ms
+                };
+                tracker.push(FrameSample {
+                    frame_ms,
+                    target_interval_ms: base_ms,
+                    submit_busy_ms: frame_ms * 0.70,
+                    gpu_idle_ms: frame_ms * 0.04,
+                    gpu_idle_behind_us_ms: frame_ms * 0.02,
+                    waits_for_gpu_ms: frame_ms * 0.18,
+                    ..Default::default()
+                });
+            }
+            let snap = tracker.snapshot(
+                (3840, 2160),
+                MemorySnapshot::default(),
+                SystemTelemetry::default(),
+            );
+            assert!(
+                (snap.p95_ms - p95_ms).abs() < 1e-6,
+                "{target_fps} FPS: expected p95={p95_ms:.3}, got {:.3}",
+                snap.p95_ms
+            );
+            assert!(
+                (snap.p99_ms - p99_ms).abs() < 1e-6,
+                "{target_fps} FPS: expected p99={p99_ms:.3}, got {:.3}",
+                snap.p99_ms
+            );
+            assert!(
+                (snap.worst_ms - spike_ms).abs() < 1e-6,
+                "{target_fps} FPS: expected worst={spike_ms:.3}, got {:.3}",
+                snap.worst_ms
+            );
+            assert!(
+                (snap.low_1pct_fps - 1000.0 / p99_ms).abs() < 1e-3,
+                "{target_fps} FPS: 1%L mismatch"
+            );
+            assert!(
+                (snap.low_01pct_fps - 1000.0 / spike_ms).abs() < 1e-3,
+                "{target_fps} FPS: 0.1%L mismatch"
+            );
+            assert!(
+                (snap.fps - 1000.0 / snap.avg_ms).abs() < 1e-6,
+                "{target_fps} FPS: FPS/avg_ms disagreement"
+            );
+            assert_eq!(
+                snap.stutters, 1,
+                "{target_fps} FPS: expected only the single big spike to count as a stutter"
+            );
+            assert_eq!(
+                snap.bottleneck,
+                Bottleneck::GpuBound,
+                "{target_fps} FPS: high-overlap GPU-waiting frame must classify as GpuBound"
+            );
+        }
     }
 }

@@ -1,5 +1,35 @@
 use super::*;
 
+/// Striped monotonic generation counter bumped whenever a [`HostList`] becomes
+/// UAV-dirty or resets, so [`HostList::filter_unsynced_uav_bufs`] can skip
+/// redundant per-buffer `ALL_SHADING | COPY -> COMPUTE_SHADING` drains on
+/// sources already synchronized since the last shader/copy write without
+/// locking `Deferred` on every `note_uav_dirty()` call.
+static LIST_UAV_GEN: [std::sync::atomic::AtomicU64; 1024] =
+    [const { std::sync::atomic::AtomicU64::new(1) }; 1024];
+
+#[inline]
+fn list_uav_slot(list: &HostList) -> usize {
+    ((std::ptr::from_ref(list) as usize) >> 6) & (LIST_UAV_GEN.len() - 1)
+}
+
+thread_local! {
+    /// True while [`HostList::place_copy`] registers its deferred CPU copy-back
+    /// right after already synchronizing `to.buffer` to all shader/copy/indirect
+    /// stages via `sync_buffers`, so `defer_gpu_write` does not spuriously mark
+    /// the list UAV-dirty.
+    static IN_SYNCED_PLACE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard returned by [`HostList::preserve_uav_sync`].
+pub(super) struct PreserveUavSync(bool);
+
+impl Drop for PreserveUavSync {
+    fn drop(&mut self) {
+        IN_SYNCED_PLACE_COPY.with(|flag| flag.set(self.0));
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -148,7 +178,8 @@ impl HostList {
         self.changed_something();
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        let old_deferred = std::mem::take(&mut *self.deferred());
+        drop(old_deferred);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.alias_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -156,10 +187,29 @@ impl HostList {
         self.has_dirty_aliases.store(false, Ordering::Relaxed);
         self.plane_clobbered.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
-        self.uav_dirty.store(true, Ordering::Relaxed);
-        self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
-        if let Some(slot) = self.place_cbv.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            slot.3 = 0;
+        LIST_UAV_GEN[list_uav_slot(self)].fetch_add(1, Ordering::AcqRel);
+        self.uav_dirty.store(true, Ordering::Release);
+        // Every submission of the list has finished: return GPU-idle `COMMON`
+        // device-local scratch buffers to `SPARE_LOCAL_UAVS` so idle lists in
+        // `IDLE`/`BACKS` hold 0 MB of `buf_pool` VRAM while active lists pop
+        // warm buffers with zero `CreatePlacedResource` churn.
+        let returned_batches = {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            args.1 = 0;
+            std::mem::take(&mut args.0)
+        };
+        if !returned_batches.is_empty() {
+            use crate::indirect::batch::{JOBS, SLOT};
+            give_local_uavs(returned_batches, u64::from(BATCHES * JOBS * SLOT));
+        }
+        if let Some((buf, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_local_uav(buf, cap);
+        }
+        if let Some((buf, cap)) = self.place_between.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_local_uav(buf, cap);
+        }
+        if let Some((buf, _, cap, _)) = self.place_cbv.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_local_uav(buf, cap);
         }
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -1231,7 +1281,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.note_uav_dirty();
+        if !IN_SYNCED_PLACE_COPY.with(std::cell::Cell::get) {
+            self.note_uav_dirty();
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
@@ -1347,7 +1399,7 @@ impl HostList {
     /// The host resource and GPU address of the list's indirect-work budget,
     /// zeroed at each submission from the first use after a reset on, together
     /// with whether an earlier clamp in this recording already initialized it.
-    pub(crate) fn budget_target(&self) -> Option<(&ID3D12Resource, u64, bool)> {
+    pub(crate) fn budget_target(&self) -> Option<(ID3D12Resource, u64, bool)> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -1355,9 +1407,20 @@ impl HostList {
                 Some((b, d as usize))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         let already_used = deferred.budget_zeroed;
+        let card = if let Some((b, _)) = &deferred.card_budget_buf {
+            Some(b.clone())
+        } else if let Some(b) = self.card_budget.get().and_then(Option::as_ref) {
+            Some(b.clone())
+        } else if !already_used {
+            let made = self.take_card_budget();
+            let out = made.as_ref().map(|(b, _)| b.clone());
+            deferred.card_budget_buf = made;
+            out
+        } else {
+            None
+        };
         if !already_used {
             deferred.budget_zeroed = true;
             let at = *data;
@@ -1381,25 +1444,29 @@ impl HostList {
             });
             deferred.copies.push(Step::Host(notes, (0, 0)));
             drop(deferred);
-            if let Some(card) = card {
+            if let Some(card) = &card {
                 self.zero_card_budget(card);
             }
+        } else {
+            drop(deferred);
         }
-        let target = card.unwrap_or(buffer);
-        // SAFETY: a live buffer owned by `self`.
-        Some((target, unsafe { target.GetGPUVirtualAddress() }, already_used))
+        let target = card.unwrap_or_else(|| buffer.clone());
+        // SAFETY: a live buffer owned by `self` (or this recording's `Deferred`).
+        let gpu = unsafe { target.GetGPUVirtualAddress() };
+        Some((target, gpu, already_used))
     }
 
-    /// The budget's words in the card's own memory ([`card_budget`]), if
-    /// the list can zero them itself (`WriteBufferImmediate`).
-    pub(super) fn make_card_budget(&self) -> Option<ID3D12Resource> {
+    /// Takes a pooled device-local buffer for the list's indirect-work budget
+    /// ([`card_budget`]) when the list supports `WriteBufferImmediate`; returned
+    /// automatically to `SPARE_LOCAL_UAVS` when `Deferred` drops on reset.
+    pub(super) fn take_card_budget(&self) -> Option<(ID3D12Resource, u64)> {
         if !card_budget() {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer_local(256)?;
+        let (buffer, alloc) = take_local_uav(host()?, 256)?;
         name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        Some((buffer, alloc))
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
@@ -1457,12 +1524,18 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     pub(super) fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
-            return;
-        }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let card = {
+            let deferred = self.deferred();
+            if !deferred.budget_zeroed {
+                return;
+            }
+            deferred
+                .card_budget_buf
+                .as_ref()
+                .map(|(b, _)| b.clone())
+                .or_else(|| self.card_budget.get().and_then(Option::as_ref).cloned())
+        };
+        let (Some(card), Some(Some((mapped, _)))) = (card, self.budget.get()) else {
             return;
         };
         if let Some(list7) = self.enhanced_list7() {
@@ -1474,7 +1547,7 @@ impl HostList {
                     SyncAfter: D3D12_BARRIER_SYNC_COPY,
                     AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                     AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    pResource: std::mem::transmute_copy(card),
+                    pResource: std::mem::transmute_copy(&card),
                     Offset: 0,
                     Size: u64::MAX,
                 };
@@ -1485,7 +1558,7 @@ impl HostList {
                         pBufferBarriers: &barrier,
                     },
                 }]);
-                self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+                self.list.CopyBufferRegion(mapped, 4, &card, 4, 16);
             }
             return;
         }
@@ -1493,13 +1566,13 @@ impl HostList {
         // mapped one is promoted from common to the copy destination.
         unsafe {
             self.list.ResourceBarrier(&[transition(
-                card,
+                &card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, &card, 4, 16);
             self.list.ResourceBarrier(&[transition(
-                card,
+                &card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
@@ -1507,9 +1580,9 @@ impl HostList {
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
-    /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
-    /// [`HostList::reset`].
+    /// clamped indirect arguments, taken from `SPARE_LOCAL_UAVS` and returned
+    /// on [`HostList::reset`]. Smaller buffers replaced mid-list stay alive
+    /// until reset.
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
@@ -1523,7 +1596,7 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer_local(alloc)?;
+        let (buffer, alloc) = take_local_uav(host()?, alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -1535,10 +1608,19 @@ impl HostList {
         Some(buffer)
     }
 
+    /// Suppresses `defer_gpu_write`'s `note_uav_dirty()` on this thread while
+    /// [`HostList::place_copy`] registers a copy whose destination buffer was
+    /// already synchronized to all shader/copy/indirect stages via `sync_buffers`.
+    pub(super) fn preserve_uav_sync(&self) -> PreserveUavSync {
+        let prev = IN_SYNCED_PLACE_COPY.with(|flag| flag.replace(true));
+        PreserveUavSync(prev)
+    }
+
     /// Records that a draw, dispatch, copy, or build may have written UAV/buffer
     /// memory since the last global UAV barrier on this list.
     pub(crate) fn note_uav_dirty(&self) {
-        self.uav_dirty.store(true, Ordering::Relaxed);
+        LIST_UAV_GEN[list_uav_slot(self)].fetch_add(1, Ordering::AcqRel);
+        self.uav_dirty.store(true, Ordering::Release);
     }
 
     /// Records that a global UAV barrier has just synchronized prior shader
@@ -1559,11 +1641,45 @@ impl HostList {
         self.uav_dirty.swap(false, Ordering::AcqRel)
     }
 
+    /// Filters `bufs` to the distinct buffers not yet synchronized for indirect
+    /// clamp compute reads at this list's current UAV-dirty generation, marking
+    /// newly synced buffers in `Deferred::uav_synced`. Returns `0` immediately
+    /// when `!self.is_uav_dirty()`.
+    pub(crate) fn filter_unsynced_uav_bufs<'a>(
+        &self,
+        bufs: &[&'a ID3D12Resource],
+        out: &mut [&'a ID3D12Resource],
+    ) -> usize {
+        if bufs.is_empty() || !self.is_uav_dirty() {
+            return 0;
+        }
+        let uav_gen = LIST_UAV_GEN[list_uav_slot(self)].load(Ordering::Acquire);
+        let mut deferred = self.deferred();
+        if deferred.uav_synced.0 != uav_gen {
+            deferred.uav_synced.0 = uav_gen;
+            deferred.uav_synced.1.clear();
+        }
+        let mut n = 0usize;
+        for &buf in bufs {
+            if n >= out.len() {
+                break;
+            }
+            let raw = buf.as_raw() as usize;
+            if !deferred.uav_synced.1.contains(&raw) {
+                deferred.uav_synced.1.push(raw);
+                out[n] = buf;
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Where the next batch of clamped records goes: a device-local buffer
-    /// the list keeps from recording to recording, the batch's place in it
-    /// and the state the buffer is in. Round-robins across 4 scratch buffers
-    /// so consecutive batches in a list avoid `INDIRECT_ARGUMENT -> UAV`
-    /// pipeline drain stalls waiting on earlier indirect draws.
+    /// popped from `SPARE_LOCAL_UAVS` and returned on [`HostList::reset`],
+    /// the batch's place in it, and the state the buffer is in. Round-robins
+    /// across 4 scratch buffers so consecutive batches in a list avoid
+    /// `INDIRECT_ARGUMENT -> UAV` pipeline drain stalls waiting on earlier
+    /// indirect draws.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
         const RING: usize = 4;
@@ -1575,7 +1691,7 @@ impl HostList {
         let slot = (in_bank / RING) as u32;
         while args.0.len() <= buf_idx {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer_local(size)?;
+            let (made, _) = take_local_uav(host()?, size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }

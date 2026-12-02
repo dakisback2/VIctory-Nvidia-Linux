@@ -60,6 +60,134 @@ fn lane_regions(
     lane_regions_impl(p, st, waterfall_reads, false)
 }
 
+/// Exact O(V + E) post-dominator tree over `succ` (virtual exit `n` connected to
+/// every exitless block), matching the bitset fixed-point post-dominators 100%
+/// identically including blocks that cannot reach any exit (infinite loops).
+struct PostDom {
+    n: usize,
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+}
+
+impl PostDom {
+    fn build(succ: &[Vec<usize>]) -> Self {
+        let n = succ.len();
+        let exit = n;
+        let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, s) in succ.iter().enumerate() {
+            if s.is_empty() {
+                rev[exit].push(b);
+            } else {
+                for &t in s {
+                    rev[t].push(b);
+                }
+            }
+        }
+        // Reverse postorder from `exit` in the reverse CFG.
+        let mut seen = vec![false; n + 1];
+        let mut post = Vec::with_capacity(n + 1);
+        let mut stack = vec![(exit, 0usize)];
+        seen[exit] = true;
+        while let Some(top) = stack.last_mut() {
+            let (u, k) = *top;
+            top.1 += 1;
+            match rev[u].get(k) {
+                Some(&v) if !seen[v] => {
+                    seen[v] = true;
+                    stack.push((v, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(u);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let mut rpo = vec![usize::MAX; n + 1];
+        for (i, &u) in post.iter().enumerate() {
+            rpo[u] = i;
+        }
+        // Cooper-Harvey-Kennedy immediate post-dominators on the reverse CFG.
+        let mut ipdom = vec![usize::MAX; n + 1];
+        ipdom[exit] = exit;
+        let intersect = |ipdom: &[usize], mut a: usize, mut b: usize| -> usize {
+            while a != b {
+                while rpo[a] > rpo[b] {
+                    a = ipdom[a];
+                }
+                while rpo[b] > rpo[a] {
+                    b = ipdom[b];
+                }
+            }
+            a
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &post[1..] {
+                let mut new_d = if succ[b].is_empty() { exit } else { usize::MAX };
+                for &t in &succ[b] {
+                    if ipdom[t] != usize::MAX {
+                        new_d = if new_d == usize::MAX {
+                            t
+                        } else {
+                            intersect(&ipdom, t, new_d)
+                        };
+                    }
+                }
+                if new_d != usize::MAX && ipdom[b] != new_d {
+                    ipdom[b] = new_d;
+                    changed = true;
+                }
+            }
+        }
+        // Euler tour on the `ipdom` tree for O(1) ancestry queries.
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for &b in &post[1..] {
+            let p = ipdom[b];
+            if p != usize::MAX && p != b {
+                children[p].push(b);
+            }
+        }
+        let mut tin = vec![u32::MAX; n + 1];
+        let mut tout = vec![0u32; n + 1];
+        let mut timer = 0u32;
+        let mut dfs = vec![(exit, 0usize)];
+        tin[exit] = timer;
+        timer += 1;
+        while let Some((u, ci)) = dfs.last_mut() {
+            let u = *u;
+            if *ci < children[u].len() {
+                let c = children[u][*ci];
+                *ci += 1;
+                tin[c] = timer;
+                timer += 1;
+                dfs.push((c, 0));
+            } else {
+                tout[u] = timer;
+                dfs.pop();
+            }
+        }
+        Self { n, tin, tout }
+    }
+
+    /// True iff `cand` strictly post-dominates `d` (matching `cand != d && pdom[d][cand]`).
+    #[inline]
+    fn strictly_postdom(&self, cand: usize, d: usize) -> bool {
+        if cand == d {
+            return false;
+        }
+        let td = self.tin[d];
+        if td == u32::MAX {
+            // `d` cannot reach any exit; bitset `pdom[d]` stays all-1s (`full`).
+            return true;
+        }
+        let tc = self.tin[cand];
+        cand < self.n && tc != u32::MAX && tc <= td && self.tout[d] <= self.tout[cand]
+    }
+}
+
 fn lane_regions_impl(
     p: &Program,
     st: &Structured,
@@ -79,46 +207,16 @@ fn lane_regions_impl(
             LaneExit::Indirect => return None,
         }
     }
-    // post-dominators (bitsets; a virtual exit after every End)
-    let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n)
-        .map(|b| {
-            if succ[b].is_empty() {
-                let mut v = vec![0; words];
-                v[b / 64] |= 1 << (b % 64);
-                v
-            } else {
-                full.clone()
-            }
-        })
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            if succ[b].is_empty() {
-                continue;
-            }
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
-                }
-            }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
-                changed = true;
-            }
-        }
-    }
+    let pdom = PostDom::build(&succ);
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let rpo = crate::ir::reverse_postorder(&p.blocks);
     let local_waves = LOCAL_WAVES.get();
     let mut uniform_cmps: HashSet<Value> = HashSet::new();
+    let mut seen_stamp = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut stack: Vec<usize> = Vec::new();
     loop {
-        let mut regions = Vec::new();
+        let mut regions: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         for (d, e) in st.exits.iter().enumerate() {
             let LaneExit::Branch { when, .. } = *e else { continue };
             let uniform_branch = st.wide.contains(&d)
@@ -135,23 +233,46 @@ fn lane_regions_impl(
             // a divergent loop whose back edge returns to `d` (including a
             // self-loop or a loop latch) marks `d` and the whole loop body as
             // divergent rather than treating `d` as an all-lane block.
-            let mut seen = vec![false; n];
-            let mut stack: Vec<usize> = succ[d].clone();
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen_stamp.fill(0);
+                stamp = 1;
+            }
+            stack.clear();
+            stack.extend(succ[d].iter().copied());
+            let mut members = Vec::new();
+            let mut has_self = false;
             while let Some(b) = stack.pop() {
-                if seen[b] || (b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1) {
+                if seen_stamp[b] == stamp || pdom.strictly_postdom(b, d) {
                     continue;
                 }
-                seen[b] = true;
+                seen_stamp[b] = stamp;
+                members.push(b);
+                if b == d {
+                    has_self = true;
+                }
                 stack.extend(succ[b].iter().copied());
             }
-            regions.push((d, seen));
+            regions.push((d, members, has_self));
         }
+        let materialize = |regions: Vec<(usize, Vec<usize>, bool)>| -> Vec<(usize, Vec<bool>)> {
+            regions
+                .into_iter()
+                .map(|(d, members, _)| {
+                    let mut mask = vec![false; n];
+                    for b in members {
+                        mask[b] = true;
+                    }
+                    (d, mask)
+                })
+                .collect()
+        };
         if (!p.wave64 && !ordered_lds) || regions.is_empty() {
-            return Some(regions);
+            return Some(materialize(regions));
         }
         let mut all = vec![true; n];
-        for (_, region) in &regions {
-            for b in (0..n).filter(|&b| region[b]) {
+        for (_, members, _) in &regions {
+            for &b in members {
                 all[b] = false;
             }
         }
@@ -419,14 +540,14 @@ fn lane_regions_impl(
         // wave-uniform under `cand_all`, induction over loop iterations proves `d` is uniform.
         if next_cmps.len() == uniform_cmps.len() {
             let mut cover = vec![0usize; n];
-            for (_, region) in &regions {
-                for b in (0..n).filter(|&b| region[b]) {
+            for (_, members, _) in &regions {
+                for &b in members {
                     cover[b] += 1;
                 }
             }
-            for (d, region) in &regions {
-                let isolated = (0..n).all(|b| !region[b] || cover[b] == 1);
-                if !isolated || !region[*d] {
+            let mut cand_all = all.clone();
+            for (d, members, has_self) in &regions {
+                if !*has_self || !members.iter().all(|&b| cover[b] == 1) {
                     continue;
                 }
                 let LaneExit::Branch { when, .. } = st.exits[*d] else { continue };
@@ -434,10 +555,15 @@ fn lane_regions_impl(
                 if !sup.iter().any(|a| matches!(a, Atom::Lane(_))) {
                     continue;
                 }
-                let cand_all: Vec<bool> = (0..n).map(|b| all[b] || region[b]).collect();
+                for &b in members {
+                    cand_all[b] = true;
+                }
                 let (u_s, u_scc, u_v) = discover_uniform(&cand_all);
+                for &b in members {
+                    cand_all[b] = all[b];
+                }
                 let mut cand_cmps = next_cmps.clone();
-                for b in (0..n).filter(|&b| region[b]) {
+                for &b in members {
                     for i in 0..p.blocks[b].insts.len() {
                         if let Some(lo) = cmp_is_uniform(b, i, &u_s, &u_v) {
                             cand_cmps.insert(lo);
@@ -459,7 +585,7 @@ fn lane_regions_impl(
             }
         }
         if next_cmps.len() == uniform_cmps.len() {
-            return Some(regions);
+            return Some(materialize(regions));
         }
         uniform_cmps = next_cmps;
     }
@@ -616,39 +742,7 @@ pub(crate) fn wide_is_uniform_safe(
             }
         }
     }
-    let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n)
-        .map(|b| {
-            if succ[b].is_empty() {
-                let mut v = vec![0; words];
-                v[b / 64] |= 1 << (b % 64);
-                v
-            } else {
-                full.clone()
-            }
-        })
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            if succ[b].is_empty() {
-                continue;
-            }
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
-                }
-            }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
-                changed = true;
-            }
-        }
-    }
+    let pdom = PostDom::build(&succ);
     // Record defining block, whether the definition is divergent (non-all-lane or PHI with
     // a non-all-lane predecessor), and its reads.
     let mut def_info: HashMap<Value, (usize, &'static str, bool)> = HashMap::new();
@@ -667,6 +761,9 @@ pub(crate) fn wide_is_uniform_safe(
         }
     }
     let wf: HashSet<Value> = waterfall_reads.iter().copied().collect();
+    let mut seen_stamp = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut stack: Vec<usize> = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         if st.wide.contains(&d) {
             continue;
@@ -679,14 +776,19 @@ pub(crate) fn wide_is_uniform_safe(
             continue;
         }
         // Does this uniform branch's region contain any all-lane sync/wide block?
-        let mut seen = vec![false; n];
-        let mut stack = succ[d].clone();
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            seen_stamp.fill(0);
+            stamp = 1;
+        }
+        stack.clear();
+        stack.extend(succ[d].iter().copied());
         let mut wraps_sync = false;
         while let Some(b) = stack.pop() {
-            if seen[b] || (b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1) {
+            if seen_stamp[b] == stamp || pdom.strictly_postdom(b, d) {
                 continue;
             }
-            seen[b] = true;
+            seen_stamp[b] = stamp;
             if all[b] && sync_block[b] {
                 wraps_sync = true;
                 break;
@@ -798,11 +900,42 @@ fn is_uniform_srv_source(
     }
 }
 
+struct ImpliesCache<'a> {
+    st: &'a Structured,
+    meets: crate::structure::Meets,
+    direct: HashMap<(Bool, Bool), bool>,
+}
+
+impl<'a> ImpliesCache<'a> {
+    fn new(st: &'a Structured) -> Self {
+        Self {
+            st,
+            meets: crate::structure::Meets::default(),
+            direct: HashMap::new(),
+        }
+    }
+
+    fn direct_implies(&mut self, a: Bool, b: Bool) -> bool {
+        if a == b || a == Bool::FALSE || b == Bool::TRUE {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        if let Some(&r) = self.direct.get(&(a, b)) {
+            return r;
+        }
+        let r = !self.st.bools.meet_seen(&[(a, true), (b, false)], &mut self.meets);
+        self.direct.insert((a, b), r);
+        r
+    }
+}
+
 /// Proves inductive upper bounds `phi_bool => G` for mask PHIs in loops (including
 /// mutually inductive `(EXEC, saved_mask)` PHI pairs): if every incoming edge of every
 /// PHI in a set `S` implies either `G` directly or some `p ∈ S`, then by induction over
 /// loop iterations every `p ∈ S` implies `G` whenever the loop is entered.
-fn mask_phi_bounds(p: &Program, st: &Structured) -> HashMap<Bool, Vec<Bool>> {
+fn mask_phi_bounds(p: &Program, st: &Structured, cache: &mut ImpliesCache<'_>) -> HashMap<Bool, Vec<Bool>> {
     let mut phis: Vec<(Bool, Vec<Bool>)> = Vec::new();
     let mut candidates: Vec<Bool> = Vec::new();
     let mut cand_seen: HashSet<Bool> = HashSet::new();
@@ -846,11 +979,8 @@ fn mask_phi_bounds(p: &Program, st: &Structured) -> HashMap<Bool, Vec<Bool>> {
                     continue;
                 }
                 let ok = args.iter().all(|&m| {
-                    m == g
-                        || !st.bools.meet(&[(m, true), (g, false)])
-                        || in_set
-                            .iter()
-                            .any(|&q| m == q || !st.bools.meet(&[(m, true), (q, false)]))
+                    cache.direct_implies(m, g)
+                        || in_set.iter().any(|&q| cache.direct_implies(m, q))
                 });
                 if !ok {
                     in_set.remove(&pb);
@@ -870,8 +1000,13 @@ fn mask_phi_bounds(p: &Program, st: &Structured) -> HashMap<Bool, Vec<Bool>> {
 
 /// Whether lane-mask `a` implies lane-mask `b` (`a => b`), either directly in `st.bools`
 /// or through proven inductive loop-PHI bounds (`bounds`).
-fn mask_implies(st: &Structured, bounds: &HashMap<Bool, Vec<Bool>>, a: Bool, b: Bool) -> bool {
-    if a == b || !st.bools.meet(&[(a, true), (b, false)]) {
+fn mask_implies(
+    cache: &mut ImpliesCache<'_>,
+    bounds: &HashMap<Bool, Vec<Bool>>,
+    a: Bool,
+    b: Bool,
+) -> bool {
+    if cache.direct_implies(a, b) {
         return true;
     }
     if bounds.is_empty() {
@@ -881,9 +1016,9 @@ fn mask_implies(st: &Structured, bounds: &HashMap<Bool, Vec<Bool>>, a: Bool, b: 
     let mut seen: HashSet<Bool> = HashSet::from([a]);
     while let Some(cur) = work.pop() {
         for (&pb, gs) in bounds {
-            if cur == pb || !st.bools.meet(&[(cur, true), (pb, false)]) {
+            if cache.direct_implies(cur, pb) {
                 for &g in gs {
-                    if g == b || !st.bools.meet(&[(g, true), (b, false)]) {
+                    if cache.direct_implies(g, b) {
                         return true;
                     }
                     if seen.insert(g) {
@@ -905,11 +1040,11 @@ fn mask_implies(st: &Structured, bounds: &HashMap<Bool, Vec<Bool>>, a: Bool, b: 
 fn diamond_dead_when_guard_false(
     p: &Program,
     st: &Structured,
+    cache: &mut ImpliesCache<'_>,
     bounds: &HashMap<Bool, Vec<Bool>>,
     rb: usize,
     g: Bool,
 ) -> bool {
-    let implies_g = |m: Bool| mask_implies(st, bounds, m, g);
     let Exit::Branch { taken, not_taken } = p.blocks[rb].exit else {
         return false;
     };
@@ -946,13 +1081,13 @@ fn diamond_dead_when_guard_false(
             }
             Fields::Valu(_)
                 if (name.starts_with("v_cmp_") || name.starts_with("v_cmpx_"))
-                    && st.guards[body][bi].is_some_and(implies_g)
+                    && st.guards[body][bi].is_some_and(|m| mask_implies(cache, bounds, m, g))
                     && inst.writes.iter().all(|&(_, w)| {
                         st.masks
                             .get(&w)
                             .or_else(|| st.highs.get(&w).and_then(|lo| st.masks.get(lo)))
                             .copied()
-                            .is_some_and(implies_g)
+                            .is_some_and(|m| mask_implies(cache, bounds, m, g))
                     }) =>
             {
                 for &(_, w) in &inst.writes {
@@ -966,7 +1101,7 @@ fn diamond_dead_when_guard_false(
                 if !name.starts_with("v_cmp")
                     && !name.starts_with("v_cmpx")
                     && !name.contains("lane")
-                    && st.guards[body][bi].is_some_and(implies_g) =>
+                    && st.guards[body][bi].is_some_and(|m| mask_implies(cache, bounds, m, g)) =>
             {
                 for &(reg, w) in &inst.writes {
                     if matches!(reg, Reg::V(_)) {
@@ -1026,12 +1161,12 @@ fn diamond_dead_when_guard_false(
 fn dead_when_guard_false(
     p: &Program,
     st: &Structured,
+    cache: &mut ImpliesCache<'_>,
     bounds: &HashMap<Bool, Vec<Bool>>,
     _b: usize,
     g: Bool,
     val: Value,
 ) -> bool {
-    let implies_g = |m: Bool| mask_implies(st, bounds, m, g);
     let mut work = vec![val];
     let mut seen: HashSet<Value> = HashSet::from([val]);
     while let Some(v) = work.pop() {
@@ -1046,15 +1181,16 @@ fn dead_when_guard_false(
                     continue;
                 }
                 let name = inst.name();
-                let exec_implies_g = st.guards[rb][ri].is_some_and(implies_g)
+                let exec_implies_g = st.guards[rb][ri]
+                    .is_some_and(|m| mask_implies(cache, bounds, m, g))
                     || inst
                         .read(Reg::S(EXEC))
                         .and_then(|e| st.masks.get(&e).copied())
-                        .is_some_and(implies_g);
+                        .is_some_and(|m| mask_implies(cache, bounds, m, g));
                 match &inst.fields {
                     Fields::Sopp { .. }
                         if matches!(name, "s_cbranch_scc0" | "s_cbranch_scc1")
-                            && diamond_dead_when_guard_false(p, st, bounds, rb, g) => {}
+                            && diamond_dead_when_guard_false(p, st, cache, bounds, rb, g) => {}
                     Fields::Sop { .. }
                         if !matches!(name, "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
                             && !name.starts_with("s_cbranch")
@@ -1070,14 +1206,14 @@ fn dead_when_guard_false(
                             .writes
                             .first()
                             .and_then(|&(_, w)| st.masks.get(&w).copied())
-                            .is_some_and(implies_g);
+                            .is_some_and(|m| mask_implies(cache, bounds, m, g));
                         for &(reg, w) in &inst.writes {
                             let zero_when_g_false = st
                                 .masks
                                 .get(&w)
                                 .or_else(|| st.highs.get(&w).and_then(|lo| st.masks.get(lo)))
                                 .copied()
-                                .is_some_and(implies_g)
+                                .is_some_and(|m| mask_implies(cache, bounds, m, g))
                                 || (reg == Reg::Scc && primary_mask_zero);
                             if !zero_when_g_false && seen.insert(w) {
                                 work.push(w);
@@ -1092,7 +1228,7 @@ fn dead_when_guard_false(
                                     .get(&w)
                                     .or_else(|| st.highs.get(&w).and_then(|lo| st.masks.get(lo)))
                                     .copied()
-                                    .is_some_and(implies_g)
+                                    .is_some_and(|m| mask_implies(cache, bounds, m, g))
                             }) => {}
                     Fields::Valu(_)
                     | Fields::Buffer { .. }
@@ -1132,7 +1268,26 @@ pub(super) fn lane_uniform(
     HashMap<Value, (Value, bool)>,
 ) {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let phi_bounds = mask_phi_bounds(p, st);
+    let has_guarded_rfl = p.blocks.iter().enumerate().any(|(b, blk)| {
+        blk.insts.iter().enumerate().any(|(i, inst)| {
+            st.guards[b][i].is_some() && inst.name() == "v_readfirstlane_b32"
+        })
+    });
+    let has_cselect_mask = p.blocks.iter().any(|blk| {
+        blk.insts.iter().any(|inst| {
+            inst.name() == "s_cselect_b64"
+                && inst
+                    .writes
+                    .first()
+                    .is_some_and(|w| st.masks.contains_key(&w.1))
+        })
+    });
+    let mut cache = ImpliesCache::new(st);
+    let phi_bounds = if has_guarded_rfl || has_cselect_mask {
+        mask_phi_bounds(p, st, &mut cache)
+    } else {
+        HashMap::new()
+    };
     // Greatest fixed point of non-mask scalar/SCC values proven identical across both
     // 32-lane host halves: excludes waterfall reads, non-all-lane lane reads, and PHIs
     // merged across divergent branches.
@@ -1273,6 +1428,9 @@ pub(super) fn lane_uniform(
                 continue;
             }
             if let Some(g) = st.guards[b][i] {
+                if !has_guarded_rfl {
+                    continue;
+                }
                 if name == "v_readfirstlane_b32"
                     && let Fields::Valu(v) = &inst.fields
                     && let Some(&Operand::Vector { reg, .. }) = v.src.first()
@@ -1280,10 +1438,11 @@ pub(super) fn lane_uniform(
                 {
                     let gx_ok = guarded
                         .get(&x)
-                        .is_some_and(|&gx| mask_implies(st, &phi_bounds, g, gx));
+                        .is_some_and(|&gx| mask_implies(&mut cache, &phi_bounds, g, gx));
                     let dst_opt = inst.writes.first().map(|w| w.1);
-                    let dead_ok = dst_opt
-                        .is_some_and(|dst| dead_when_guard_false(p, st, &phi_bounds, b, g, dst));
+                    let dead_ok = dst_opt.is_some_and(|dst| {
+                        dead_when_guard_false(p, st, &mut cache, &phi_bounds, b, g, dst)
+                    });
                     if gx_ok && dead_ok {
                         let dst = dst_opt.unwrap();
                         guarded_firstlanes.insert(dst);
@@ -1318,9 +1477,9 @@ pub(super) fn lane_uniform(
                         dwords == 1
                             && inst.read(Reg::V(reg)).is_some_and(|x| {
                                 same.contains(&x)
-                                    || guarded
-                                        .get(&x)
-                                        .is_some_and(|&gx| mask_implies(st, &phi_bounds, g, gx))
+                                    || guarded.get(&x).is_some_and(|&gx| {
+                                        mask_implies(&mut cache, &phi_bounds, g, gx)
+                                    })
                             })
                     }
                     Operand::Scalar { code, .. } if code != NULL => {
@@ -1329,9 +1488,9 @@ pub(super) fn lane_uniform(
                                 || same.contains(&x)
                                 || (name == "v_cndmask_b32"
                                     && idx == 2
-                                    && guarded_masks
-                                        .get(&x)
-                                        .is_some_and(|&(gd, _, _)| mask_implies(st, &phi_bounds, g, gd)))
+                                    && guarded_masks.get(&x).is_some_and(|&(gd, _, _)| {
+                                        mask_implies(&mut cache, &phi_bounds, g, gd)
+                                    }))
                         })
                     }
                     _ => true,
@@ -1415,9 +1574,9 @@ pub(super) fn lane_uniform(
                             || same.contains(&x)
                             || (name == "v_cndmask_b32"
                                 && idx == 2
-                                && guarded_masks
-                                    .get(&x)
-                                    .is_some_and(|&(gd, _, _)| mask_implies(st, &phi_bounds, exec_here, gd)))
+                                && guarded_masks.get(&x).is_some_and(|&(gd, _, _)| {
+                                    mask_implies(&mut cache, &phi_bounds, exec_here, gd)
+                                }))
                     })
                 }
                 _ => true,
@@ -1439,4 +1598,100 @@ pub(super) fn lane_uniform(
         )
     };
     (same, guarded_uniform, guarded_firstlanes, guarded_mask_scc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PostDom;
+
+    fn reference_bitset_pdom(succ: &[Vec<usize>]) -> Vec<Vec<bool>> {
+        let n = succ.len();
+        let mut pdom = vec![vec![true; n]; n];
+        for (b, s) in succ.iter().enumerate() {
+            if s.is_empty() {
+                pdom[b] = vec![false; n];
+                pdom[b][b] = true;
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 0..n {
+                if succ[b].is_empty() {
+                    continue;
+                }
+                let mut next = vec![true; n];
+                for &t in &succ[b] {
+                    for k in 0..n {
+                        next[k] &= pdom[t][k];
+                    }
+                }
+                next[b] = true;
+                if next != pdom[b] {
+                    pdom[b] = next;
+                    changed = true;
+                }
+            }
+        }
+        pdom
+    }
+
+    #[test]
+    fn post_dom_matches_bitset_on_diamonds_loops_and_infinite_loops() {
+        let graphs: &[(&str, Vec<Vec<usize>>)] = &[
+            // 1. Simple diamond with single exit
+            ("diamond", vec![vec![1, 2], vec![3], vec![3], vec![]]),
+            // 2. Multi-exit branch (one arm returns early, one merges)
+            ("multi_exit", vec![vec![1, 2], vec![3], vec![], vec![4], vec![]]),
+            // 3. Reducible loop with preheader and exit
+            ("reducible_loop", vec![vec![1], vec![2, 3], vec![1], vec![]]),
+            // 4. Irreducible two-entry loop with exit
+            (
+                "irreducible_loop",
+                vec![vec![1, 2], vec![2, 3], vec![1, 3], vec![]],
+            ),
+            // 5. Branch where one arm enters an exitless infinite loop and the other exits
+            (
+                "branch_to_inf_loop",
+                vec![vec![1, 2], vec![1], vec![3], vec![]],
+            ),
+            // 6. Two-node exitless infinite loop reachable from entry, plus disconnected exit
+            (
+                "two_node_inf_loop",
+                vec![vec![1, 3], vec![2], vec![1], vec![4], vec![]],
+            ),
+            // 7. Pure infinite loop (zero exits in whole graph)
+            ("no_exits", vec![vec![1], vec![0]]),
+            // 8. Complex nested diamond + loop + early return + infinite-loop side trap
+            (
+                "nested_mixed",
+                vec![
+                    vec![1, 2], // 0
+                    vec![3, 4], // 1
+                    vec![4, 5], // 2
+                    vec![6],    // 3 -> trap
+                    vec![7, 8], // 4 -> loop header
+                    vec![],     // 5 -> early exit
+                    vec![6],    // 6 -> self-loop trap
+                    vec![4, 8], // 7 -> loop latch
+                    vec![],     // 8 -> main exit
+                ],
+            ),
+        ];
+
+        for (name, succ) in graphs {
+            let ref_pdom = reference_bitset_pdom(succ);
+            let fast = PostDom::build(succ);
+            for (d, row) in ref_pdom.iter().enumerate() {
+                for (cand, &in_pdom) in row.iter().enumerate() {
+                    let want = cand != d && in_pdom;
+                    let got = fast.strictly_postdom(cand, d);
+                    assert_eq!(
+                        got, want,
+                        "PostDom mismatch on {name}: cand={cand}, d={d} (got={got}, want={want})"
+                    );
+                }
+            }
+        }
+    }
 }

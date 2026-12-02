@@ -310,6 +310,8 @@ impl Timer {
     }
 
     fn run(&self) {
+        super::kernel::pin_host_worker_off_title_ccd();
+        let mut ready = Vec::new();
         let mut entries = lock(&self.entries);
         loop {
             let Some(next_due) = entries.peek().map(|e| e.due) else {
@@ -326,14 +328,14 @@ impl Timer {
                     .0;
                 continue;
             }
-            let mut ready = Vec::new();
+            ready.clear();
             while entries.peek().is_some_and(|e| e.due <= now) {
                 if let Some(entry) = entries.pop() {
                     ready.push(entry);
                 }
             }
             drop(entries);
-            for entry in ready {
+            for entry in ready.drain(..) {
                 // Gone if the queue was terminated meanwhile, which canceled it.
                 let task = lock(&entry.queue.delayed).remove(&entry.id);
                 if let Some(task) = task {

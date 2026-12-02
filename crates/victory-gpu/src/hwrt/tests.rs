@@ -892,3 +892,93 @@ fn hwrt_wave2_fast_decoders_parallel_batch_and_tlas_cap_hysteresis() {
     title_memory_freed(base_va as usize, 0x1_0000);
     let _ = (&mib, &q24_buf);
 }
+
+/// Verifies Wave 3 HWRT upgrades on RTX 5080:
+/// - Persistent versioned [`TableRing`] reuses the already-resident ring slot
+///   with zero redundant WC upload when `as_map_version` is unchanged.
+/// - Enhanced `D3D12_BUFFER_BARRIER` / `D3D12_GLOBAL_BARRIER` paths across BLAS
+///   build, TLAS remap (`g_table` + `g_meta`), and TLAS build execute cleanly
+///   with zero device removal.
+#[test]
+fn hwrt_wave3_table_ring_hits_and_enhanced_barriers() {
+    let Some(host) = crate::host::host() else { return };
+    let Some(mgr) = manager() else { return };
+
+    // 1. Verify `TableRing` fast-path hit when `as_map_version` stays stable.
+    let list = host.new_list().expect("new_list");
+    let ring = mgr.ensure_table_ring(&list, 4096).expect("ensure_table_ring");
+    assert!(ring.slot_cap >= TABLE_RING_MIN_CAP);
+    let _ = mgr.publish_blas_table(&ring, None);
+    let ver_before = mgr.as_map_version.load(Ordering::Acquire);
+    let hits_before = STATS[14].load(Ordering::Relaxed);
+    let (off1, mask1) = mgr.publish_blas_table(&ring, None);
+    let (off2, mask2) = mgr.publish_blas_table(&ring, None);
+    let ver_after = mgr.as_map_version.load(Ordering::Acquire);
+    if ver_before == ver_after {
+        assert_eq!((off1, mask1), (off2, mask2), "unchanged version must reuse exact ring slot");
+        assert!(
+            STATS[14].load(Ordering::Relaxed) > hits_before,
+            "unchanged version must record TableRing fast-path hits"
+        );
+    }
+
+    // 2. End-to-end BLAS + 2× TLAS build exercising `TableRing` + `g_meta` +
+    //    Enhanced RT barriers on the live GPU.
+    let mut verts: [f32; 9] = [0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+    let vb_va = verts.as_mut_ptr() as u64;
+    let blas_va = 0x5600_0000u64;
+    let tlas_va = 0x5600_2000u64;
+    let mut inst = [0u8; 64];
+    inst[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+    inst[20..24].copy_from_slice(&1.0f32.to_le_bytes());
+    inst[40..44].copy_from_slice(&1.0f32.to_le_bytes());
+    inst[48..52].copy_from_slice(&0xFF00_0001u32.to_le_bytes()); // InstanceMask = 0xFF
+    inst[56..64].copy_from_slice(&blas_va.to_le_bytes());
+    let inst_va = inst.as_mut_ptr() as u64;
+
+    let mut draw_state = crate::draw::State::default();
+    let blas_build = OwnedBuild {
+        dest_va: blas_va,
+        source_va: 0,
+        is_tlas: false,
+        is_rehydrate: false,
+        flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+        num_descs: 1,
+        instance_descs_va: 0,
+        geometries: vec![OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: 0,
+            index_format: 0,
+            vertex_format: 6, // R32G32B32_FLOAT
+            index_count: 0,
+            vertex_count: 3,
+            index_buffer: 0,
+            vertex_buffer: vb_va,
+            vertex_stride: 12,
+        }],
+        postbuild: Vec::new(),
+    };
+    let tlas_build = OwnedBuild {
+        dest_va: tlas_va,
+        source_va: 0,
+        is_tlas: true,
+        is_rehydrate: false,
+        flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+        num_descs: 1,
+        instance_descs_va: inst_va,
+        geometries: Vec::new(),
+        postbuild: Vec::new(),
+    };
+    mgr.execute_blas_batch(&list, &[blas_build]);
+    mgr.execute_build(&list, &mut draw_state, &tlas_build);
+    mgr.execute_build(&list, &mut draw_state, &tlas_build);
+    unsafe { list.list.Close().expect("Close") };
+    host.execute(&[&list]);
+    assert!(
+        mgr.as_map.read().unwrap_or_else(|e| e.into_inner()).contains_key(&tlas_va),
+        "TLAS built through TableRing + Enhanced Barriers must be tracked"
+    );
+    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    title_memory_freed(blas_va as usize, 0x1_0000);
+    let _ = (&verts, &inst);
+}

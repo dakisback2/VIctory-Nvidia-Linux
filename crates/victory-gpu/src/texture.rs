@@ -47,7 +47,7 @@ pub(crate) struct Staging {
     size: u64,
     data: *mut u8,
     fp: Arc<StagingFootprints>,
-    layout: victory_formats::texture::Layout,
+    layout: Arc<victory_formats::texture::Layout>,
     /// Mips per array slice, of the title's texture.
     mips: u32,
     /// The first of them that is read and uploaded
@@ -209,6 +209,59 @@ fn cached_footprints(
     let mut map = STAGING_FOOTPRINTS.write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     Some(map.entry(key).or_insert(entry).clone())
+}
+
+/// Key of every initialized `ResourceDesc` field read by
+/// `crate::resource::texture_layout`:
+/// `(dimension, width, height, depth_and_mips, format, sample_count, layout, flags & 3)`.
+type LayoutKey = (u32, u64, u32, u32, u32, u32, u32, u32);
+
+/// Caches plane-0 console texture layouts across repeated `unchanged`,
+/// `title_span`, and `staging` lookups (~900k+ calls per 120 s run, only
+/// ~300–600 distinct texture shapes).
+static LAYOUT_CACHE: RwLock<Option<HashMap<LayoutKey, Arc<victory_formats::texture::Layout>>>> =
+    RwLock::new(None);
+
+fn layout_key(desc: &crate::resource::ResourceDesc) -> LayoutKey {
+    const _: () = assert!(size_of::<crate::resource::ResourceDesc>() == 56);
+    const _: () = assert!(align_of::<crate::resource::ResourceDesc>() == 8);
+    let base = std::ptr::from_ref(desc).cast::<u8>();
+    // SAFETY: `ResourceDesc` is `#[repr(C)]` with exact D3D12_RESOURCE_DESC ABI:
+    // dimension@0 (u32), alignment@8 (u64), width@16 (u64), height@24 (u32),
+    // depth_or_array_size@28 (u16) + mip_levels@30 (u16), format@32 (u32),
+    // sample_count@36 (u32), sample_quality@40 (u32), layout@44 (u32), flags@48 (u32).
+    // Only initialized fields are read (struct padding at 4..8 and 52..56 is skipped).
+    unsafe {
+        let dimension = base.cast::<u32>().read();
+        let width = base.byte_add(16).cast::<u64>().read();
+        let height = base.byte_add(24).cast::<u32>().read();
+        let depth_or_array = base.byte_add(28).cast::<u16>().read();
+        let mip_levels = base.byte_add(30).cast::<u16>().read();
+        let depth_and_mips = u32::from(depth_or_array) | (u32::from(mip_levels) << 16);
+        let format = base.byte_add(32).cast::<u32>().read();
+        let sample_count = base.byte_add(36).cast::<u32>().read();
+        let layout = base.byte_add(44).cast::<u32>().read();
+        let flags = base.byte_add(48).cast::<u32>().read() & 0x3;
+        (dimension, width, height, depth_and_mips, format, sample_count, layout, flags)
+    }
+}
+
+fn cached_layout(desc: &crate::resource::ResourceDesc) -> Option<Arc<victory_formats::texture::Layout>> {
+    let key = layout_key(desc);
+    {
+        let map = LAYOUT_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(layout) = map.as_ref().and_then(|m| m.get(&key)) {
+            return Some(layout.clone());
+        }
+    }
+    let texture = crate::resource::texture_layout(desc)?;
+    let layout = Arc::new(texture.planes.into_iter().next()?.layout);
+    let mut map = LAYOUT_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if map.len() >= 8192 {
+        return Some(layout);
+    }
+    Some(map.entry(key).or_insert(layout).clone())
 }
 
 #[inline]
@@ -951,19 +1004,33 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: eight
-/// AES-NI lanes over 128 bytes at a time (when supported) or four
-/// folded-multiplication lanes over 64 bytes at a time. (Not a cryptographic
-/// digest, which took 0.27 ms/MB; nobody crafts colliding textures.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
+/// 512-bit VAES lanes over 256 bytes at a time (AVX-512F+VAES), eight 128-bit
+/// AES-NI lanes over 128 bytes at a time, or four folded-multiplication scalar
+/// lanes over 64 bytes at a time. (Not a cryptographic digest, which took
+/// 0.27 ms/MB; nobody crafts colliding textures.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
     #[cfg(target_arch = "x86_64")]
     {
-        // 0: uninitialised, 1: scalar, 2: AES-NI.
+        // 0: uninitialised, 1: scalar, 2: AES-NI, 3: AVX-512F+VAES.
         static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
         let mut mode = MODE.load(AtomicOrdering::Relaxed);
         if mode == 0 {
-            mode = if std::is_x86_feature_detected!("aes") { 2 } else { 1 };
+            mode = if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("vaes")
+                && std::is_x86_feature_detected!("aes")
+            {
+                3
+            } else if std::is_x86_feature_detected!("aes") {
+                2
+            } else {
+                1
+            };
             MODE.store(mode, AtomicOrdering::Relaxed);
+        }
+        if mode == 3 {
+            // SAFETY: CPU support for `avx512f`, `vaes`, and `aes` was checked above.
+            return unsafe { digest_vaes512(bytes) };
         }
         if mode == 2 {
             // SAFETY: CPU support for `aes` was checked via `is_x86_feature_detected!`.
@@ -971,6 +1038,119 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         }
     }
     digest_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,vaes,aes")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn digest_vaes512(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+    let mut s0 = _mm512_set_epi64(
+        0xa076_1d64_78bd_642f_u64 as i64,
+        0xe703_7ed1_a0b4_28db_u64 as i64,
+        0x8ebc_6af0_9c88_c6e3_u64 as i64,
+        0x5899_65cc_7537_4cc3_u64 as i64,
+        0x1d8e_4e27_c47d_124f_u64 as i64,
+        0xeb44_acca_b455_d165_u64 as i64,
+        0x9e37_79b9_7f4a_7c15_u64 as i64,
+        0xc2b2_ae3d_27d4_eb4f_u64 as i64,
+    );
+    let mut s1 = _mm512_set_epi64(
+        0x517c_c1b7_2722_0a95_u64 as i64,
+        0x2545_f491_4f6c_dd1d_u64 as i64,
+        0x94d0_49bb_1331_11eb_u64 as i64,
+        0xbf58_476d_1ce4_e5b9_u64 as i64,
+        0xd1b5_4a32_d192_ed03_u64 as i64,
+        0x76b3_9e57_3a2b_c4d5_u64 as i64,
+        0x369d_ea0f_31a5_3f85_u64 as i64,
+        0xdb4f_0b91_75ae_2165_u64 as i64,
+    );
+    let mut s2 = _mm512_set_epi64(
+        0x243f_6a88_85a3_08d3_u64 as i64,
+        0x1319_8a2e_0370_7344_u64 as i64,
+        0xa409_3822_299f_31d0_u64 as i64,
+        0x082e_fa98_ec4e_6c89_u64 as i64,
+        0x4528_21e6_38d0_1377_u64 as i64,
+        0xbe54_66cf_34e9_0c6c_u64 as i64,
+        0xc0ac_29b7_c97c_50dd_u64 as i64,
+        0x3f84_d5b5_b547_0917_u64 as i64,
+    );
+    let mut s3 = _mm512_set_epi64(
+        0x9216_d5d9_8979_fb1b_u64 as i64,
+        0xd131_0ba6_98df_b5ac_u64 as i64,
+        0x2ffd_72db_d01a_dfb7_u64 as i64,
+        0xb8e1_afed_6a26_7e96_u64 as i64,
+        0xba7c_9045_f12c_7f99_u64 as i64,
+        0x24a1_9947_b391_6cf7_u64 as i64,
+        0x0801_f2e2_858e_fc16_u64 as i64,
+        0x6369_20d8_7157_4e69_u64 as i64,
+    );
+    let (blocks, rest) = bytes.as_chunks::<256>();
+    for block in blocks {
+        let p = block.as_ptr();
+        // SAFETY: `block` has 256 readable bytes; unaligned 512-bit loads are valid for any address.
+        unsafe {
+            s0 = _mm512_aesenc_epi128(s0, _mm512_loadu_si512(p.cast()));
+            s1 = _mm512_aesenc_epi128(s1, _mm512_loadu_si512(p.add(64).cast()));
+            s2 = _mm512_aesenc_epi128(s2, _mm512_loadu_si512(p.add(128).cast()));
+            s3 = _mm512_aesenc_epi128(s3, _mm512_loadu_si512(p.add(192).cast()));
+        }
+    }
+    if !rest.is_empty() {
+        let mut last = [0u8; 256];
+        last[..rest.len()].copy_from_slice(rest);
+        let p = last.as_ptr();
+        // SAFETY: `last` is a 256-byte stack array.
+        unsafe {
+            s0 = _mm512_aesenc_epi128(s0, _mm512_loadu_si512(p.cast()));
+            s1 = _mm512_aesenc_epi128(s1, _mm512_loadu_si512(p.add(64).cast()));
+            s2 = _mm512_aesenc_epi128(s2, _mm512_loadu_si512(p.add(128).cast()));
+            s3 = _mm512_aesenc_epi128(s3, _mm512_loadu_si512(p.add(192).cast()));
+        }
+    }
+    let len = bytes.len() as u64;
+    let len_v512 = _mm512_set_epi64(
+        len as i64,
+        len.wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64,
+        len.wrapping_mul(0x517c_c1b7_2722_0a95) as i64,
+        len.wrapping_mul(0x94d0_49bb_1331_11eb) as i64,
+        len.wrapping_mul(0xbf58_476d_1ce4_e5b9) as i64,
+        len.wrapping_mul(0xd1b5_4a32_d192_ed03) as i64,
+        len.wrapping_mul(0x369d_ea0f_31a5_3f85) as i64,
+        len.wrapping_mul(0xdb4f_0b91_75ae_2165) as i64,
+    );
+    let m0 = _mm512_aesenc_epi128(s0, _mm512_aesenc_epi128(s2, len_v512));
+    let m1 = _mm512_aesenc_epi128(s1, _mm512_aesenc_epi128(s3, len_v512));
+    let folded = _mm512_aesenc_epi128(m0, m1);
+    let mut lanes = [0u8; 64];
+    // SAFETY: `lanes` is a 64-byte stack array.
+    unsafe { _mm512_storeu_si512(lanes.as_mut_ptr().cast(), folded) };
+    let lp = lanes.as_ptr().cast::<__m128i>();
+    // SAFETY: `lanes` holds four contiguous 16-byte lanes.
+    let (l0, l1, l2, l3) = unsafe {
+        (
+            _mm_loadu_si128(lp),
+            _mm_loadu_si128(lp.add(1)),
+            _mm_loadu_si128(lp.add(2)),
+            _mm_loadu_si128(lp.add(3)),
+        )
+    };
+    let len_v = _mm_set_epi64x(
+        len as i64,
+        len.wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64,
+    );
+    let a = _mm_aesenc_si128(l0, _mm_aesenc_si128(l1, len_v));
+    let b = _mm_aesenc_si128(l2, _mm_aesenc_si128(l3, len_v));
+    let mut out = _mm_aesenc_si128(a, b);
+    out = _mm_aesenc_si128(out, _mm_xor_si128(a, len_v));
+    out = _mm_aesenc_si128(
+        out,
+        _mm_xor_si128(b, _mm_set1_epi64x(0x517c_c1b7_2722_0a95_u64 as i64)),
+    );
+    let mut raw = [0u8; 16];
+    // SAFETY: `raw` is a 16-byte stack array.
+    unsafe { _mm_storeu_si128(raw.as_mut_ptr().cast::<__m128i>(), out) };
+    Digest(u128::from_le_bytes(raw))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1488,7 +1668,7 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
+                return self.refresh_unlocked(last, size, blind);
             };
             mapped
         } else {
@@ -1560,16 +1740,20 @@ impl Staging {
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    fn refresh_unlocked(&self, last: &mut Last, size: usize, blind: bool) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
             let hash = digest(read);
-            last.hashed_frame = crate::frame::current();
+            let frame = crate::frame::current();
+            last.hashed_frame = frame;
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                if blind && hot_textures() {
+                    last.hot_until = frame + HOT_FRAMES;
+                }
                 self.detile(read);
             }
             true
@@ -1710,39 +1894,88 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+const FINGERPRINT_WINDOW: usize = 16 << 10;
+
+/// Folds a full-buffer `Digest` into the exact `u64` fingerprint returned by
+/// [`fingerprint`] when `len <= 3 * FINGERPRINT_WINDOW`.
+#[inline]
+fn digest_to_fingerprint(d: Digest) -> u64 {
+    (d.0 as u64 ^ (d.0 >> 64) as u64) | 1
+}
+
+/// Computes the exact 3-window (or full-buffer for `<= 48 KiB`) fingerprint of
+/// an already-readable byte slice.
+#[inline]
+fn fingerprint_slice(slice: &[u8]) -> u64 {
+    const WINDOW: usize = FINGERPRINT_WINDOW;
+    let len = slice.len();
+    let mut print = 0u128;
+    let mut take = |from: usize, bytes: usize| {
+        print = print.rotate_left(37) ^ digest(&slice[from..from + bytes]).0;
+    };
+    if len <= 3 * WINDOW {
+        take(0, len);
+    } else {
+        take(0, WINDOW);
+        take((len / 2) & !0xfff, WINDOW);
+        take(len - WINDOW, WINDOW);
+    }
+    digest_to_fingerprint(Digest(print))
+}
+
+#[derive(Clone, Copy)]
+enum UnchangedPrint {
+    Empty,
+    Pending { at: u64, len: u64, frame: u64, print: u64 },
+    Armed { at: u64, len: u64, frame: u64, print: u64 },
+}
+
+thread_local! {
+    /// Two-state `(at, len, frame, print)` handoff across the exact
+    /// `unchanged -> title_span -> fingerprint` sequence in
+    /// `draw::textures::heap_textures`:
+    /// - [`unchanged`] stores `Pending` on `same && !BAKING.get()`.
+    /// - [`title_span`] (called strictly before the follow-up `fingerprint`)
+    ///   promotes a matching `Pending` entry to `Armed` (else clears to `Empty`).
+    /// - [`fingerprint`] consumes `LAST_UNCHANGED_PRINT` (`Empty`) and reuses
+    ///   `print` only when `Armed` matches `(at, len, current_frame)`.
+    /// Callers that invoke `unchanged` without `title_span` (e.g.
+    /// `rescue_pending_list_flips`, partially-mapped slots, or `!heap_recheck`)
+    /// never arm the entry, eliminating any stale-fingerprint window.
+    static LAST_UNCHANGED_PRINT: std::cell::Cell<UnchangedPrint> =
+        const { std::cell::Cell::new(UnchangedPrint::Empty) };
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read in
 /// place when fully covered by physical views, else through the safe/kernel
 /// copy so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
+    const WINDOW: usize = FINGERPRINT_WINDOW;
+    if let UnchangedPrint::Armed { at: cat, len: clen, frame: cframe, print } =
+        LAST_UNCHANGED_PRINT.replace(UnchangedPrint::Empty)
+        && cat == at
+        && clen == len
+        && cframe == crate::frame::current()
+    {
+        return print;
+    }
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let len = len as usize;
-    let mut print = 0u128;
-    if len > 0
+    let len_usize = len as usize;
+    if len_usize > 0
         && !through_copy()
         && by_views()
         && let Some(_mapped) = crate::watch::title_memory_reading_now()
-        && crate::views::shown_bytes(at as usize, len) == Some(len as u64)
+        && crate::views::shown_bytes(at as usize, len_usize) == Some(len)
     {
-        // SAFETY: all `len` bytes are active physical-page views, pinned while `_mapped` is held.
-        let slice = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
-        let mut take = |from: usize, bytes: usize| {
-            print = print.rotate_left(37) ^ digest(&slice[from..from + bytes]).0;
-        };
-        if len <= 3 * WINDOW {
-            take(0, len);
-        } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
-        }
-        let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-        return u64::from_le_bytes(first) | 1;
+        // SAFETY: all `len_usize` bytes are active physical-page views, pinned while `_mapped` is held.
+        let slice = unsafe { std::slice::from_raw_parts(at as *const u8, len_usize) };
+        return fingerprint_slice(slice);
     }
+    let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < 3 * WINDOW {
@@ -1756,16 +1989,15 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
             }
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
-        if len <= 3 * WINDOW {
-            take(0, len);
+        if len_usize <= 3 * WINDOW {
+            take(0, len_usize);
         } else {
             take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
+            take((len_usize / 2) & !0xfff, WINDOW);
+            take(len_usize - WINDOW, WINDOW);
         }
     });
-    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    digest_to_fingerprint(Digest(print))
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -1797,6 +2029,7 @@ fn staged_from(resource: This) -> u32 {
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
+    LAST_UNCHANGED_PRINT.set(UnchangedPrint::Empty);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
         return false;
@@ -1810,14 +2043,15 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
         return false;
     };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
+    let Some(layout) = cached_layout(&desc) else {
         return false;
     };
-    let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
+    if from > crate::resource::read_from(&layout, first).max(copy.base) {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
+    let handoff = !BAKING.get();
+    let frame = if handoff { crate::frame::current() } else { 0 };
     if size > 0
         && !through_copy()
         && by_views()
@@ -1826,23 +2060,61 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     {
         // SAFETY: all `size` bytes are active physical-page views, pinned while `_mapped` is held.
         let slice = unsafe { std::slice::from_raw_parts(memory, size) };
-        return digest(slice) == held;
-    }
-    with_read(size, |read| {
-        if size > 0 && !crate::host::read_into(memory, read) && crate::host::read_there(memory, read) == 0 {
-            return false;
+        let same = digest(slice) == held;
+        if same && handoff {
+            let print = if size <= 3 * FINGERPRINT_WINDOW {
+                digest_to_fingerprint(held)
+            } else {
+                fingerprint_slice(slice)
+            };
+            LAST_UNCHANGED_PRINT.set(UnchangedPrint::Pending {
+                at: memory as u64,
+                len: size as u64,
+                frame,
+                print,
+            });
         }
-        digest(read) == held
-    })
+        same
+    } else {
+        with_read(size, |read| {
+            if size > 0 && !crate::host::read_into(memory, read) && crate::host::read_there(memory, read) == 0 {
+                return false;
+            }
+            let same = digest(read) == held;
+            if same && handoff {
+                let print = if size <= 3 * FINGERPRINT_WINDOW {
+                    digest_to_fingerprint(held)
+                } else {
+                    fingerprint_slice(read)
+                };
+                LAST_UNCHANGED_PRINT.set(UnchangedPrint::Pending {
+                    at: memory as u64,
+                    len: size as u64,
+                    frame,
+                    print,
+                });
+            }
+            same
+        })
+    }
 }
 
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
+    let pending = LAST_UNCHANGED_PRINT.replace(UnchangedPrint::Empty);
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let layout = crate::resource::texture_layout(&desc)?;
-    let layout = &layout.planes[0].layout;
-    Some((memory as u64, layout.bytes_from(crate::resource::read_from(layout, first))))
+    let layout = cached_layout(&desc)?;
+    let at = memory as u64;
+    let len = layout.bytes_from(crate::resource::read_from(&layout, first));
+    if let UnchangedPrint::Pending { at: pat, len: plen, frame, print } = pending
+        && pat == at
+        && plen == len
+        && frame == crate::frame::current()
+    {
+        LAST_UNCHANGED_PRINT.set(UnchangedPrint::Armed { at, len, frame, print });
+    }
+    Some((at, len))
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
@@ -2142,7 +2414,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // or upload-pool growth.
     let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
+    let Some(layout) = cached_layout(&desc)
     else {
         once!(
             ?desc,
@@ -2440,21 +2712,21 @@ mod allocation_costs {
     }
 
     /// The digest tells every length and every changed byte apart, zeros
-    /// among them.
+    /// among them, across AVX-512F+VAES, 8-lane AES-NI, and scalar backends.
     #[test]
     fn a_digest_tells_bytes_apart() {
         use super::digest;
-        let zeros = [0u8; 400];
-        let mut seen: Vec<super::Digest> = (0..400).map(|n| digest(&zeros[..n])).collect();
-        for at in 0..400 {
+        let zeros = [0u8; 600];
+        let mut seen: Vec<super::Digest> = (0..600).map(|n| digest(&zeros[..n])).collect();
+        for at in 0..600 {
             for value in [1u8, 0x80, 0xff] {
                 let mut bytes = zeros;
                 bytes[at] = value;
                 seen.push(digest(&bytes));
             }
         }
-        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
-        for at in 0..399 {
+        let text: Vec<u8> = (0..600u32).map(|i| ((i * 37) >> 2) as u8).collect();
+        for at in 0..599 {
             let mut bytes = text.clone();
             bytes.swap(at, at + 1);
             if bytes != text {
@@ -2467,7 +2739,25 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
-        // Also verify scalar fallback independently distinguishes lengths, flips, and swaps.
+        // Verify 8-lane AES-NI backend directly when supported.
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("aes") {
+            // SAFETY: CPU support for `aes` checked above.
+            let mut aes_seen: Vec<super::Digest> = (0..300)
+                .map(|n| unsafe { super::digest_aes(&zeros[..n]) })
+                .collect();
+            for at in 0..300 {
+                let mut bytes = zeros;
+                bytes[at] = 1;
+                // SAFETY: CPU support for `aes` checked above.
+                aes_seen.push(unsafe { super::digest_aes(&bytes[..300]) });
+            }
+            let an = aes_seen.len();
+            aes_seen.sort_unstable_by_key(|d| d.0);
+            aes_seen.dedup();
+            assert_eq!(aes_seen.len(), an);
+        }
+        // Also verify scalar fallback independently distinguishes lengths and flips.
         let mut scalar_seen: Vec<super::Digest> = (0..128).map(|n| super::digest_scalar(&zeros[..n])).collect();
         for at in 0..128 {
             let mut bytes = zeros;
@@ -2478,6 +2768,44 @@ mod allocation_costs {
         scalar_seen.sort_unstable_by_key(|d| d.0);
         scalar_seen.dedup();
         assert_eq!(scalar_seen.len(), sn);
+        // Verify `digest_to_fingerprint` and `fingerprint_slice` match `fingerprint()`
+        // bit-for-bit across both `<= 48 KiB` and `> 48 KiB` spans, and that the
+        // 2-state `LAST_UNCHANGED_PRINT` handshake ignores `Pending` and stale-frame
+        // entries while consuming a matching `Armed` entry strictly once.
+        let (at, len, frame) = (text.as_ptr() as u64, text.len() as u64, crate::frame::current());
+        let small_print = super::fingerprint(at, len);
+        assert_eq!(super::digest_to_fingerprint(digest(&text)), small_print);
+        assert_eq!(super::fingerprint_slice(&text), small_print);
+        let big: Vec<u8> = (0..(64 << 10)).map(|i| ((i * 29 + (i >> 9)) & 0xff) as u8).collect();
+        assert_eq!(
+            super::fingerprint_slice(&big),
+            super::fingerprint(big.as_ptr() as u64, big.len() as u64)
+        );
+        // `Pending` (not armed via `title_span`) must never be returned by `fingerprint`.
+        super::LAST_UNCHANGED_PRINT.set(super::UnchangedPrint::Pending {
+            at,
+            len,
+            frame,
+            print: 0xdead_beef_cafe_0001,
+        });
+        assert_eq!(super::fingerprint(at, len), small_print);
+        // `Armed` with mismatched frame must be ignored.
+        super::LAST_UNCHANGED_PRINT.set(super::UnchangedPrint::Armed {
+            at,
+            len,
+            frame: frame.wrapping_add(1),
+            print: 0xdead_beef_cafe_0001,
+        });
+        assert_eq!(super::fingerprint(at, len), small_print);
+        // Matching `Armed` entry is consumed strictly once.
+        super::LAST_UNCHANGED_PRINT.set(super::UnchangedPrint::Armed {
+            at,
+            len,
+            frame,
+            print: 0xdead_beef_cafe_0001,
+        });
+        assert_eq!(super::fingerprint(at, len), 0xdead_beef_cafe_0001);
+        assert_eq!(super::fingerprint(at, len), small_print);
     }
 
     /// `committed` uses `views::shown_bytes` fast path when fully covered by
@@ -2543,6 +2871,45 @@ mod allocation_costs {
             let b = super::cached_footprints(host, &desc, 0, 1).unwrap();
             assert!(std::sync::Arc::ptr_eq(&a, &b));
         }
+    }
+
+    #[test]
+    fn cached_layout_reuses_arc_and_distinguishes_desc_fields() {
+        let mut raw_a = [0u32; 14];
+        raw_a[0] = 3; // TEXTURE_2D
+        raw_a[4] = 512; // width low
+        raw_a[6] = 512; // height
+        raw_a[7] = 1 | (1 << 16); // depth_or_array=1, mips=1
+        raw_a[8] = 98; // DXGI_FORMAT_BC7_UNORM
+        raw_a[9] = 1; // sample_count
+        raw_a[11] = 0x100 | 10; // SW_64KB_D
+        // Fill struct padding slots (words 1 and 13) with different garbage to
+        // prove `layout_key` ignores padding bytes cleanly.
+        let mut raw_a_pad = raw_a;
+        raw_a[1] = 0x1111_2222;
+        raw_a[13] = 0x3333_4444;
+        raw_a_pad[1] = 0xaaaa_bbbb;
+        raw_a_pad[13] = 0xcccc_dddd;
+        let mut raw_b = raw_a;
+        raw_b[8] = 87; // DXGI_FORMAT_B8G8R8A8_UNORM
+        // SAFETY: `ResourceDesc` is `#[repr(C)]` 56 bytes matching `[u32; 14]`.
+        let (desc_a, desc_a_pad, desc_b): (
+            crate::resource::ResourceDesc,
+            crate::resource::ResourceDesc,
+            crate::resource::ResourceDesc,
+        ) = unsafe {
+            (
+                std::ptr::from_ref(&raw_a).cast::<crate::resource::ResourceDesc>().read_unaligned(),
+                std::ptr::from_ref(&raw_a_pad).cast::<crate::resource::ResourceDesc>().read_unaligned(),
+                std::ptr::from_ref(&raw_b).cast::<crate::resource::ResourceDesc>().read_unaligned(),
+            )
+        };
+        let la1 = super::cached_layout(&desc_a).expect("BC7 layout");
+        let la2 = super::cached_layout(&desc_a_pad).expect("BC7 layout ignoring padding");
+        let lb = super::cached_layout(&desc_b).expect("BGRA8 layout");
+        assert!(std::sync::Arc::ptr_eq(&la1, &la2));
+        assert!(!std::sync::Arc::ptr_eq(&la1, &lb));
+        assert_ne!(la1.size, lb.size);
     }
 
     /// What a texture met for the first time costs, by step, in

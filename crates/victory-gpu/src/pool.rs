@@ -54,8 +54,8 @@ const SPARE_KEPT: usize = 16;
 const SPARE_LARGE: usize = 1;
 const SPARE_LARGE_KEPT: usize = 4;
 /// Empty 16 MiB local-buffer blocks kept under moderate pressure / plenty of room.
-const BUF_SPARE: usize = 1;
-const BUF_SPARE_KEPT: usize = 2;
+const BUF_SPARE: usize = 0;
+const BUF_SPARE_KEPT: usize = 1;
 /// The same of blocks of staging buffers, which are the PC's memory (64 MiB).
 const STAGING_KEPT: usize = 4;
 /// How many empty small / large texture and local-buffer blocks are kept now.
@@ -86,6 +86,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(limit, Ordering::Relaxed);
     SPARES_LARGE.store(large_limit, Ordering::Relaxed);
     SPARES_BUF.store(buf_limit, Ordering::Relaxed);
+    // Trim host-side cached local UAV and send VRAM-stage pools outside any
+    // pool mutex BEFORE reclaiming `BUFFERS`, so excess buffers return to
+    // `BUFFERS` and empty 16 MiB heaps release cleanly under VRAM pressure.
+    let (local_uav_cap, send_stage_cap) = if limit == 0 {
+        (0u64, 0u64)
+    } else if limit >= SPARE_KEPT {
+        (128 << 20, 256 << 20)
+    } else {
+        (32 << 20, 192 << 20)
+    };
+    crate::host::trim_spare_local_uavs_to(local_uav_cap);
+    crate::host::trim_vram_stages_to(send_stage_cap);
     let tick = now();
     // Collect freed heaps/buffers under the pool lock and retire/drop them
     // outside the lock so reclamation never stalls concurrent allocations or

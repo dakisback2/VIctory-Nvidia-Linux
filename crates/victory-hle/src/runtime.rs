@@ -53,6 +53,12 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
         .map(|(_, p)| p.clone())
 }
 
+/// Allocation-free check for whether `base` is a mapped title image.
+pub fn has_image(base: usize) -> bool {
+    let paths = IMAGE_PATHS.read().unwrap_or_else(|e| e.into_inner());
+    paths.iter().any(|(b, _)| *b == base)
+}
+
 /// The title image whose original file is called `file` (any case).
 pub fn image_named(file: &str) -> Option<usize> {
     let paths = IMAGE_PATHS.read().unwrap_or_else(|e| e.into_inner());

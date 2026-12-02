@@ -469,6 +469,9 @@ impl State {
                 "textures picked by index: card VRAM full, reusing already-committed free texture pool holes without growing VRAM"
             );
         }
+        // Start timing ahead of slot-bookkeeping scans so pre-loop work counts
+        // toward `span` and prevents inline `victory-thin` budget overshoots.
+        let began = std::time::Instant::now();
         let mut refused = 0;
         // Room again (or reusable pool holes available): the slots held back
         // while the card was full are due now (`full_card_pass`).
@@ -550,13 +553,19 @@ impl State {
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4)
         }));
-        // A large backlog (initial world load: 22,000 slots due) gets 3x the
-        // bytes and 6x the time (24 ms default) until it drains so surfaces
-        // populate rapidly without multi-hundred-millisecond hitches;
+        // A large backlog (initial world load / teleport / active streaming burst)
+        // caps inline catchup to 1.5x (6 ms default) instead of the old 6x (24 ms)
+        // cliff that drove Period-2 85 ms / 24 ms frametime sawtooth spikes on
+        // `victory-thin`, while doubling the byte ceiling so `texture::ahead`'s
+        // async Copy-Queue workers drain large bursts off the recording path.
         // `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 6) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup && on_time >= 1024 {
+            (per_frame * 2, span.saturating_mul(3) / 2)
+        } else {
+            (per_frame, span)
+        };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -580,7 +589,6 @@ impl State {
             )
         };
 
-        let began = std::time::Instant::now();
         if sync.is_none() {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
@@ -658,11 +666,13 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            let slot_handle = heap.handle(index);
+            let slot_view = slot_handle.and_then(crate::descriptor::view);
+            if let Some(View::Placed(false, ref resource, ref desc)) = slot_view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 if !crate::resource::has_target_at(address) {
-                    let first = crate::resource::first_mip(&desc);
-                    let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                    let first = crate::resource::first_mip(desc);
+                    let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                     let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                     if mapped == 0 {
                         HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -690,7 +700,7 @@ impl State {
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) = heap.handle(index).and_then(crate::descriptor::view)
+            if let Some(View::Shader(object, _)) = slot_view
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
@@ -712,9 +722,9 @@ impl State {
             // before.
             if !room && !reuse_only {
                 let has_its_texture = reupload_when_full()
-                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                    && slot_handle.is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
-                    if let Some(handle) = heap.handle(index) {
+                    if let Some(handle) = slot_handle {
                         host.release_unmapped_kept(index, handle);
                     }
                     refused += 1;
@@ -754,10 +764,10 @@ impl State {
             let shows_other = !baking
                 && !sync_bake
                 && crate::resource::held_only()
-                && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
+                && slot_handle.is_some_and(|handle| host.texture_slot_shows_other(index, handle));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
-            let unmade = heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            let unmade = slot_handle.is_some_and(|handle| !host.texture_slot_made_from(index, handle));
             let late = !shows_other
                 && !baking
                 && !sync_bake
@@ -765,22 +775,20 @@ impl State {
                 && unmade;
             let defer_mirror = reuse_only && !shows_other && !late && !baking && !sync_bake && unmade;
             let (view, bake_key) = if sync_bake {
-                match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
+                match slot_handle.and_then(|handle| host.prepare_bake_slot(index, handle)) {
                     Some((view, key)) => (Some(view), Some(key)),
                     None => (None, None),
                 }
             } else {
-                let view = heap.handle(index).and_then(|handle| {
-                    if shows_other || late || defer_mirror {
-                        crate::descriptor::view(handle)
-                    } else {
-                        host.mirror(index, handle, true)
-                    }
-                });
+                let view = if shows_other || late || defer_mirror {
+                    slot_view
+                } else {
+                    slot_handle.and_then(|handle| host.mirror(index, handle, true))
+                };
                 (view, None)
             };
             let at_once = || {
-                if (late || defer_mirror || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
+                if (late || defer_mirror || bake_key.is_some()) && let Some(handle) = slot_handle {
                     let _ = host.mirror(index, handle, true);
                 }
             };

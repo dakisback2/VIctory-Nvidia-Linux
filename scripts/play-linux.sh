@@ -27,8 +27,9 @@
 #   --mangohud          enable MangoHud overlay and frame log (off by default)
 #   --title-affinity <m> Pin ONLY guest title threads to an L3-local CCD mask in-process
 #                       (keeps all host threads open for VIctory's Rust worker pools; preferred
-#                       over --cpu-topology on multi-CCD CPUs). Modes: auto|soft|host|1ccd|2ccd|
-#                       1ccd-nosmt|2ccd-nosmt|mask:0x<hex> (env: VICTORY_TITLE_AFFINITY)
+#                       over --cpu-topology on multi-CCD CPUs). Default: auto (1ccd on multi-CCD
+#                       CPUs with >=8 threads/CCD, else unset). Modes: auto|off|all|soft|host|
+#                       1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|mask:0x<hex> (env: VICTORY_TITLE_AFFINITY)
 #   --cpu-topology <m>  Pin full Wine process CPU topology for the game run only (shader/pipeline
 #                       prebuilds always use all host threads). Modes: all (default), 1ccd, 2ccd,
 #                       1ccd-nosmt, 2ccd-nosmt, or raw N:c0,c1,... (env: VICTORY_CPU_TOPOLOGY)
@@ -50,7 +51,8 @@
 #   VICTORY_EXE                  victory.exe to run (default: the cross-built build)
 #   PROTON_USE_NTSYNC            1 when /dev/ntsync is accessible (override with PROTON_NO_NTSYNC=1)
 #   PROTON_ENABLE_WAYLAND        1 for native winewayland.drv (default: XWayland)
-#   VICTORY_TITLE_AFFINITY       guest-only CCD affinity (soft|host|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|mask:0x...)
+#   VICTORY_TITLE_AFFINITY       guest-only CCD affinity (default: auto -> 1ccd on multi-CCD CPUs;
+#                                override: off|all|soft|host|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|mask:0x...)
 #   VICTORY_CPU_TOPOLOGY         full-process Wine topology: all|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|N:c0,... (default: all)
 #   VKD3D_CONFIG                 vkd3d-proton flags (default: no_descriptor_heap,no_upload_hvv)
 #   VKD3D_DISABLE_EXTENSIONS     disabled Vulkan extensions (default: VK_NV_raw_access_chains)
@@ -104,14 +106,34 @@ def parse_cpulist(text: str) -> list[int]:
             cpus.append(int(part))
     return sorted(set(cpus))
 
-groups: dict[tuple[int, ...], list[int]] = {}
+def parse_size_kb(text: str) -> int:
+    s = text.strip().upper()
+    if s.endswith("K"):
+        return int(s[:-1])
+    if s.endswith("M"):
+        return int(s[:-1]) * 1024
+    if s.endswith("G"):
+        return int(s[:-1]) * 1024 * 1024
+    return int(s) if s.isdigit() else 0
+
+groups: dict[tuple[int, ...], tuple[int, list[int]]] = {}
 for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cache/index3/shared_cpu_list"):
     try:
         cpus = parse_cpulist(open(path).read())
     except OSError:
         continue
-    if cpus:
-        groups[tuple(cpus)] = cpus
+    if not cpus:
+        continue
+    size_kb = 0
+    size_path = os.path.join(os.path.dirname(path), "size")
+    try:
+        size_kb = parse_size_kb(open(size_path).read())
+    except (OSError, ValueError):
+        pass
+    key = tuple(cpus)
+    prev = groups.get(key)
+    if prev is None or size_kb > prev[0]:
+        groups[key] = (size_kb, cpus)
 
 if not groups:
     # Fallback when L3 sysfs is absent (containers/VMs): all online CPUs as one group.
@@ -121,7 +143,9 @@ if not groups:
         online = list(range(os.cpu_count() or 1))
     ordered_ccds = [online]
 else:
-    ordered_ccds = sorted(groups.values(), key=lambda g: g[0])
+    # Prefer largest L3 CCD first (picks 3D V-Cache CCD on asymmetric X3D CPUs),
+    # tie-breaking by lowest CPU ID (CCD 0 on uniform Threadripper/Ryzen).
+    ordered_ccds = [cpus for _, cpus in sorted(groups.values(), key=lambda item: (-item[0], item[1][0]))]
 
 selected: list[int] = []
 for ccd in ordered_ccds[:want_ccds]:
@@ -150,6 +174,71 @@ print(f"{len(selected)}:{','.join(str(c) for c in selected)}")
 PY
 }
 
+# Auto-select guest-only 1ccd L3 affinity on multi-CCD CPUs (>=2 L3 domains
+# where the primary CCD has >=8 logical threads and fits in 64-bit group 0).
+# Wave 2 A/B on Threadripper 9960X (4x 32 MiB CCDs): 1ccd beat unpinned 48T
+# across every metric (med 30.4 vs 28.9 fps, p95 65.0 vs 69.7 ms, 1%L 11.7 vs
+# 10.9 fps, cb 11.9 vs 13.0 ms) while leaving all 48T open for Rust workers.
+auto_title_affinity() {
+  [[ -n "${PROTON_CPU_TOPOLOGY:-}${WINE_CPU_TOPOLOGY:-}" ]] && return 0
+  python3 -I <<'PY'
+import glob, os
+
+def parse_cpulist(text: str) -> list[int]:
+    cpus: list[int] = []
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.extend(range(int(lo), int(hi) + 1))
+        else:
+            cpus.append(int(part))
+    return sorted(set(cpus))
+
+def parse_size_kb(text: str) -> int:
+    s = text.strip().upper()
+    if s.endswith("K"):
+        return int(s[:-1])
+    if s.endswith("M"):
+        return int(s[:-1]) * 1024
+    if s.endswith("G"):
+        return int(s[:-1]) * 1024 * 1024
+    return int(s) if s.isdigit() else 0
+
+groups: dict[tuple[int, ...], tuple[int, list[int]]] = {}
+for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cache/index3/shared_cpu_list"):
+    try:
+        cpus = parse_cpulist(open(path).read())
+    except OSError:
+        continue
+    if not cpus:
+        continue
+    size_kb = 0
+    try:
+        size_kb = parse_size_kb(open(os.path.join(os.path.dirname(path), "size")).read())
+    except (OSError, ValueError):
+        pass
+    key = tuple(cpus)
+    prev = groups.get(key)
+    if prev is None or size_kb > prev[0]:
+        groups[key] = (size_kb, cpus)
+
+if len(groups) < 2:
+    raise SystemExit(0)
+
+ordered = [cpus for _, cpus in sorted(groups.values(), key=lambda item: (-item[0], item[1][0]))]
+best = ordered[0]
+if len(best) < 8 or max(best) >= 64:
+    raise SystemExit(0)
+
+mask = 0
+for c in best:
+    mask |= 1 << c
+print(f"mask:0x{mask:x}")
+PY
+}
+
 # Resolve a portable guest-only VICTORY_TITLE_AFFINITY value (mask:0x<hex>, soft,
 # or host) from sysfs L3 CCDs while keeping all host CPUs open to VIctory's
 # background Rust worker pools.
@@ -159,7 +248,8 @@ resolve_title_affinity() {
   mode="${mode%"${mode##*[![:space:]]}"}"
   local lower="${mode,,}"
   case "$lower" in
-    ""|auto|all|off) return 0 ;;
+    ""|auto) auto_title_affinity; return 0 ;;
+    all|off|none) return 0 ;;
     host|0) printf 'host\n'; return 0 ;;
     soft|free|unlock|1) printf 'soft\n'; return 0 ;;
   esac
@@ -174,7 +264,7 @@ resolve_title_affinity() {
   case "$lower" in
     1ccd|2ccd|1ccd-nosmt|2ccd-nosmt) ;;
     *)
-      echo "invalid --title-affinity '$mode' (expected auto, soft|free|unlock|1, host|0, 1ccd, 2ccd, 1ccd-nosmt, 2ccd-nosmt, or mask:[0x]<hex>)" >&2
+      echo "invalid --title-affinity '$mode' (expected auto, off|all, soft|free|unlock|1, host|0, 1ccd, 2ccd, 1ccd-nosmt, 2ccd-nosmt, or mask:[0x]<hex>)" >&2
       return 2 ;;
   esac
   local topo
@@ -258,7 +348,7 @@ while (( $# )); do
     --no-overlay) export VICTORY_OVERLAY="0" ;;
     --mangohud) mangohud=1 ;;
     --no-mangohud) mangohud=0 ;;
-    --title-affinity) shift; title_affinity="${1:?--title-affinity needs auto|soft|host|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|mask:0x...}" ;;
+    --title-affinity) shift; title_affinity="${1:?--title-affinity needs auto|off|all|soft|host|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|mask:0x...}" ;;
     --cpu-topology) shift; cpu_topology="${1:?--cpu-topology needs all|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|N:c0,...}" ;;
     --wayland) wayland=1 ;;
     --performance) game_perf=1 ;;
@@ -375,6 +465,9 @@ done
 #   Xid 13 SM Warp MMU fault -> compute hang -> 30 s watchdog crash, run 20261202-002430).
 # - Keep VKD3D_SWAPCHAIN_* unset by default: VIctory's built-in 3-buffer ALLOW_TEARING
 #   swapchain beat MAILBOX (-6.4%) and IMMEDIATE+LATENCY_FRAMES=1 (-25.6%).
+# - Do NOT enable VICTORY_WINDOWS_BAR_MB=1024 / VICTORY_CARD_WINDOWS_MB=0 by default:
+#   moving loose windows to CPU-mapped ReBAR GPU_UPLOAD caused 172 ranges/f PCIe
+#   readback stalls (gpuB 51.5 ms, -49% FPS in run 20261202-015021).
 export VKD3D_CONFIG="${VKD3D_CONFIG-no_descriptor_heap,no_upload_hvv}"
 export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS-VK_NV_raw_access_chains}"
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/victory/vkd3d}"
@@ -491,18 +584,11 @@ if [[ "${VICTORY_PREBUILD:-1}" != 0 ]]; then
   fi
 fi
 
-# Apply optional guest-only CCD affinity (preferred) and/or full-process CPU
-# topology pinning only to the game run (after shader/PSO prebuilds, which
-# always benefit from all host threads).
-if [[ -n "$title_affinity" ]]; then
-  resolved_affinity="$(resolve_title_affinity "$title_affinity")"
-  if [[ -n "$resolved_affinity" ]]; then
-    export VICTORY_TITLE_AFFINITY="$resolved_affinity"
-    echo "title affinity ($title_affinity): $resolved_affinity" >&2
-  else
-    unset VICTORY_TITLE_AFFINITY
-  fi
-fi
+# Apply optional full-process CPU topology pinning first, then guest-only CCD
+# affinity (after shader/PSO prebuilds, which always benefit from all host
+# threads). On multi-CCD CPUs (>=2 L3 domains, >=8 logical threads on primary
+# CCD), guest-only 1ccd affinity auto-enables unless overridden via
+# --title-affinity / VICTORY_TITLE_AFFINITY or a full-process CPU topology.
 if [[ -n "$cpu_topology" ]]; then
   resolved_topo="$(resolve_cpu_topology "$cpu_topology")"
   if [[ -n "$resolved_topo" ]]; then
@@ -512,6 +598,21 @@ if [[ -n "$cpu_topology" ]]; then
     echo "cpu topology ($cpu_topology): $resolved_topo" >&2
   else
     unset PROTON_CPU_TOPOLOGY WINE_CPU_TOPOLOGY
+  fi
+fi
+if [[ -n "$title_affinity" ]]; then
+  resolved_affinity="$(resolve_title_affinity "$title_affinity")"
+  if [[ -n "$resolved_affinity" ]]; then
+    export VICTORY_TITLE_AFFINITY="$resolved_affinity"
+    echo "title affinity ($title_affinity): $resolved_affinity" >&2
+  else
+    unset VICTORY_TITLE_AFFINITY
+  fi
+elif [[ -z "${PROTON_CPU_TOPOLOGY:-}${WINE_CPU_TOPOLOGY:-}" ]]; then
+  resolved_affinity="$(auto_title_affinity)"
+  if [[ -n "$resolved_affinity" ]]; then
+    export VICTORY_TITLE_AFFINITY="$resolved_affinity"
+    echo "title affinity (auto multi-CCD 1ccd): $resolved_affinity" >&2
   fi
 fi
 

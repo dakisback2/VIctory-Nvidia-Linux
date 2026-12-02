@@ -11,18 +11,24 @@ pub(super) fn find_attr_loads(
     ir: &IrIndex<'_>,
     st: &crate::structure::Structured,
     sites: &[Site],
+    site_blocks: &HashSet<usize>,
     tlas: &TlasInfo,
     inst_ptr_roots: &HashSet<Value>,
     tri_ptr_roots: &HashSet<Value>,
     candidate: bool,
     attr_loads: &mut Vec<(Site, AttrLoad)>,
     dead_sites: &mut Vec<Site>,
+    meets: &mut crate::structure::Meets,
 ) -> Result<(), String> {
-    // Expand `inst_ptr_roots` and `tri_ptr_roots` through `v_mov_b32` and PHIs in `sites`.
-    let site_blocks: HashSet<usize> = sites.iter().map(|&(b, _)| b).collect();
-    let inst_ptrs = expand_ptr_vals(ir, inst_ptr_roots, &site_blocks);
-    let tri_ptrs = expand_ptr_vals(ir, tri_ptr_roots, &site_blocks);
-    let mut meets = crate::structure::Meets::default();
+    if inst_ptr_roots.is_empty() || sites.is_empty() {
+        return Ok(());
+    }
+    // Expand `inst_ptr_roots` and `tri_ptr_roots` through `v_mov_b32` and PHIs in `site_blocks`.
+    let inst_ptrs = expand_ptr_vals(ir, inst_ptr_roots, site_blocks);
+    if inst_ptrs.is_empty() {
+        return Ok(());
+    }
+    let tri_ptrs = expand_ptr_vals(ir, tri_ptr_roots, site_blocks);
 
     // Pass 1: Find all instance-node loads (`tlas_base + ((inst_ptr >> 3) << 6) + offset`).
     //         Track `[instance + 60]` results as `blas_base_vals`!
@@ -50,9 +56,9 @@ pub(super) fn find_attr_loads(
             *inst_off,
             tlas,
             &inst_ptrs,
-            &site_blocks,
+            site_blocks,
             &load_cond,
-            &mut meets,
+            meets,
         ) {
             match (inst.name(), byte_off) {
                 ("global_load_dword", 48) => {
@@ -96,58 +102,60 @@ pub(super) fn find_attr_loads(
     // Pass 2: Find all BLAS triangle-node loads (`(blas_base << 8) + ((tri_ptr >> 3) << 6) + offset`).
     //         Verify that EVERY use of every `blas_base` value is accounted for!
     let mut vertex_loads_by_block: BTreeMap<usize, Vec<Site>> = BTreeMap::new();
-    for &site in sites {
-        if handled_loads.contains(&site) {
-            continue;
-        }
-        let inst = ir.inst(site);
-        if !inst.name().starts_with("global_load_") {
-            continue;
-        }
-        let Fields::Flat { addr: Some(addr_op), offset: inst_off, .. } = &inst.fields else {
-            continue;
-        };
-        let Some(addr_lo) = read_op_word(inst, addr_op, 0) else { continue };
-        let Some(addr_hi) = read_op_word(inst, addr_op, 1) else { continue };
-        let load_cond = make_load_cond(st, site);
+    if !blas_base_vals.is_empty() && !tri_ptrs.is_empty() {
+        for &site in sites {
+            if handled_loads.contains(&site) {
+                continue;
+            }
+            let inst = ir.inst(site);
+            if !inst.name().starts_with("global_load_") {
+                continue;
+            }
+            let Fields::Flat { addr: Some(addr_op), offset: inst_off, .. } = &inst.fields else {
+                continue;
+            };
+            let Some(addr_lo) = read_op_word(inst, addr_op, 0) else { continue };
+            let Some(addr_hi) = read_op_word(inst, addr_op, 1) else { continue };
+            let load_cond = make_load_cond(st, site);
 
-        if let Some(tri_off) = match_blas_tri_addr(
-            ir,
-            st,
-            addr_lo,
-            addr_hi,
-            *inst_off,
-            &blas_base_vals,
-            &tri_ptrs,
-            &load_cond,
-            &mut meets,
-        ) {
-            match (inst.name(), tri_off) {
-                ("global_load_dword", TriNodeOff::Fixed(48)) => {
-                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::GeometryIndexShl8 }));
-                    handled_loads.insert(site);
-                }
-                ("global_load_dword", TriNodeOff::Fixed(52) | TriNodeOff::PrimIdDynamic) => {
-                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::PrimitiveIndex }));
-                    handled_loads.insert(site);
-                }
-                ("global_load_dword", TriNodeOff::Fixed(60)) => {
-                    // RDNA2 triangle_id word: identity rotation (I0=0, I1=1, I2=2) for all 4 sub-tris.
-                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ConstU32(0x0404_0404) }));
-                    handled_loads.insert(site);
-                }
-                ("global_load_dword", TriNodeOff::BlasHeader(60)) => {
-                    // RDNA2 BLAS vertex-quantization / OBB-rotation header word:
-                    // `0x00ff_ffff` = unquantized (skip quant scale) & rotation 0 (identity).
-                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ConstU32(0x00ff_ffff) }));
-                    handled_loads.insert(site);
-                }
-                ("global_load_dwordx3", TriNodeOff::VertexDynamic) => {
-                    vertex_loads_by_block.entry(site.0).or_default().push(site);
-                    handled_loads.insert(site);
-                }
-                (op, off) => {
-                    return Err(format!("unsupported BLAS triangle node load {op} at {off:?}"));
+            if let Some(tri_off) = match_blas_tri_addr(
+                ir,
+                st,
+                addr_lo,
+                addr_hi,
+                *inst_off,
+                &blas_base_vals,
+                &tri_ptrs,
+                &load_cond,
+                meets,
+            ) {
+                match (inst.name(), tri_off) {
+                    ("global_load_dword", TriNodeOff::Fixed(48)) => {
+                        attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::GeometryIndexShl8 }));
+                        handled_loads.insert(site);
+                    }
+                    ("global_load_dword", TriNodeOff::Fixed(52) | TriNodeOff::PrimIdDynamic) => {
+                        attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::PrimitiveIndex }));
+                        handled_loads.insert(site);
+                    }
+                    ("global_load_dword", TriNodeOff::Fixed(60)) => {
+                        // RDNA2 triangle_id word: identity rotation (I0=0, I1=1, I2=2) for all 4 sub-tris.
+                        attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ConstU32(0x0404_0404) }));
+                        handled_loads.insert(site);
+                    }
+                    ("global_load_dword", TriNodeOff::BlasHeader(60)) => {
+                        // RDNA2 BLAS vertex-quantization / OBB-rotation header word:
+                        // `0x00ff_ffff` = unquantized (skip quant scale) & rotation 0 (identity).
+                        attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ConstU32(0x00ff_ffff) }));
+                        handled_loads.insert(site);
+                    }
+                    ("global_load_dwordx3", TriNodeOff::VertexDynamic) => {
+                        vertex_loads_by_block.entry(site.0).or_default().push(site);
+                        handled_loads.insert(site);
+                    }
+                    (op, off) => {
+                        return Err(format!("unsupported BLAS triangle node load {op} at {off:?}"));
+                    }
                 }
             }
         }
@@ -162,7 +170,7 @@ pub(super) fn find_attr_loads(
                 v_sites.len()
             ));
         }
-        let roles = classify_tri_vertex_loads(ir, [v_sites[0], v_sites[1], v_sites[2]], &site_blocks);
+        let roles = classify_tri_vertex_loads(ir, [v_sites[0], v_sites[1], v_sites[2]], site_blocks);
         for (site, role) in v_sites.into_iter().zip(roles) {
             attr_loads.push((
                 site,
@@ -177,7 +185,7 @@ pub(super) fn find_attr_loads(
 
     // Verify no `blas_base` value escapes into an unrecognized `global_load_*`.
     for (site, bv) in blas_base_loads {
-        if blas_base_has_unhandled_load(ir, bv, &handled_loads, &site_blocks) {
+        if blas_base_has_unhandled_load(ir, bv, &handled_loads, site_blocks) {
             return Err(format!("BLAS base from B{}:{} feeds an unrecognized global_load (e.g. vertex fetch)", site.0, site.1));
         }
         dead_sites.push(site);
@@ -195,6 +203,7 @@ pub(super) fn find_merged_attr_loads(
     ir: &IrIndex<'_>,
     surviving: &[SurvivingMeta],
     plan: &mut Plan,
+    meets: &mut crate::structure::Meets,
     why: bool,
 ) {
     let p = parts.p;
@@ -644,18 +653,21 @@ pub(super) fn find_merged_attr_loads(
                 tlas_lo_vals: merged_tlas_lo_vals,
                 tlas_shr8_lo_vals: HashSet::new(),
             };
+            let post_blocks: HashSet<usize> = post_sites.iter().map(|&(pb, _)| pb).collect();
             let mut merged_attrs = Vec::new();
             let mut merged_dead = Vec::new();
             match find_attr_loads(
                 ir,
                 st,
                 &post_sites,
+                &post_blocks,
                 &merged_tlas,
                 &inst_roots,
                 &tri_roots,
                 false,
                 &mut merged_attrs,
                 &mut merged_dead,
+                meets,
             ) {
                 Ok(()) if !merged_attrs.is_empty() || !merged_dead.is_empty() => {
                     let midx = plan.merged_queries.len();

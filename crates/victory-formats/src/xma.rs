@@ -357,33 +357,85 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
 
 // Bitstream reading inside a frame.
 
+/// MSB-first bitstream reader with a 64-bit register cache (`buf`/`avail`).
+/// Refills 57..64 bits at a time via a single unaligned 64-bit big-endian load,
+/// avoiding per-symbol memory loads and byte swaps in hot VLC loops.
 struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     end: usize,
+    buf: u64,
+    avail: u32,
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
     #[inline(always)]
-    fn peek32(&self) -> u32 {
+    fn new(data: &'a [u8], pos: usize, end: usize) -> Self {
+        Self {
+            data,
+            pos,
+            end,
+            buf: 0,
+            avail: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
         let byte = self.pos >> 3;
         let bit = (self.pos & 7) as u32;
-        if byte + 8 <= self.data.len() {
+        if self.data.len().saturating_sub(byte) >= 8 {
             // SAFETY: `byte + 8 <= self.data.len()`.
             let raw = unsafe { (self.data.as_ptr().add(byte) as *const [u8; 8]).read_unaligned() };
-            ((u64::from_be_bytes(raw) << bit) >> 32) as u32
+            self.buf = u64::from_be_bytes(raw) << bit;
+            self.avail = 64 - bit;
         } else {
-            self.peek32_slow(byte, bit)
+            self.refill_slow(byte, bit);
         }
     }
 
     #[cold]
-    fn peek32_slow(&self, byte: usize, bit: u32) -> u32 {
+    fn refill_slow(&mut self, byte: usize, bit: u32) {
         let mut v = 0u64;
-        for i in 0..5 {
+        for i in 0..8 {
             v = (v << 8) | u64::from(*self.data.get(byte + i).unwrap_or(&0));
         }
-        ((v << (24 + bit)) >> 32) as u32
+        self.buf = v << bit;
+        self.avail = 64 - bit;
+    }
+
+    #[inline(always)]
+    fn ensure32(&mut self) {
+        if self.avail < 32 {
+            self.refill();
+        }
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        debug_assert!(n <= self.avail && n < 64);
+        self.pos += n as usize;
+        self.buf <<= n;
+        self.avail -= n;
+    }
+
+    #[inline(always)]
+    fn skip(&mut self, n: usize) {
+        if n <= self.avail as usize && n < 64 {
+            self.pos += n;
+            self.buf <<= n as u32;
+            self.avail -= n as u32;
+        } else {
+            self.pos += n;
+            self.buf = 0;
+            self.avail = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn peek32(&mut self) -> u32 {
+        self.ensure32();
+        (self.buf >> 32) as u32
     }
 
     #[inline(always)]
@@ -391,19 +443,36 @@ impl Bits<'_> {
         if n == 0 {
             return 0;
         }
-        let v = self.peek32() >> (32 - n);
-        self.pos += n as usize;
+        debug_assert!(n <= 32);
+        if self.avail < n {
+            self.refill();
+        }
+        let v = (self.buf >> (64 - n)) as u32;
+        self.consume(n);
         v
     }
 
     #[inline(always)]
     fn bit(&mut self) -> bool {
-        self.read(1) != 0
+        if self.avail == 0 {
+            self.refill();
+        }
+        let v = (self.buf as i64) < 0;
+        self.pos += 1;
+        self.buf <<= 1;
+        self.avail -= 1;
+        v
     }
 
     #[inline(always)]
     fn signed(&mut self, n: u32) -> i32 {
-        ((self.read(n) << (32 - n)) as i32) >> (32 - n)
+        debug_assert!(n > 0 && n <= 32);
+        if self.avail < n {
+            self.refill();
+        }
+        let v = ((self.buf as i64) >> (64 - n)) as i32;
+        self.consume(n);
+        v
     }
 
     #[inline(always)]
@@ -417,12 +486,13 @@ impl Bits<'_> {
     }
 }
 
-/// Primary lookup width for 2-level Huffman VLC tables (1024 entries = 4 KiB
-/// per table, 28 KiB total across all 7 tables — stays resident in L1D cache).
-const VLC_PRIMARY_BITS: u32 = 10;
+/// Primary lookup width for 2-level Huffman VLC tables (4096 entries = 16 KiB
+/// per 4-byte table). Covers 100% of `VEC2`/`VEC1`, >98% of `VEC4`, and the
+/// vast majority of `COEF0`/`COEF1`/`SCALE_RL` codes in a single L1/L2 lookup.
+const VLC_PRIMARY_BITS: u32 = 12;
 const VLC_PRIMARY_SIZE: usize = 1 << VLC_PRIMARY_BITS;
-/// Maximum secondary subtable width (handles codes up to 18 bits in 2 lookups;
-/// rarer 19..22-bit codes fall back to exact subrange binary search).
+/// Maximum secondary subtable width (handles codes up to 20 bits in 2 lookups;
+/// rarer 21..22-bit codes fall back to exact subrange binary search).
 const VLC_MAX_SUB_BITS: u32 = 8;
 
 /// Packed 4-byte entry in the primary/secondary VLC lookup tables.
@@ -515,15 +585,15 @@ impl Vlc {
 
     #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
-        let v = bits.peek32();
-        let idx = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        bits.ensure32();
+        let idx = (bits.buf >> (64 - VLC_PRIMARY_BITS)) as usize;
         // SAFETY: `idx < VLC_PRIMARY_SIZE`.
         let e = unsafe { *self.primary.get_unchecked(idx) };
         if e.len != 0 {
-            bits.pos += usize::from(e.len);
+            bits.consume(u32::from(e.len));
             return i32::from(e.value);
         }
-        self.read_long(bits, v, e)
+        self.read_long_with_tail(bits, (bits.buf >> 32) as u32, e).0
     }
 
     /// Decodes one VLC symbol and returns `(symbol, tail_bits)` where `tail_bits`
@@ -532,24 +602,18 @@ impl Vlc {
     /// `code_len <= 22`, leaving at least 10 valid trailing bits).
     #[inline(always)]
     fn read_with_tail(&self, bits: &mut Bits) -> (i32, u32) {
-        let v = bits.peek32();
-        let idx = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        bits.ensure32();
+        let idx = (bits.buf >> (64 - VLC_PRIMARY_BITS)) as usize;
         // SAFETY: `idx < VLC_PRIMARY_SIZE`.
         let e = unsafe { *self.primary.get_unchecked(idx) };
         if e.len != 0 {
-            let len = u32::from(e.len);
-            bits.pos += len as usize;
-            return (i32::from(e.value), v << len);
+            bits.consume(u32::from(e.len));
+            return (i32::from(e.value), (bits.buf >> 32) as u32);
         }
-        self.read_long_with_tail(bits, v, e)
+        self.read_long_with_tail(bits, (bits.buf >> 32) as u32, e)
     }
 
-    #[cold]
-    fn read_long(&self, bits: &mut Bits, v: u32, e: VlcEntry) -> i32 {
-        self.read_long_with_tail(bits, v, e).0
-    }
-
-    #[cold]
+    #[inline]
     fn read_long_with_tail(&self, bits: &mut Bits, v: u32, e: VlcEntry) -> (i32, u32) {
         if e.sub_bits != 0 {
             let sub_shift = 32 - VLC_PRIMARY_BITS - u32::from(e.sub_bits);
@@ -557,24 +621,217 @@ impl Vlc {
             let sub_idx = (e.value as u16 as usize) + (((v >> sub_shift) & sub_mask) as usize);
             // SAFETY: `sub_idx` was bounded when constructing `secondary`.
             let se = unsafe { *self.secondary.get_unchecked(sub_idx) };
-            let len = u32::from(se.len);
-            bits.pos += len as usize;
-            return (i32::from(se.value), v.wrapping_shl(len));
+            bits.consume(u32::from(se.len));
+            return (i32::from(se.value), (bits.buf >> 32) as u32);
         }
-        let start = e.value as u16 as usize;
+        self.read_escape_with_tail(bits, v, e.value as u16 as usize)
+    }
+
+    #[cold]
+    fn read_escape_with_tail(&self, bits: &mut Bits, v: u32, start: usize) -> (i32, u32) {
         let i = start + self.codes[start..].partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
-        let len32 = u32::from(len);
-        bits.pos += len32 as usize;
-        (symbol, v.wrapping_shl(len32))
+        bits.consume(u32::from(len));
+        (symbol, (bits.buf >> 32) as u32)
+    }
+}
+
+/// Precomputed `f32::to_bits()` for integer levels `0..=55` (`COEF0`/`COEF1` max level is 52).
+const COEF_LEVEL_BITS: [u32; 56] = {
+    let mut t = [0u32; 56];
+    let mut i = 1usize;
+    while i < 56 {
+        t[i] = (i as f32).to_bits();
+        i += 1;
+    }
+    t
+};
+
+/// Compact 4-byte direct-lookup run-level coefficient VLC entry (`16 KiB` primary
+/// table for 12-bit prefix, eliminating secondary `COEF*_RUN`/`COEF*_LEVEL` loads).
+///
+/// - `len > 0` and `level > 0`: normal symbol (`run` = `0..=149`, `level` = `1..=52`).
+/// - `len > 0` and `level == 0`: special symbol (`run == 1` -> EOB, `run == 0` -> escape).
+/// - `len == 0`: `((u16::from(run) << 8) | u16::from(level))` holds the secondary subtable
+///   base (`sub_bits > 0`) or `codes` start index (`sub_bits == 0`).
+#[derive(Clone, Copy, Default)]
+struct CoefVlcEntry {
+    level: u8,
+    run: u8,
+    len: u8,
+    sub_bits: u8,
+}
+
+struct CoefVlc {
+    primary: Box<[CoefVlcEntry; VLC_PRIMARY_SIZE]>,
+    secondary: Vec<CoefVlcEntry>,
+    /// Left-aligned code, length, run, level (0 for escape/EOB).
+    codes: Vec<(u32, u8, u8, u8)>,
+}
+
+impl CoefVlc {
+    fn from_vlc(vlc: &Vlc, runs: &[u16], levels: &[f32]) -> Self {
+        let pack_terminal = |sym: i32, len: u8| -> CoefVlcEntry {
+            if sym > 1 {
+                let s = sym as usize;
+                let lvl = levels[s] as u8;
+                debug_assert!(lvl > 0 && (lvl as usize) < COEF_LEVEL_BITS.len());
+                debug_assert!(runs[s] <= u16::from(u8::MAX));
+                CoefVlcEntry {
+                    level: lvl,
+                    run: runs[s] as u8,
+                    len,
+                    sub_bits: 0,
+                }
+            } else {
+                CoefVlcEntry {
+                    level: 0,
+                    run: sym as u8,
+                    len,
+                    sub_bits: 0,
+                }
+            }
+        };
+        let mut primary = Box::new([CoefVlcEntry::default(); VLC_PRIMARY_SIZE]);
+        for (dst, src) in primary.iter_mut().zip(vlc.primary.iter()) {
+            *dst = if src.len != 0 {
+                pack_terminal(i32::from(src.value), src.len)
+            } else {
+                let base = src.value as u16;
+                CoefVlcEntry {
+                    level: (base & 0xff) as u8,
+                    run: (base >> 8) as u8,
+                    len: 0,
+                    sub_bits: src.sub_bits,
+                }
+            };
+        }
+        let secondary: Vec<CoefVlcEntry> = vlc
+            .secondary
+            .iter()
+            .map(|se| pack_terminal(i32::from(se.value), se.len))
+            .collect();
+        let codes: Vec<(u32, u8, u8, u8)> = vlc
+            .codes
+            .iter()
+            .map(|&(code, len, sym)| {
+                let t = pack_terminal(sym, len);
+                (code, len, t.run, t.level)
+            })
+            .collect();
+        Self {
+            primary,
+            secondary,
+            codes,
+        }
+    }
+
+    #[inline]
+    fn lookup_long(&self, v: u32, e: CoefVlcEntry) -> (u8, u8, u32) {
+        let base = (usize::from(e.run) << 8) | usize::from(e.level);
+        if e.sub_bits != 0 {
+            let sub_shift = 32 - VLC_PRIMARY_BITS - u32::from(e.sub_bits);
+            let sub_mask = (1u32 << e.sub_bits) - 1;
+            let sub_idx = base + (((v >> sub_shift) & sub_mask) as usize);
+            // SAFETY: `sub_idx` was bounded when constructing `secondary`.
+            let se = unsafe { *self.secondary.get_unchecked(sub_idx) };
+            return (se.level, se.run, u32::from(se.len));
+        }
+        self.lookup_escape(v, base)
+    }
+
+    #[cold]
+    fn lookup_escape(&self, v: u32, start: usize) -> (u8, u8, u32) {
+        let i = start + self.codes[start..].partition_point(|c| c.0 <= v) - 1;
+        let (_, len, run, level) = self.codes[i];
+        (level, run, u32::from(len))
+    }
+}
+
+/// Precomputed branchless decode metadata for all non-escape `VEC4` 4-tuples
+/// (index `0` is the all-zero quad, `1..` are non-zero 4-tuples).
+/// 32-byte aligned so every entry fits inside a single half cache line with
+/// zero cache-line splits and shift-only indexing.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Default)]
+struct Vec4Info {
+    bits: [u32; 4],
+    sign_sh: [u8; 4],
+    nz_count: u8,
+    lead_zeros: u8,
+    max_after_nz: u8,
+    trail_zeros: u8,
+    /// `1` for the all-zero quad (preserving prior `num_zeros`), `0` otherwise.
+    keep_zeros: u8,
+    _pad: [u8; 7],
+}
+
+impl Vec4Info {
+    fn all_zero() -> Self {
+        Self {
+            bits: [0; 4],
+            sign_sh: [0; 4],
+            nz_count: 0,
+            lead_zeros: 4,
+            max_after_nz: 0,
+            trail_zeros: 4,
+            keep_zeros: 1,
+            _pad: [0; 7],
+        }
+    }
+
+    fn from_sym(sym: i32) -> Self {
+        let vals = [
+            ((sym >> 12) & 0xf) as u32,
+            ((sym >> 8) & 0xf) as u32,
+            ((sym >> 4) & 0xf) as u32,
+            (sym & 0xf) as u32,
+        ];
+        let mut bits = [0u32; 4];
+        let mut sign_sh = [0u8; 4];
+        let mut nz_count = 0u8;
+        let mut seen_nz = false;
+        let mut lead_zeros = 0u8;
+        let mut cur_zeros = 0u8;
+        let mut max_after_nz = 0u8;
+        for (j, &v) in vals.iter().enumerate() {
+            if v != 0 {
+                bits[j] = (v as f32).to_bits();
+                sign_sh[j] = nz_count;
+                nz_count += 1;
+                seen_nz = true;
+                cur_zeros = 0;
+            } else if !seen_nz {
+                lead_zeros += 1;
+            } else {
+                cur_zeros += 1;
+                max_after_nz = max_after_nz.max(cur_zeros);
+            }
+        }
+        Self {
+            bits,
+            sign_sh,
+            nz_count,
+            lead_zeros,
+            max_after_nz,
+            trail_zeros: cur_zeros,
+            keep_zeros: 0,
+            _pad: [0; 7],
+        }
     }
 }
 
 struct Codes {
     scale: Vlc,
     scale_rl: Vlc,
+    #[cfg(test)]
     coef: [Vlc; 2],
+    coef_fast: [CoefVlc; 2],
+    #[cfg(test)]
     vec4: Vlc,
+    /// Maps `VEC4` codes to `-1` (escape), `0` (all-zero), or `1..=vec4_info.len()-1`.
+    vec4_idx: Vlc,
+    vec4_info: Vec<Vec4Info>,
     vec2: Vlc,
     vec1: Vlc,
 }
@@ -585,14 +842,35 @@ fn codes() -> &'static Codes {
         let pairs = |t: &'static [(u16, u8)], offset: i32| {
             Vlc::new(t.iter().map(move |&(s, l)| (s as i32 + offset, l)))
         };
+        let coef0 = Vlc::new(COEF0_SYMS.iter().zip(COEF0_LENS).map(|(&s, l)| (s as i32, l)));
+        let coef1 = pairs(&COEF1, 0);
+        let coef_fast = [
+            CoefVlc::from_vlc(&coef0, &COEF0_RUN, &COEF0_LEVEL),
+            CoefVlc::from_vlc(&coef1, &COEF1_RUN, &COEF1_LEVEL),
+        ];
+        let mut vec4_info = vec![Vec4Info::all_zero()];
+        let mut vec4_idx_entries = Vec::with_capacity(VEC4_SYMS.len());
+        for (&s, &l) in VEC4_SYMS.iter().zip(VEC4_LENS.iter()) {
+            let sym = i32::from(s) - 1;
+            let mapped = if sym <= 0 {
+                sym
+            } else {
+                let id = vec4_info.len() as i32;
+                vec4_info.push(Vec4Info::from_sym(sym));
+                id
+            };
+            vec4_idx_entries.push((mapped, l));
+        }
         Codes {
             scale: pairs(&SCALE, -60),
             scale_rl: pairs(&SCALE_RL, 0),
-            coef: [
-                Vlc::new(COEF0_SYMS.iter().zip(COEF0_LENS).map(|(&s, l)| (s as i32, l))),
-                pairs(&COEF1, 0),
-            ],
+            #[cfg(test)]
+            coef: [coef0, coef1],
+            coef_fast,
+            #[cfg(test)]
             vec4: Vlc::new(VEC4_SYMS.iter().zip(VEC4_LENS).map(|(&s, l)| (s as i32 - 1, l))),
+            vec4_idx: Vlc::new(vec4_idx_entries.into_iter()),
+            vec4_info,
             vec2: pairs(&VEC2, -1),
             vec1: pairs(&VEC1, 0),
         }
@@ -627,20 +905,10 @@ fn log2(v: usize) -> u32 {
 ///
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
-fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+#[inline]
+fn imdct_half_with_rotations(input: &[f32], out: &mut [f32], scale: f32, rotations: &Rotations) {
     let n = input.len();
-    if n == 0 {
-        return;
-    }
     let m = n / 2;
-    let built;
-    let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
-        Some(r) if r.pre_re_rev.len() == m => r,
-        _ => {
-            built = Rotations::new(n);
-            &built
-        }
-    };
     #[cfg(target_arch = "x86_64")]
     if m.is_power_of_two() && n == 2 * m && out.len() >= n {
         if m >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
@@ -657,6 +925,24 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         }
     }
     imdct_half_scalar(input, out, scale, rotations);
+}
+
+#[cfg(test)]
+fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    let n = input.len();
+    if n == 0 {
+        return;
+    }
+    let m = n / 2;
+    let built;
+    let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
+        Some(r) if r.pre_re_rev.len() == m => r,
+        _ => {
+            built = Rotations::new(n);
+            &built
+        }
+    };
+    imdct_half_with_rotations(input, out, scale, rotations);
 }
 
 fn imdct_half_scalar(input: &[f32], out: &mut [f32], scale: f32, rotations: &Rotations) {
@@ -918,8 +1204,13 @@ unsafe fn imdct_half_avx2(input: &[f32], out: &mut [f32], scale: f32, rotations:
     }
 }
 
+#[repr(C, align(64))]
+struct AlignedF64Buf([std::mem::MaybeUninit<f64>; FRAME_SAMPLES]);
+
 /// IEEE-754 bit-exact AVX-512F 8-wide `f64` inverse MDCT (strict separate
 /// `vmulpd` + `vaddpd`/`vsubpd`, never FMA, matching scalar `f64` rounding bit-for-bit).
+/// Fuses pre-rotation and FFT stages 1..=4 inside four 512-bit ZMM registers per
+/// 16-point block, eliminating four full stack load/store passes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
@@ -927,11 +1218,11 @@ unsafe fn imdct_half_avx512(input: &[f32], out: &mut [f32], scale: f32, rotation
     use std::arch::x86_64::*;
     let n = input.len();
     let m = n / 2;
-    let mut stack = [std::mem::MaybeUninit::<f64>::uninit(); FRAME_SAMPLES];
+    let mut stack = AlignedF64Buf([std::mem::MaybeUninit::<f64>::uninit(); FRAME_SAMPLES]);
     let mut heap = Vec::new();
     let (re_ptr, im_ptr): (*mut f64, *mut f64) = if m <= FRAME_SAMPLES / 2 {
-        let ptr = stack.as_mut_ptr().cast::<f64>();
-        // SAFETY: `2 * m <= FRAME_SAMPLES == stack.len()`.
+        let ptr = stack.0.as_mut_ptr().cast::<f64>();
+        // SAFETY: `2 * m <= FRAME_SAMPLES == stack.0.len()`.
         (ptr, unsafe { ptr.add(m) })
     } else {
         heap.resize(2 * m, 0f64);
@@ -940,50 +1231,145 @@ unsafe fn imdct_half_avx512(input: &[f32], out: &mut [f32], scale: f32, rotation
         (ptr, unsafe { ptr.add(m) })
     };
 
-    // Pre-rotation: initialize every `0..m` element via raw pointers before forming `&mut [f64]`.
-    // Caller guarantees `m >= 16` is a power of two, so `m` is an exact multiple of 16.
-    let mut i = 0usize;
-    while i + 8 <= m {
-        // SAFETY: `i + 8 <= m`, `reversed[i..i+8] < m`, `2*k < n`, `n-1-2*k < n`,
-        // and `re_ptr`/`im_ptr` point to disjoint `m`-element allocations.
-        unsafe {
-            let k0 = *rotations.reversed.get_unchecked(i) as usize;
-            let k1 = *rotations.reversed.get_unchecked(i + 1) as usize;
-            let k2 = *rotations.reversed.get_unchecked(i + 2) as usize;
-            let k3 = *rotations.reversed.get_unchecked(i + 3) as usize;
-            let k4 = *rotations.reversed.get_unchecked(i + 4) as usize;
-            let k5 = *rotations.reversed.get_unchecked(i + 5) as usize;
-            let k6 = *rotations.reversed.get_unchecked(i + 6) as usize;
-            let k7 = *rotations.reversed.get_unchecked(i + 7) as usize;
-            let a = _mm512_setr_pd(
-                *input.get_unchecked(2 * k0) as f64,
-                *input.get_unchecked(2 * k1) as f64,
-                *input.get_unchecked(2 * k2) as f64,
-                *input.get_unchecked(2 * k3) as f64,
-                *input.get_unchecked(2 * k4) as f64,
-                *input.get_unchecked(2 * k5) as f64,
-                *input.get_unchecked(2 * k6) as f64,
-                *input.get_unchecked(2 * k7) as f64,
+    // Constants for fused Stages 1..=4 (16 points per iteration).
+    let one = _mm512_set1_pd(1.0);
+    let zero = _mm512_setzero_pd();
+    let (cr2, ci2) = {
+        let wr0 = rotations.twiddle_re[1];
+        let wr1 = rotations.twiddle_re[2];
+        let wi0 = rotations.twiddle_im[1];
+        let wi1 = rotations.twiddle_im[2];
+        (
+            _mm512_setr_pd(wr0, wr0, wr0, wr0, wr1, wr1, wr1, wr1),
+            _mm512_setr_pd(wi0, wi0, wi0, wi0, wi1, wi1, wi1, wi1),
+        )
+    };
+    let (cr3, ci3) = {
+        let wr = &rotations.twiddle_re;
+        let wi = &rotations.twiddle_im;
+        (
+            _mm512_setr_pd(wr[3], wr[3], wr[4], wr[4], wr[5], wr[5], wr[6], wr[6]),
+            _mm512_setr_pd(wi[3], wi[3], wi[4], wi[4], wi[5], wi[5], wi[6], wi[6]),
+        )
+    };
+    // SAFETY: caller guarantees `m >= 16`, so `twiddle_re/im.len() == m - 1 >= 15`.
+    let (cr4, ci4) = unsafe {
+        (
+            _mm512_loadu_pd(rotations.twiddle_re.as_ptr().add(7)),
+            _mm512_loadu_pd(rotations.twiddle_im.as_ptr().add(7)),
+        )
+    };
+    let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+
+    // Helper: pre-rotate 8 consecutive bit-reversed points `base..base+8`.
+    // Kept as a local macro so it inherits `#[target_feature(enable = "avx512f")]`
+    // directly with zero function-call boundary.
+    macro_rules! pre_rot8 {
+        ($base:expr) => {{
+            let base: usize = $base;
+            let k0 = *rotations.reversed.get_unchecked(base) as usize;
+            let k1 = *rotations.reversed.get_unchecked(base + 1) as usize;
+            let k2 = *rotations.reversed.get_unchecked(base + 2) as usize;
+            let k3 = *rotations.reversed.get_unchecked(base + 3) as usize;
+            let k4 = *rotations.reversed.get_unchecked(base + 4) as usize;
+            let k5 = *rotations.reversed.get_unchecked(base + 5) as usize;
+            let k6 = *rotations.reversed.get_unchecked(base + 6) as usize;
+            let k7 = *rotations.reversed.get_unchecked(base + 7) as usize;
+            let a_f32 = _mm256_setr_ps(
+                *input.get_unchecked(2 * k0),
+                *input.get_unchecked(2 * k1),
+                *input.get_unchecked(2 * k2),
+                *input.get_unchecked(2 * k3),
+                *input.get_unchecked(2 * k4),
+                *input.get_unchecked(2 * k5),
+                *input.get_unchecked(2 * k6),
+                *input.get_unchecked(2 * k7),
             );
-            let b = _mm512_setr_pd(
-                *input.get_unchecked(n - 1 - 2 * k0) as f64,
-                *input.get_unchecked(n - 1 - 2 * k1) as f64,
-                *input.get_unchecked(n - 1 - 2 * k2) as f64,
-                *input.get_unchecked(n - 1 - 2 * k3) as f64,
-                *input.get_unchecked(n - 1 - 2 * k4) as f64,
-                *input.get_unchecked(n - 1 - 2 * k5) as f64,
-                *input.get_unchecked(n - 1 - 2 * k6) as f64,
-                *input.get_unchecked(n - 1 - 2 * k7) as f64,
+            let b_f32 = _mm256_setr_ps(
+                *input.get_unchecked(n - 1 - 2 * k0),
+                *input.get_unchecked(n - 1 - 2 * k1),
+                *input.get_unchecked(n - 1 - 2 * k2),
+                *input.get_unchecked(n - 1 - 2 * k3),
+                *input.get_unchecked(n - 1 - 2 * k4),
+                *input.get_unchecked(n - 1 - 2 * k5),
+                *input.get_unchecked(n - 1 - 2 * k6),
+                *input.get_unchecked(n - 1 - 2 * k7),
             );
-            let c = _mm512_loadu_pd(rotations.pre_re_rev.as_ptr().add(i));
-            let s = _mm512_loadu_pd(rotations.pre_im_rev.as_ptr().add(i));
-            let rr = _mm512_sub_pd(_mm512_mul_pd(a, c), _mm512_mul_pd(b, s));
-            let ii = _mm512_add_pd(_mm512_mul_pd(a, s), _mm512_mul_pd(b, c));
-            _mm512_storeu_pd(re_ptr.add(i), rr);
-            _mm512_storeu_pd(im_ptr.add(i), ii);
-        }
-        i += 8;
+            let a = _mm512_cvtps_pd(a_f32);
+            let b = _mm512_cvtps_pd(b_f32);
+            let c = _mm512_loadu_pd(rotations.pre_re_rev.as_ptr().add(base));
+            let s = _mm512_loadu_pd(rotations.pre_im_rev.as_ptr().add(base));
+            (
+                _mm512_sub_pd(_mm512_mul_pd(a, c), _mm512_mul_pd(b, s)),
+                _mm512_add_pd(_mm512_mul_pd(a, s), _mm512_mul_pd(b, c)),
+            )
+        }};
     }
+
+    // Fused Pre-rotation + Stages 1, 2, 3, and 4 on each 16-point block.
+    // Caller guarantees `m >= 16` is a power of two, so `m` is a multiple of 16.
+    let mut p = 0usize;
+    while p < m {
+        // SAFETY: `p + 16 <= m` and `re_ptr`/`im_ptr` are disjoint `m`-element buffers.
+        unsafe {
+            let (r0, i0) = pre_rot8!(p);
+            let (r1, i1) = pre_rot8!(p + 8);
+
+            // Stage 1 (len=2, half=1, w=(1,0)):
+            // a1=[0,8,2,10,4,12,6,14], b1=[1,9,3,11,5,13,7,15].
+            let a1_r = _mm512_unpacklo_pd(r0, r1);
+            let b1_r = _mm512_unpackhi_pd(r0, r1);
+            let a1_i = _mm512_unpacklo_pd(i0, i1);
+            let b1_i = _mm512_unpackhi_pd(i0, i1);
+            let t1_r = _mm512_sub_pd(_mm512_mul_pd(b1_r, one), _mm512_mul_pd(b1_i, zero));
+            let t1_i = _mm512_add_pd(_mm512_mul_pd(b1_r, zero), _mm512_mul_pd(b1_i, one));
+            let s1_r = _mm512_add_pd(a1_r, t1_r);
+            let d1_r = _mm512_sub_pd(a1_r, t1_r);
+            let s1_i = _mm512_add_pd(a1_i, t1_i);
+            let d1_i = _mm512_sub_pd(a1_i, t1_i);
+
+            // Stage 2 (len=4, half=2):
+            // a2=[0,8,4,12,1,9,5,13], b2=[2,10,6,14,3,11,7,15].
+            let a2_r = _mm512_shuffle_f64x2::<0x88>(s1_r, d1_r);
+            let b2_r = _mm512_shuffle_f64x2::<0xDD>(s1_r, d1_r);
+            let a2_i = _mm512_shuffle_f64x2::<0x88>(s1_i, d1_i);
+            let b2_i = _mm512_shuffle_f64x2::<0xDD>(s1_i, d1_i);
+            let t2_r = _mm512_sub_pd(_mm512_mul_pd(b2_r, cr2), _mm512_mul_pd(b2_i, ci2));
+            let t2_i = _mm512_add_pd(_mm512_mul_pd(b2_r, ci2), _mm512_mul_pd(b2_i, cr2));
+            let s2_r = _mm512_add_pd(a2_r, t2_r);
+            let d2_r = _mm512_sub_pd(a2_r, t2_r);
+            let s2_i = _mm512_add_pd(a2_i, t2_i);
+            let d2_i = _mm512_sub_pd(a2_i, t2_i);
+
+            // Stage 3 (len=8, half=4):
+            // a3=[0,8,1,9,2,10,3,11], b3=[4,12,5,13,6,14,7,15].
+            let a3_r = _mm512_shuffle_f64x2::<0x88>(s2_r, d2_r);
+            let b3_r = _mm512_shuffle_f64x2::<0xDD>(s2_r, d2_r);
+            let a3_i = _mm512_shuffle_f64x2::<0x88>(s2_i, d2_i);
+            let b3_i = _mm512_shuffle_f64x2::<0xDD>(s2_i, d2_i);
+            let t3_r = _mm512_sub_pd(_mm512_mul_pd(b3_r, cr3), _mm512_mul_pd(b3_i, ci3));
+            let t3_i = _mm512_add_pd(_mm512_mul_pd(b3_r, ci3), _mm512_mul_pd(b3_i, cr3));
+            let s3_r = _mm512_add_pd(a3_r, t3_r);
+            let d3_r = _mm512_sub_pd(a3_r, t3_r);
+            let s3_i = _mm512_add_pd(a3_i, t3_i);
+            let d3_i = _mm512_sub_pd(a3_i, t3_i);
+
+            // Stage 4 (len=16, half=8): unpack directly into linear order [0..8] and [8..16].
+            let a4_r = _mm512_permutex2var_pd(s3_r, idx_lo, d3_r);
+            let b4_r = _mm512_permutex2var_pd(s3_r, idx_hi, d3_r);
+            let a4_i = _mm512_permutex2var_pd(s3_i, idx_lo, d3_i);
+            let b4_i = _mm512_permutex2var_pd(s3_i, idx_hi, d3_i);
+            let t4_r = _mm512_sub_pd(_mm512_mul_pd(b4_r, cr4), _mm512_mul_pd(b4_i, ci4));
+            let t4_i = _mm512_add_pd(_mm512_mul_pd(b4_r, ci4), _mm512_mul_pd(b4_i, cr4));
+            _mm512_storeu_pd(re_ptr.add(p), _mm512_add_pd(a4_r, t4_r));
+            _mm512_storeu_pd(re_ptr.add(p + 8), _mm512_sub_pd(a4_r, t4_r));
+            _mm512_storeu_pd(im_ptr.add(p), _mm512_add_pd(a4_i, t4_i));
+            _mm512_storeu_pd(im_ptr.add(p + 8), _mm512_sub_pd(a4_i, t4_i));
+        }
+        p += 16;
+    }
+
     // SAFETY: `m` is a multiple of 16, so all `0..m` elements in both regions were just initialized.
     let (re, im) = unsafe {
         (
@@ -992,126 +1378,8 @@ unsafe fn imdct_half_avx512(input: &[f32], out: &mut [f32], scale: f32, rotation
         )
     };
 
-    // Stage 1: len = 2, half = 1, twiddle = (1.0, 0.0). 16 points per iteration.
-    let one = _mm512_set1_pd(1.0);
-    let zero = _mm512_setzero_pd();
-    let mut p = 0usize;
-    while p + 16 <= m {
-        // SAFETY: `p + 16 <= m`.
-        unsafe {
-            let r0 = _mm512_loadu_pd(re.as_ptr().add(p));
-            let r1 = _mm512_loadu_pd(re.as_ptr().add(p + 8));
-            let i0 = _mm512_loadu_pd(im.as_ptr().add(p));
-            let i1 = _mm512_loadu_pd(im.as_ptr().add(p + 8));
-            let ar = _mm512_unpacklo_pd(r0, r1);
-            let br = _mm512_unpackhi_pd(r0, r1);
-            let ai = _mm512_unpacklo_pd(i0, i1);
-            let bi = _mm512_unpackhi_pd(i0, i1);
-            let tr = _mm512_sub_pd(_mm512_mul_pd(br, one), _mm512_mul_pd(bi, zero));
-            let ti = _mm512_add_pd(_mm512_mul_pd(br, zero), _mm512_mul_pd(bi, one));
-            let sum_r = _mm512_add_pd(ar, tr);
-            let dif_r = _mm512_sub_pd(ar, tr);
-            let sum_i = _mm512_add_pd(ai, ti);
-            let dif_i = _mm512_sub_pd(ai, ti);
-            _mm512_storeu_pd(re.as_mut_ptr().add(p), _mm512_unpacklo_pd(sum_r, dif_r));
-            _mm512_storeu_pd(re.as_mut_ptr().add(p + 8), _mm512_unpackhi_pd(sum_r, dif_r));
-            _mm512_storeu_pd(im.as_mut_ptr().add(p), _mm512_unpacklo_pd(sum_i, dif_i));
-            _mm512_storeu_pd(im.as_mut_ptr().add(p + 8), _mm512_unpackhi_pd(sum_i, dif_i));
-        }
-        p += 16;
-    }
-
-    // Stage 2: len = 4, half = 2. 16 points per iteration.
-    {
-        let wr0 = rotations.twiddle_re[1];
-        let wr1 = rotations.twiddle_re[2];
-        let wi0 = rotations.twiddle_im[1];
-        let wi1 = rotations.twiddle_im[2];
-        let cr = _mm512_setr_pd(wr0, wr1, wr0, wr1, wr0, wr1, wr0, wr1);
-        let ci = _mm512_setr_pd(wi0, wi1, wi0, wi1, wi0, wi1, wi0, wi1);
-        let mut p = 0usize;
-        while p + 16 <= m {
-            // SAFETY: `p + 16 <= m`.
-            unsafe {
-                let r0 = _mm512_loadu_pd(re.as_ptr().add(p));
-                let r1 = _mm512_loadu_pd(re.as_ptr().add(p + 8));
-                let i0 = _mm512_loadu_pd(im.as_ptr().add(p));
-                let i1 = _mm512_loadu_pd(im.as_ptr().add(p + 8));
-                let ar = _mm512_shuffle_f64x2::<0x88>(r0, r1);
-                let br = _mm512_shuffle_f64x2::<0xDD>(r0, r1);
-                let ai = _mm512_shuffle_f64x2::<0x88>(i0, i1);
-                let bi = _mm512_shuffle_f64x2::<0xDD>(i0, i1);
-                let tr = _mm512_sub_pd(_mm512_mul_pd(br, cr), _mm512_mul_pd(bi, ci));
-                let ti = _mm512_add_pd(_mm512_mul_pd(br, ci), _mm512_mul_pd(bi, cr));
-                let sum_r = _mm512_add_pd(ar, tr);
-                let dif_r = _mm512_sub_pd(ar, tr);
-                let sum_i = _mm512_add_pd(ai, ti);
-                let dif_i = _mm512_sub_pd(ai, ti);
-                let tr0 = _mm512_shuffle_f64x2::<0x44>(sum_r, dif_r);
-                let tr1 = _mm512_shuffle_f64x2::<0xEE>(sum_r, dif_r);
-                let ti0 = _mm512_shuffle_f64x2::<0x44>(sum_i, dif_i);
-                let ti1 = _mm512_shuffle_f64x2::<0xEE>(sum_i, dif_i);
-                _mm512_storeu_pd(re.as_mut_ptr().add(p), _mm512_shuffle_f64x2::<0xD8>(tr0, tr0));
-                _mm512_storeu_pd(
-                    re.as_mut_ptr().add(p + 8),
-                    _mm512_shuffle_f64x2::<0xD8>(tr1, tr1),
-                );
-                _mm512_storeu_pd(im.as_mut_ptr().add(p), _mm512_shuffle_f64x2::<0xD8>(ti0, ti0));
-                _mm512_storeu_pd(
-                    im.as_mut_ptr().add(p + 8),
-                    _mm512_shuffle_f64x2::<0xD8>(ti1, ti1),
-                );
-            }
-            p += 16;
-        }
-    }
-
-    // Stage 3: len = 8, half = 4. 16 points per iteration.
-    {
-        // SAFETY: `m >= 16` guarantees `twiddle_re/im.len() == m - 1 >= 15 >= 7`.
-        let (cr, ci) = unsafe {
-            let cr4 = _mm256_loadu_pd(rotations.twiddle_re.as_ptr().add(3));
-            let ci4 = _mm256_loadu_pd(rotations.twiddle_im.as_ptr().add(3));
-            (
-                _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(cr4), cr4),
-                _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(ci4), ci4),
-            )
-        };
-        let mut p = 0usize;
-        while p + 16 <= m {
-            // SAFETY: `p + 16 <= m`.
-            unsafe {
-                let r0 = _mm512_loadu_pd(re.as_ptr().add(p));
-                let r1 = _mm512_loadu_pd(re.as_ptr().add(p + 8));
-                let i0 = _mm512_loadu_pd(im.as_ptr().add(p));
-                let i1 = _mm512_loadu_pd(im.as_ptr().add(p + 8));
-                let ar = _mm512_shuffle_f64x2::<0x44>(r0, r1);
-                let br = _mm512_shuffle_f64x2::<0xEE>(r0, r1);
-                let ai = _mm512_shuffle_f64x2::<0x44>(i0, i1);
-                let bi = _mm512_shuffle_f64x2::<0xEE>(i0, i1);
-                let tr = _mm512_sub_pd(_mm512_mul_pd(br, cr), _mm512_mul_pd(bi, ci));
-                let ti = _mm512_add_pd(_mm512_mul_pd(br, ci), _mm512_mul_pd(bi, cr));
-                let sum_r = _mm512_add_pd(ar, tr);
-                let dif_r = _mm512_sub_pd(ar, tr);
-                let sum_i = _mm512_add_pd(ai, ti);
-                let dif_i = _mm512_sub_pd(ai, ti);
-                _mm512_storeu_pd(re.as_mut_ptr().add(p), _mm512_shuffle_f64x2::<0x44>(sum_r, dif_r));
-                _mm512_storeu_pd(
-                    re.as_mut_ptr().add(p + 8),
-                    _mm512_shuffle_f64x2::<0xEE>(sum_r, dif_r),
-                );
-                _mm512_storeu_pd(im.as_mut_ptr().add(p), _mm512_shuffle_f64x2::<0x44>(sum_i, dif_i));
-                _mm512_storeu_pd(
-                    im.as_mut_ptr().add(p + 8),
-                    _mm512_shuffle_f64x2::<0xEE>(sum_i, dif_i),
-                );
-            }
-            p += 16;
-        }
-    }
-
-    // Stages 4+: len >= 16, half >= 8 (exact multiples of 8 f64 lanes).
-    let mut len = 16usize;
+    // Stages 5+: len >= 32, half >= 16 (exact multiples of 8 f64 lanes).
+    let mut len = 32usize;
     while len <= m {
         let half = len / 2;
         // SAFETY: `half - 1 + half == len - 1 <= m - 1 == twiddle_re.len()`.
@@ -1495,14 +1763,14 @@ impl Decoder {
         if out.len() < samples {
             return Err(Error("output buffer too small"));
         }
-        let mut b = Bits {
+        let mut b = Bits::new(
             data,
-            pos: 0,
+            0,
             // Past the data there are only zeros to read. A count beyond it
             // would never let a stereo tile header overread, and its loop
             // takes no subframe on zero bits, so it would spin for good.
-            end: bits.min(data.len().saturating_mul(8)),
-        };
+            bits.min(data.len().saturating_mul(8)),
+        );
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
@@ -1539,11 +1807,17 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        out.reserve((FRAME_SAMPLES / 2) * self.channels);
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
+        let samples = (FRAME_SAMPLES / 2) * self.channels;
+        let base = out.len();
+        out.resize(base + samples, 0);
+        if self.channels == 1 {
+            pcm_convert_mono(&self.ch[0].out[..FRAME_SAMPLES / 2], &mut out[base..base + samples]);
+        } else {
+            pcm_convert_stereo(
+                &self.ch[0].out[..FRAME_SAMPLES / 2],
+                &self.ch[1].out[..FRAME_SAMPLES / 2],
+                &mut out[base..base + samples],
+            );
         }
         self.reset();
     }
@@ -1674,107 +1948,151 @@ impl Decoder {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn decode_vec4_escape(
+        codes: &Codes,
+        b: &mut Bits,
+        coeffs: &mut [f32; FRAME_SAMPLES],
+        cur: &mut usize,
+        num_zeros: &mut usize,
+        rl_mode: &mut bool,
+        zero_limit: usize,
+    ) {
+        let mut vals = [0u32; 4];
+        for i in (0..4).step_by(2) {
+            let idx = codes.vec2.read(b);
+            if idx < 0 {
+                for v in &mut vals[i..i + 2] {
+                    let mut x = codes.vec1.read(b) as u32;
+                    if x as usize == VEC1.len() - 1 {
+                        x += large_value(b);
+                    }
+                    *v = x;
+                }
+            } else {
+                vals[i] = (idx >> 4) as u32;
+                vals[i + 1] = (idx & 0xf) as u32;
+            }
+        }
+        let mut sign_bits = b.peek32();
+        let mut signs = 0u32;
+        for v in vals {
+            if v != 0 {
+                let negative = (sign_bits >> 31) == 0;
+                sign_bits <<= 1;
+                signs += 1;
+                coeffs[*cur] = if negative { -(v as f32) } else { v as f32 };
+                *num_zeros = 0;
+            } else {
+                coeffs[*cur] = 0.0;
+                *num_zeros += 1;
+                *rl_mode |= *num_zeros > zero_limit;
+            }
+            *cur += 1;
+        }
+        b.consume(signs);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_rl_escape(
+        b: &mut Bits,
+        coeffs: &mut [f32; FRAME_SAMPLES],
+        offset: &mut usize,
+        mask: usize,
+        esc_len: u32,
+    ) -> bool {
+        let value = large_value(b) as i32;
+        if b.bit() {
+            if b.bit() {
+                if b.bit() {
+                    // A broken escape ends the channel's coefficients, as in FFmpeg.
+                    return true;
+                }
+                *offset += b.read(esc_len) as usize + 4;
+            } else {
+                *offset += b.read(2) as usize + 1;
+            }
+        }
+        let negative = !b.bit();
+        coeffs[*offset & mask] = if negative { -value } else { value } as f32;
+        false
+    }
+
     fn coefficients(&mut self, b: &mut Bits, c: usize) -> Result<(), Error> {
-        /// Bit patterns for `0.0..=15.0` as `f32`, avoiding int->float conversion in `vec4`.
-        const VEC4_F32_BITS: [u32; 16] = [
-            0.0f32.to_bits(),
-            1.0f32.to_bits(),
-            2.0f32.to_bits(),
-            3.0f32.to_bits(),
-            4.0f32.to_bits(),
-            5.0f32.to_bits(),
-            6.0f32.to_bits(),
-            7.0f32.to_bits(),
-            8.0f32.to_bits(),
-            9.0f32.to_bits(),
-            10.0f32.to_bits(),
-            11.0f32.to_bits(),
-            12.0f32.to_bits(),
-            13.0f32.to_bits(),
-            14.0f32.to_bits(),
-            15.0f32.to_bits(),
-        ];
         let codes = codes();
         let table = b.bit() as usize;
-        let (run, level): (&[u16], &[f32]) = if table == 1 {
-            (&COEF1_RUN, &COEF1_LEVEL)
-        } else {
-            (&COEF0_RUN, &COEF0_LEVEL)
-        };
         let subframe_len = self.subframe_len;
         let zero_limit = subframe_len >> 8;
         let ch = &mut self.ch[c];
         let mut rl_mode = false;
         let mut cur = 0;
         let mut num_zeros = 0;
-        while (self.transmit_num_vec_coeffs || !rl_mode) && cur + 3 < ch.num_vec_coeffs {
-            let (idx, mut tail) = codes.vec4.read_with_tail(b);
-            if idx == 0 {
-                ch.coeffs[cur] = 0.0;
-                ch.coeffs[cur + 1] = 0.0;
-                ch.coeffs[cur + 2] = 0.0;
-                ch.coeffs[cur + 3] = 0.0;
-                num_zeros += 4;
-                rl_mode |= num_zeros > zero_limit;
-                cur += 4;
-            } else if idx > 0 {
-                // `VEC4` max code length is 14 bits, so all <= 4 sign bits sit in `tail`.
-                let vals = [
-                    (idx >> 12) as usize,
-                    ((idx >> 8) & 0xf) as usize,
-                    ((idx >> 4) & 0xf) as usize,
-                    (idx & 0xf) as usize,
-                ];
-                let mut signs = 0usize;
-                for v in vals {
-                    if v != 0 {
-                        let neg_bit = ((tail >> 31) ^ 1) << 31;
-                        tail <<= 1;
-                        signs += 1;
-                        ch.coeffs[cur] = f32::from_bits(VEC4_F32_BITS[v] | neg_bit);
-                        num_zeros = 0;
-                    } else {
-                        ch.coeffs[cur] = 0.0;
-                        num_zeros += 1;
-                        rl_mode |= num_zeros > zero_limit;
-                    }
-                    cur += 1;
-                }
-                b.pos += signs;
+        let vec4_vlc = &codes.vec4_idx;
+        let vec4_info = codes.vec4_info.as_slice();
+        let num_vec = ch.num_vec_coeffs;
+        let transmit_num_vec = self.transmit_num_vec_coeffs;
+        while (transmit_num_vec || !rl_mode) && cur + 3 < num_vec {
+            b.ensure32();
+            let pidx = (b.buf >> (64 - VLC_PRIMARY_BITS)) as usize;
+            // SAFETY: `pidx < VLC_PRIMARY_SIZE`.
+            let e = unsafe { *vec4_vlc.primary.get_unchecked(pidx) };
+            let (idx, len) = if e.len != 0 {
+                (i32::from(e.value), u32::from(e.len))
             } else {
-                let mut vals = [0u32; 4];
-                for i in (0..4).step_by(2) {
-                    let idx = codes.vec2.read(b);
-                    if idx < 0 {
-                        for v in &mut vals[i..i + 2] {
-                            let mut x = codes.vec1.read(b) as u32;
-                            if x as usize == VEC1.len() - 1 {
-                                x += large_value(b);
-                            }
-                            *v = x;
-                        }
-                    } else {
-                        vals[i] = (idx >> 4) as u32;
-                        vals[i + 1] = (idx & 0xf) as u32;
-                    }
+                let (sym, _) = vec4_vlc.read_long_with_tail(b, (b.buf >> 32) as u32, e);
+                (sym, 0u32)
+            };
+            if idx >= 0 {
+                // Unified branchless path for both all-zero (`idx == 0`) and non-zero
+                // `VEC4` quads (`idx > 0`). All `<= 4` sign bits sit right after the code.
+                // SAFETY: `idx >= 0` was assigned from `0..vec4_info.len()`.
+                let info = unsafe { *vec4_info.get_unchecked(idx as usize) };
+                let after = b.buf << len;
+                let inv = !(after >> 32) as u32;
+                let total_bits = len + u32::from(info.nz_count);
+                b.buf = after << info.nz_count;
+                b.pos += total_bits as usize;
+                b.avail -= total_bits;
+                // SAFETY: `cur + 3 < num_vec <= FRAME_SAMPLES`.
+                // For positive `f32` values `1.0..=15.0`, `bits[j].wrapping_neg()` has bit 31 set,
+                // whereas `0u32.wrapping_neg() == 0` keeps `+0.0` unsigned.
+                unsafe {
+                    let dst = ch.coeffs.as_mut_ptr().add(cur);
+                    let b0 = info.bits[0];
+                    let b1 = info.bits[1];
+                    let b2 = info.bits[2];
+                    let b3 = info.bits[3];
+                    dst.write(f32::from_bits(
+                        b0 | ((inv << info.sign_sh[0]) & b0.wrapping_neg() & 0x8000_0000),
+                    ));
+                    dst.add(1).write(f32::from_bits(
+                        b1 | ((inv << info.sign_sh[1]) & b1.wrapping_neg() & 0x8000_0000),
+                    ));
+                    dst.add(2).write(f32::from_bits(
+                        b2 | ((inv << info.sign_sh[2]) & b2.wrapping_neg() & 0x8000_0000),
+                    ));
+                    dst.add(3).write(f32::from_bits(
+                        b3 | ((inv << info.sign_sh[3]) & b3.wrapping_neg() & 0x8000_0000),
+                    ));
                 }
-                let mut sign_bits = b.peek32();
-                let mut signs = 0usize;
-                for v in vals {
-                    if v != 0 {
-                        let negative = (sign_bits >> 31) == 0;
-                        sign_bits <<= 1;
-                        signs += 1;
-                        ch.coeffs[cur] = if negative { -(v as f32) } else { v as f32 };
-                        num_zeros = 0;
-                    } else {
-                        ch.coeffs[cur] = 0.0;
-                        num_zeros += 1;
-                        rl_mode |= num_zeros > zero_limit;
-                    }
-                    cur += 1;
-                }
-                b.pos += signs;
+                let keep_mask = usize::from(info.keep_zeros).wrapping_neg();
+                rl_mode |= (num_zeros + usize::from(info.lead_zeros) > zero_limit)
+                    | (usize::from(info.max_after_nz) > zero_limit);
+                num_zeros = (num_zeros & keep_mask) + usize::from(info.trail_zeros);
+                cur += 4;
+            } else {
+                b.consume(len);
+                Self::decode_vec4_escape(
+                    codes,
+                    b,
+                    &mut ch.coeffs,
+                    &mut cur,
+                    &mut num_zeros,
+                    &mut rl_mode,
+                    zero_limit,
+                );
             }
             if b.overread() {
                 return Err(Error("vector coefficients"));
@@ -1783,35 +2101,41 @@ impl Decoder {
         if cur < subframe_len {
             ch.coeffs[cur..subframe_len].fill(0.0);
             // `ff_wma_run_level_decode`, version 1.
+            let coef_vlc = &codes.coef_fast[table];
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                // `COEF0`/`COEF1` max code length is 22 bits, so the trailing sign bit sits at bit 31 of `tail`.
-                let (code, tail) = codes.coef[table].read_with_tail(b);
-                if code > 1 {
-                    offset += run[code as usize] as usize;
-                    b.pos += 1;
-                    let negative = (tail >> 31) == 0;
-                    let v = level[code as usize];
-                    ch.coeffs[offset & mask] = if negative { -v } else { v };
-                } else if code == 1 {
+                // `COEF0`/`COEF1` max code length is 22 bits, so the trailing sign bit sits inside `b.buf`.
+                b.ensure32();
+                let pidx = (b.buf >> (64 - VLC_PRIMARY_BITS)) as usize;
+                // SAFETY: `pidx < VLC_PRIMARY_SIZE`.
+                let e = unsafe { *coef_vlc.primary.get_unchecked(pidx) };
+                let (level, run, len) = if e.len != 0 {
+                    (e.level, e.run, u32::from(e.len))
+                } else {
+                    coef_vlc.lookup_long((b.buf >> 32) as u32, e)
+                };
+                if level != 0 {
+                    let after = b.buf << len;
+                    let sign_bit = (((after >> 63) as u32) ^ 1) << 31;
+                    b.buf = after << 1;
+                    b.pos += (len + 1) as usize;
+                    b.avail -= len + 1;
+                    offset += usize::from(run);
+                    // SAFETY: `level < COEF_LEVEL_BITS.len()` and `offset & mask < subframe_len <= FRAME_SAMPLES`.
+                    unsafe {
+                        let level_bits = *COEF_LEVEL_BITS.get_unchecked(usize::from(level));
+                        *ch.coeffs.get_unchecked_mut(offset & mask) =
+                            f32::from_bits(level_bits | sign_bit);
+                    }
+                } else if run == 1 {
+                    b.consume(len);
                     break;
                 } else {
-                    let value = large_value(b) as i32;
-                    if b.bit() {
-                        if b.bit() {
-                            if b.bit() {
-                                // A broken escape ends the channel's
-                                // coefficients, as in FFmpeg.
-                                break;
-                            }
-                            offset += b.read(self.esc_len) as usize + 4;
-                        } else {
-                            offset += b.read(2) as usize + 1;
-                        }
+                    b.consume(len);
+                    if Self::decode_rl_escape(b, &mut ch.coeffs, &mut offset, mask, self.esc_len) {
+                        break;
                     }
-                    let negative = !b.bit();
-                    ch.coeffs[offset & mask] = if negative { -value } else { value } as f32;
                 }
                 if b.overread() {
                     return Err(Error("run level coefficients"));
@@ -1824,29 +2148,53 @@ impl Decoder {
 
     fn scale_factors(&mut self, b: &mut Bits) -> Result<(), Error> {
         let codes = codes();
+        let table_idx = self.table_idx;
+        let num_bands = self.num_bands;
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            let sf_offsets = self.sf_offsets[self.table_idx][self.ch[c].table_idx];
+            let ch_table_idx = self.ch[c].table_idx;
+            let sf_offsets = &self.sf_offsets[table_idx][ch_table_idx];
             let ch = &mut self.ch[c];
             let target = 1 - ch.scale_factor_idx;
             ch.scale_factors = target;
             if ch.reuse_sf {
-                let from = ch.saved_scale_factors[ch.scale_factor_idx];
-                for (sf, &offset) in ch.saved_scale_factors[target].iter_mut().zip(&sf_offsets).take(self.num_bands) {
-                    *sf = from[offset];
+                let src_idx = ch.scale_factor_idx;
+                let (src, dst) = if src_idx == 0 {
+                    let [a, b] = &mut ch.saved_scale_factors;
+                    (&*a, b)
+                } else {
+                    let [a, b] = &mut ch.saved_scale_factors;
+                    (&*b, a)
+                };
+                if table_idx == ch_table_idx {
+                    dst[..num_bands].copy_from_slice(&src[..num_bands]);
+                } else {
+                    for band in 0..num_bands {
+                        dst[band] = src[sf_offsets[band]];
+                    }
                 }
             }
             if ch.cur_subframe == 0 || b.bit() {
                 if !ch.reuse_sf {
                     ch.scale_factor_step = b.read(2) as i32 + 1;
                     let mut val = 45 / ch.scale_factor_step;
-                    for band in 0..self.num_bands {
+                    let dst = &mut ch.saved_scale_factors[target];
+                    let mut max_sf = i32::MIN;
+                    for slot in dst.iter_mut().take(num_bands) {
                         val += codes.scale.read(b);
-                        ch.saved_scale_factors[target][band] = val;
+                        *slot = val;
+                        if val > max_sf {
+                            max_sf = val;
+                        }
                     }
+                    ch.scale_factor_idx = target;
+                    ch.table_idx = table_idx;
+                    ch.reuse_sf = true;
+                    ch.max_scale_factor = if num_bands > 0 { max_sf } else { 0 };
+                    continue;
                 } else {
                     let mut band = 0;
-                    while band < self.num_bands {
+                    while band < num_bands {
                         let (idx, tail) = codes.scale_rl.read_with_tail(b);
                         let (skip, val, negative) = match idx {
                             0 => {
@@ -1855,7 +2203,7 @@ impl Decoder {
                             }
                             1 => break,
                             _ => {
-                                b.pos += 1;
+                                b.consume(1);
                                 (
                                     SCALE_RL_RUN[idx as usize] as u32,
                                     SCALE_RL_LEVEL[idx as usize] as i32,
@@ -1864,7 +2212,7 @@ impl Decoder {
                             }
                         };
                         band += skip as usize;
-                        if band >= self.num_bands {
+                        if band >= num_bands {
                             return Err(Error("scale factor run"));
                         }
                         ch.saved_scale_factors[target][band] += if negative { -val } else { val };
@@ -1872,10 +2220,10 @@ impl Decoder {
                     }
                 }
                 ch.scale_factor_idx = target;
-                ch.table_idx = self.table_idx;
+                ch.table_idx = table_idx;
                 ch.reuse_sf = true;
             }
-            let sf = &ch.saved_scale_factors[ch.scale_factors][..self.num_bands];
+            let sf = &ch.saved_scale_factors[ch.scale_factors][..num_bands];
             ch.max_scale_factor = sf.iter().copied().max().unwrap_or(0);
         }
         Ok(())
@@ -1924,7 +2272,7 @@ impl Decoder {
                 let len = b.read(4);
                 fill = b.read(len) as usize + 1;
             }
-            b.pos += fill;
+            b.skip(fill);
         }
         if b.bit() {
             return Err(Error("reserved bit"));
@@ -2004,19 +2352,24 @@ impl Decoder {
             self.inverse_channel_transform();
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
-            let sfb = self.sfb_offsets[self.table_idx];
-            let mut tmp = [0f32; FRAME_SAMPLES];
+            let sfb = &self.sfb_offsets[self.table_idx][..=self.num_bands];
+            let pow_table = pow10_db_table();
+            let mut tmp = [std::mem::MaybeUninit::<f32>::uninit(); FRAME_SAMPLES];
+            let rot = &rotations()[2 - self.table_idx];
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
-                let sf = ch.saved_scale_factors[ch.scale_factors];
-                for band in 0..self.num_bands {
-                    let start = sfb[band];
-                    let end = sfb[band + 1].min(subframe_len);
-                    let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = pow10_db(exp);
-                    scale_band_f32(&ch.coeffs[start..end], &mut tmp[start..end], quant);
-                }
-                imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale);
+                let sf = &ch.saved_scale_factors[ch.scale_factors];
+                let dequant = dequantize_subframe(
+                    &ch.coeffs[..subframe_len],
+                    &mut tmp[..subframe_len],
+                    sfb,
+                    sf,
+                    ch.quant_step,
+                    ch.max_scale_factor,
+                    ch.scale_factor_step,
+                    pow_table,
+                );
+                imdct_half_with_rotations(dequant, &mut ch.out[at..at + subframe_len], scale, rot);
             }
         } else {
             for i in 0..self.channels_for_cur_subframe {
@@ -2054,35 +2407,257 @@ impl Decoder {
         if !self.transform || self.channels_for_cur_subframe != 2 {
             return;
         }
-        let sfb = self.sfb_offsets[self.table_idx];
+        let sfb = &self.sfb_offsets[self.table_idx][..=self.num_bands];
+        let sub_len = self.subframe_len;
         let [a, b] = &mut self.ch;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime check confirmed AVX2 support.
+            unsafe {
+                inverse_channel_transform_avx2(
+                    &mut a.coeffs[..sub_len],
+                    &mut b.coeffs[..sub_len],
+                    sfb,
+                    &self.transform_band,
+                );
+            }
+            return;
+        }
         for band in 0..self.num_bands {
             let start = sfb[band];
-            let end = sfb[band + 1].min(self.subframe_len);
+            let end = sfb[band + 1].min(sub_len);
             if self.transform_band[band] {
-                butterfly_channel_band(&mut a.coeffs[start..end], &mut b.coeffs[start..end]);
+                for i in start..end {
+                    let (l, r) = (a.coeffs[i], b.coeffs[i]);
+                    (a.coeffs[i], b.coeffs[i]) = (l - r, l + r);
+                }
             } else {
-                scale_band_inplace(&mut a.coeffs[start..end], 181.0 / 128.0);
-                scale_band_inplace(&mut b.coeffs[start..end], 181.0 / 128.0);
+                for i in start..end {
+                    a.coeffs[i] *= 181.0 / 128.0;
+                    b.coeffs[i] *= 181.0 / 128.0;
+                }
             }
         }
     }
 }
 
+const POW10_MIN_EXP: i32 = -128;
+const POW10_LEN: usize = 384;
+
+#[inline(always)]
+fn pow10_db_table() -> &'static [f32; POW10_LEN] {
+    static TABLE: OnceLock<[f32; POW10_LEN]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| 10f32.powf((i as i32 + POW10_MIN_EXP) as f32 / 20.0))
+    })
+}
+
 /// Bit-exact cached lookup for `10f32.powf(exp as f32 / 20.0)`.
 #[inline(always)]
-fn pow10_db(exp: i32) -> f32 {
-    const MIN_EXP: i32 = -128;
-    const LEN: usize = 384;
-    static TABLE: OnceLock<[f32; LEN]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        std::array::from_fn(|i| 10f32.powf((i as i32 + MIN_EXP) as f32 / 20.0))
-    });
-    let idx = exp.wrapping_sub(MIN_EXP) as usize;
-    if idx < LEN {
-        table[idx]
+fn pow10_db_from(table: &[f32; POW10_LEN], exp: i32) -> f32 {
+    let idx = exp.wrapping_sub(POW10_MIN_EXP) as usize;
+    if idx < POW10_LEN {
+        // SAFETY: `idx < POW10_LEN`.
+        unsafe { *table.get_unchecked(idx) }
     } else {
         10f32.powf(exp as f32 / 20.0)
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn pow10_db(exp: i32) -> f32 {
+    pow10_db_from(pow10_db_table(), exp)
+}
+
+/// Hoisted single-dispatch whole-subframe dequantizer writing `dst[0..src.len()]`
+/// in place without pre-zeroing `dst` or repeating per-band CPUID / `OnceLock` checks.
+#[allow(clippy::too_many_arguments)]
+fn dequantize_subframe<'a>(
+    src: &[f32],
+    dst: &'a mut [std::mem::MaybeUninit<f32>],
+    sfb: &[usize],
+    sf: &[i32; MAX_BANDS],
+    quant_step: i32,
+    max_sf: i32,
+    sf_step: i32,
+    pow_table: &[f32; POW10_LEN],
+) -> &'a [f32] {
+    let n = src.len();
+    debug_assert!(dst.len() >= n && sfb.len() >= 2 && sfb[0] == 0 && sfb[sfb.len() - 1] == n);
+    let dst_ptr = dst.as_mut_ptr().cast::<f32>();
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime check confirmed AVX2, `sfb` covers `0..n` contiguously,
+        // and `dst_ptr` has `n` writable `f32` slots.
+        unsafe {
+            dequantize_subframe_avx2(
+                src, dst_ptr, sfb, sf, quant_step, max_sf, sf_step, pow_table,
+            );
+            return std::slice::from_raw_parts(dst_ptr, n);
+        }
+    }
+    let num_bands = sfb.len() - 1;
+    for band in 0..num_bands {
+        let start = sfb[band];
+        let end = sfb[band + 1].min(n);
+        let exp = quant_step - (max_sf - sf[band]) * sf_step;
+        let quant = pow10_db_from(pow_table, exp);
+        for i in start..end {
+            // SAFETY: `i < n == src.len() <= dst.len()`.
+            unsafe { dst_ptr.add(i).write(*src.get_unchecked(i) * quant) };
+        }
+    }
+    // SAFETY: `sfb` partitions `0..n` completely, so every element in `0..n` is initialized.
+    unsafe { std::slice::from_raw_parts(dst_ptr, n) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dequantize_subframe_avx2(
+    src: &[f32],
+    dst: *mut f32,
+    sfb: &[usize],
+    sf: &[i32; MAX_BANDS],
+    quant_step: i32,
+    max_sf: i32,
+    sf_step: i32,
+    pow_table: &[f32; POW10_LEN],
+) {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let src_ptr = src.as_ptr();
+    let num_bands = sfb.len() - 1;
+    for band in 0..num_bands {
+        // SAFETY: `band + 1 < sfb.len()` and `band < MAX_BANDS`.
+        let (start, end, sf_b) = unsafe {
+            (
+                *sfb.get_unchecked(band),
+                (*sfb.get_unchecked(band + 1)).min(n),
+                *sf.get_unchecked(band),
+            )
+        };
+        let exp = quant_step - (max_sf - sf_b) * sf_step;
+        let quant = pow10_db_from(pow_table, exp);
+        let mut i = start;
+        if end - i >= 8 {
+            let qv = _mm256_set1_ps(quant);
+            while i + 8 <= end {
+                // SAFETY: `i + 8 <= end <= n`.
+                unsafe {
+                    _mm256_storeu_ps(dst.add(i), _mm256_mul_ps(_mm256_loadu_ps(src_ptr.add(i)), qv));
+                }
+                i += 8;
+            }
+        }
+        if i + 4 <= end {
+            let qv = _mm_set1_ps(quant);
+            // SAFETY: `i + 4 <= end <= n`.
+            unsafe {
+                _mm_storeu_ps(dst.add(i), _mm_mul_ps(_mm_loadu_ps(src_ptr.add(i)), qv));
+            }
+            i += 4;
+        }
+        while i < end {
+            // SAFETY: `i < end <= n`.
+            unsafe { dst.add(i).write(*src_ptr.add(i) * quant) };
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn inverse_channel_transform_avx2(
+    a: &mut [f32],
+    b: &mut [f32],
+    sfb: &[usize],
+    transform_band: &[bool; MAX_BANDS],
+) {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let pa_base = a.as_mut_ptr();
+    let pb_base = b.as_mut_ptr();
+    let factor = 181.0f32 / 128.0f32;
+    let fv8 = _mm256_set1_ps(factor);
+    let fv4 = _mm_set1_ps(factor);
+    let num_bands = sfb.len() - 1;
+    for band in 0..num_bands {
+        // SAFETY: `band + 1 < sfb.len()` and `band < MAX_BANDS`.
+        let (start, end, xform) = unsafe {
+            (
+                *sfb.get_unchecked(band),
+                (*sfb.get_unchecked(band + 1)).min(n),
+                *transform_band.get_unchecked(band),
+            )
+        };
+        let mut i = start;
+        if xform {
+            while i + 8 <= end {
+                // SAFETY: `i + 8 <= end <= n`, and `a` & `b` are disjoint slices.
+                unsafe {
+                    let pa = pa_base.add(i);
+                    let pb = pb_base.add(i);
+                    let l = _mm256_loadu_ps(pa);
+                    let r = _mm256_loadu_ps(pb);
+                    _mm256_storeu_ps(pa, _mm256_sub_ps(l, r));
+                    _mm256_storeu_ps(pb, _mm256_add_ps(l, r));
+                }
+                i += 8;
+            }
+            if i + 4 <= end {
+                // SAFETY: `i + 4 <= end <= n`.
+                unsafe {
+                    let pa = pa_base.add(i);
+                    let pb = pb_base.add(i);
+                    let l = _mm_loadu_ps(pa);
+                    let r = _mm_loadu_ps(pb);
+                    _mm_storeu_ps(pa, _mm_sub_ps(l, r));
+                    _mm_storeu_ps(pb, _mm_add_ps(l, r));
+                }
+                i += 4;
+            }
+            while i < end {
+                // SAFETY: `i < end <= n`.
+                unsafe {
+                    let l = *pa_base.add(i);
+                    let r = *pb_base.add(i);
+                    *pa_base.add(i) = l - r;
+                    *pb_base.add(i) = l + r;
+                }
+                i += 1;
+            }
+        } else {
+            while i + 8 <= end {
+                // SAFETY: `i + 8 <= end <= n`.
+                unsafe {
+                    let pa = pa_base.add(i);
+                    let pb = pb_base.add(i);
+                    _mm256_storeu_ps(pa, _mm256_mul_ps(_mm256_loadu_ps(pa), fv8));
+                    _mm256_storeu_ps(pb, _mm256_mul_ps(_mm256_loadu_ps(pb), fv8));
+                }
+                i += 8;
+            }
+            if i + 4 <= end {
+                // SAFETY: `i + 4 <= end <= n`.
+                unsafe {
+                    let pa = pa_base.add(i);
+                    let pb = pb_base.add(i);
+                    _mm_storeu_ps(pa, _mm_mul_ps(_mm_loadu_ps(pa), fv4));
+                    _mm_storeu_ps(pb, _mm_mul_ps(_mm_loadu_ps(pb), fv4));
+                }
+                i += 4;
+            }
+            while i < end {
+                // SAFETY: `i < end <= n`.
+                unsafe {
+                    *pa_base.add(i) *= factor;
+                    *pb_base.add(i) *= factor;
+                }
+                i += 1;
+            }
+        }
     }
 }
 
@@ -2185,6 +2760,7 @@ unsafe fn window_overlap_avx2(block: &mut [f32], window: &[f32], len: usize) {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn scale_band_f32(src: &[f32], dst: &mut [f32], quant: f32) {
     let len = src.len().min(dst.len());
@@ -2199,7 +2775,7 @@ fn scale_band_f32(src: &[f32], dst: &mut [f32], quant: f32) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn scale_band_f32_avx2(src: &[f32], dst: &mut [f32], len: usize, quant: f32) {
     use std::arch::x86_64::*;
@@ -2220,6 +2796,7 @@ unsafe fn scale_band_f32_avx2(src: &[f32], dst: &mut [f32], len: usize, quant: f
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn scale_band_inplace(data: &mut [f32], factor: f32) {
     let len = data.len();
@@ -2234,7 +2811,7 @@ fn scale_band_inplace(data: &mut [f32], factor: f32) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn scale_band_inplace_avx2(data: &mut [f32], len: usize, factor: f32) {
     use std::arch::x86_64::*;
@@ -2255,6 +2832,7 @@ unsafe fn scale_band_inplace_avx2(data: &mut [f32], len: usize, factor: f32) {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn butterfly_channel_band(a: &mut [f32], b: &mut [f32]) {
     let len = a.len().min(b.len());
@@ -2270,7 +2848,7 @@ fn butterfly_channel_band(a: &mut [f32], b: &mut [f32]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn butterfly_channel_band_avx2(a: &mut [f32], b: &mut [f32], len: usize) {
     use std::arch::x86_64::*;
@@ -2297,6 +2875,33 @@ unsafe fn butterfly_channel_band_avx2(a: &mut [f32], b: &mut [f32], len: usize) 
         }
         i += 1;
     }
+}
+
+/// Bit-exact AVX-512F conversion of 16 `f32` samples matching `to_i16(v)`:
+/// `(v * 32768.0).round().clamp(-32768.0, 32767.0) as i16` (ties away from zero,
+/// NaN -> 0, ±Inf -> ±max).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+#[inline]
+unsafe fn f32x16_to_i32_exact_avx512(
+    v: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m512i {
+    use std::arch::x86_64::*;
+    let scale = _mm512_set1_ps(32768.0);
+    let sign_bit = _mm512_set1_epi32(i32::MIN);
+    let half_down = _mm512_set1_epi32(0x3eff_ffff);
+    let lo = _mm512_set1_ps(-32768.0);
+    let hi = _mm512_set1_ps(32767.0);
+    let s = _mm512_mul_ps(v, scale);
+    let bias = _mm512_castsi512_ps(_mm512_or_si512(
+        half_down,
+        _mm512_and_si512(_mm512_castps_si512(s), sign_bit),
+    ));
+    let biased = _mm512_add_ps(s, bias);
+    let clamped = _mm512_min_ps(_mm512_max_ps(biased, lo), hi);
+    let ordered = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(s, s);
+    _mm512_maskz_cvttps_epi32(ordered, clamped)
 }
 
 /// Bit-exact AVX2 conversion of 8 `f32` samples matching `to_i16(v)`:
@@ -2326,13 +2931,41 @@ unsafe fn f32x8_to_i32_exact_avx2(v: std::arch::x86_64::__m256) -> std::arch::x8
 fn pcm_convert_mono(src: &[f32], dst: &mut [i16]) {
     let len = src.len().min(dst.len());
     #[cfg(target_arch = "x86_64")]
-    if len >= 16 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: runtime check confirmed AVX2 and `len <= src.len().min(dst.len())`.
-        unsafe { pcm_convert_mono_avx2(src, dst, len) };
-        return;
+    {
+        if len >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime check confirmed AVX-512F and `len <= src.len().min(dst.len())`.
+            unsafe { pcm_convert_mono_avx512(src, dst, len) };
+            return;
+        }
+        if len >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime check confirmed AVX2 and `len <= src.len().min(dst.len())`.
+            unsafe { pcm_convert_mono_avx2(src, dst, len) };
+            return;
+        }
     }
     for i in 0..len {
         dst[i] = to_i16(src[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+unsafe fn pcm_convert_mono_avx512(src: &[f32], dst: &mut [i16], len: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= src.len().min(dst.len())`.
+        unsafe {
+            let a = f32x16_to_i32_exact_avx512(_mm512_loadu_ps(src.as_ptr().add(i)));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm512_cvtepi32_epi16(a));
+        }
+        i += 16;
+    }
+    while i < len {
+        // SAFETY: `i < len <= src.len().min(dst.len())`.
+        unsafe { *dst.get_unchecked_mut(i) = to_i16(*src.get_unchecked(i)) };
+        i += 1;
     }
 }
 
@@ -2361,15 +2994,52 @@ unsafe fn pcm_convert_mono_avx2(src: &[f32], dst: &mut [i16], len: usize) {
 fn pcm_convert_stereo(s0: &[f32], s1: &[f32], dst: &mut [i16]) {
     let frames = s0.len().min(s1.len()).min(dst.len() / 2);
     #[cfg(target_arch = "x86_64")]
-    if frames >= 8 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: runtime check confirmed AVX2 and `frames <= s0.len().min(s1.len())`
-        // with `2 * frames <= dst.len()`.
-        unsafe { pcm_convert_stereo_avx2(s0, s1, dst, frames) };
-        return;
+    {
+        if frames >= 16
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: runtime check confirmed AVX-512F + AVX-512BW and `frames` is within bounds.
+            unsafe { pcm_convert_stereo_avx512(s0, s1, dst, frames) };
+            return;
+        }
+        if frames >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime check confirmed AVX2 and `frames <= s0.len().min(s1.len())`
+            // with `2 * frames <= dst.len()`.
+            unsafe { pcm_convert_stereo_avx2(s0, s1, dst, frames) };
+            return;
+        }
     }
     for i in 0..frames {
         dst[2 * i] = to_i16(s0[i]);
         dst[2 * i + 1] = to_i16(s1[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+unsafe fn pcm_convert_stereo_avx512(s0: &[f32], s1: &[f32], dst: &mut [i16], frames: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= frames {
+        // SAFETY: `i + 16 <= frames`, so `s0[i..i+16]`, `s1[i..i+16]`, and `dst[2*i..2*i+32]` are valid.
+        unsafe {
+            let l = f32x16_to_i32_exact_avx512(_mm512_loadu_ps(s0.as_ptr().add(i)));
+            let r = f32x16_to_i32_exact_avx512(_mm512_loadu_ps(s1.as_ptr().add(i)));
+            let lo = _mm512_unpacklo_epi32(l, r);
+            let hi = _mm512_unpackhi_epi32(l, r);
+            _mm512_storeu_si512(dst.as_mut_ptr().add(2 * i).cast(), _mm512_packs_epi32(lo, hi));
+        }
+        i += 16;
+    }
+    while i < frames {
+        // SAFETY: `i < frames` and `2 * i + 1 < dst.len()`.
+        unsafe {
+            *dst.get_unchecked_mut(2 * i) = to_i16(*s0.get_unchecked(i));
+            *dst.get_unchecked_mut(2 * i + 1) = to_i16(*s1.get_unchecked(i));
+        }
+        i += 1;
     }
 }
 
@@ -2415,6 +3085,277 @@ mod tests {
                 data[(pos + i) / 8] |= 1 << (7 - (pos + i) % 8);
             }
         }
+    }
+
+    /// MSB-first bit writer for building valid synthetic XMA2 frames in tests & benchmarks.
+    struct BitWriter {
+        data: Vec<u8>,
+        bits: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self { data: Vec::new(), bits: 0 }
+        }
+
+        fn put(&mut self, n: u32, value: u32) {
+            for i in 0..n as usize {
+                let byte = self.bits >> 3;
+                if byte >= self.data.len() {
+                    self.data.push(0);
+                }
+                if (value >> (n as usize - 1 - i)) & 1 != 0 {
+                    self.data[byte] |= 1 << (7 - (self.bits & 7));
+                }
+                self.bits += 1;
+            }
+        }
+
+        fn put_vlc(&mut self, vlc: &Vlc, sym: i32) {
+            let &(code, len, _) = vlc
+                .codes
+                .iter()
+                .find(|&&(_, _, s)| s == sym)
+                .expect("symbol in VLC table");
+            self.put(u32::from(len), code >> (32 - u32::from(len)));
+        }
+
+        /// Patches the 15-bit frame length field at bit 0 and returns `(bytes, bits)`.
+        fn finish(mut self) -> (Vec<u8>, usize) {
+            // Trailing "more frames" bit = 0; decoder checks `consumed <= len`.
+            self.put(2, 0);
+            let total = self.bits;
+            assert!(total > LENGTH_BITS as usize && total < 0x7fff);
+            // Clear and rewrite first 15 bits.
+            self.data[0] &= 0x00;
+            self.data[1] &= 0x01;
+            put_bits(&mut self.data, 0, LENGTH_BITS, total as u32);
+            (self.data, total)
+        }
+    }
+
+    /// Synthesizes a valid XMA2 frame (mono or stereo, `subframes` in `1, 2, 4`)
+    /// exercising `tile_header`, `channel_transform`, `scale_factors` (initial + RL
+    /// reuse), `vec4` (zero, nonzero, and vec2/vec1 escape), `run_level` (normal +
+    /// escape), dequantization, `imdct_half`, `window_overlap`, and `pcm_convert`.
+    fn synth_valid_frame(
+        channels: usize,
+        subframes: usize,
+        transform: bool,
+        seed: u64,
+    ) -> (Vec<u8>, usize) {
+        let c = codes();
+        let mut rng = Noise(seed | 1);
+        let mut w = BitWriter::new();
+        let subframe_len = FRAME_SAMPLES / subframes;
+        let shift = match subframe_len {
+            512 => 0u32,
+            256 => 1,
+            128 => 2,
+            _ => unreachable!(),
+        };
+        let dec_ref = Decoder::new(channels, 48_000);
+        let table_idx = log2(FRAME_SAMPLES / subframe_len) as usize;
+        let num_bands = dec_ref.num_sfb[table_idx];
+        let esc_len = log2(subframe_len - 1) + 1;
+
+        // Reserve 15-bit length field.
+        w.put(LENGTH_BITS, 0);
+        // tile_header: fixed = 1 (all channels share subframe lengths).
+        w.put(1, 1);
+        for sf in 0..subframes {
+            let off = sf * subframe_len;
+            if off != FRAME_SAMPLES - MIN_SUBFRAME {
+                if shift == 0 {
+                    w.put(1, 0);
+                } else {
+                    w.put(1, 1);
+                    w.put(1, shift - 1);
+                }
+            }
+        }
+        // Post-processing transform (stereo): 0 (none).
+        if channels > 1 {
+            w.put(1, 0);
+        }
+        // DRC gain (8 bits) + trim flag (0).
+        w.put(8, 0);
+        w.put(1, 0);
+
+        let nz_vec4: Vec<i32> = c
+            .vec4
+            .codes
+            .iter()
+            .map(|&(_, _, s)| s)
+            .filter(|&s| s > 0)
+            .collect();
+        let normal_coef0: Vec<i32> = c
+            .coef[0]
+            .codes
+            .iter()
+            .map(|&(_, _, s)| s)
+            .filter(|&s| s > 1 && COEF0_RUN[s as usize] <= 6)
+            .collect();
+        let normal_coef1: Vec<i32> = c
+            .coef[1]
+            .codes
+            .iter()
+            .map(|&(_, _, s)| s)
+            .filter(|&s| s > 1 && COEF1_RUN[s as usize] <= 6)
+            .collect();
+        let normal_sfrl: Vec<i32> = c
+            .scale_rl
+            .codes
+            .iter()
+            .map(|&(_, _, s)| s)
+            .filter(|&s| s > 1 && SCALE_RL_RUN[s as usize] <= 3)
+            .collect();
+        let normal_vec2: Vec<i32> = c.vec2.codes.iter().map(|&(_, _, s)| s).filter(|&s| s >= 0).collect();
+
+        for sf in 0..subframes {
+            // Extended header fill bits = 0, reserved bit = 0.
+            w.put(1, 0);
+            w.put(1, 0);
+            // channel_transform.
+            if channels > 1 {
+                w.put(1, 0); // channel transform bit
+                if transform {
+                    w.put(1, 0); // transform = true
+                    if sf % 2 == 0 {
+                        w.put(1, 1); // all bands transformed
+                    } else {
+                        w.put(1, 0);
+                        for b in 0..num_bands {
+                            w.put(1, ((b + sf) & 1) as u32);
+                        }
+                    }
+                } else {
+                    w.put(1, 1);
+                    w.put(1, 0);
+                }
+            }
+            // transmit_coefs = 1 for all channels.
+            for _ in 0..channels {
+                w.put(1, 1);
+            }
+            // transmit_num_vec_coeffs = 1 (half vec4, half run-level).
+            w.put(1, 1);
+            let num_bits = log2(subframe_len.div_ceil(4)) + 1;
+            let vec_quads = (subframe_len / 4) / 2;
+            for _ in 0..channels {
+                w.put(num_bits, vec_quads as u32);
+            }
+            // quant_step: 6-bit signed (e.g. -8).
+            w.put(6, (-8i32 as u32) & 0x3f);
+            if channels > 1 {
+                w.put(3, 2); // modifier_len = 2
+                for ch in 0..channels {
+                    if ch == 1 {
+                        w.put(1, 1);
+                        w.put(2, 1);
+                    } else {
+                        w.put(1, 0);
+                    }
+                }
+            }
+            // scale_factors.
+            for _ in 0..channels {
+                if sf == 0 {
+                    // cur_subframe == 0 -> initial scale factors (no reuse bit).
+                    w.put(2, 1); // scale_factor_step = 2
+                    for b in 0..num_bands {
+                        let delta = [0, 1, -1, 2, -2][(b + rng.below(5)) % 5];
+                        w.put_vlc(&c.scale, delta);
+                    }
+                } else {
+                    w.put(1, 1); // update via scale_rl
+                    let mut band = 0usize;
+                    while band + 4 < num_bands {
+                        let sym = normal_sfrl[rng.below(normal_sfrl.len())];
+                        let skip = SCALE_RL_RUN[sym as usize] as usize;
+                        if band + skip >= num_bands {
+                            break;
+                        }
+                        w.put_vlc(&c.scale_rl, sym);
+                        w.put(1, (rng.next() & 1) as u32);
+                        band += skip + 1;
+                    }
+                    w.put_vlc(&c.scale_rl, 1); // EOB
+                }
+            }
+            // coefficients for each channel.
+            for ch in 0..channels {
+                let table = (sf + ch) & 1;
+                w.put(1, table as u32);
+                // Vector coefficients: `vec_quads` quads.
+                for q in 0..vec_quads {
+                    let kind = (q + rng.below(16)) % 16;
+                    if kind == 0 {
+                        // All-zero quad.
+                        w.put_vlc(&c.vec4, 0);
+                    } else if kind == 15 {
+                        // vec4 escape -> 2 x vec2 (one normal, one vec1 escape).
+                        w.put_vlc(&c.vec4, -1);
+                        let s2 = normal_vec2[rng.below(normal_vec2.len())];
+                        w.put_vlc(&c.vec2, s2);
+                        let v0 = (s2 >> 4) & 0xf;
+                        let v1 = s2 & 0xf;
+                        // Second pair via vec1.
+                        w.put_vlc(&c.vec2, -1);
+                        let v2 = 1 + rng.below(20) as i32;
+                        let v3 = 0;
+                        w.put_vlc(&c.vec1, v2);
+                        w.put_vlc(&c.vec1, v3);
+                        for v in [v0, v1, v2, v3] {
+                            if v != 0 {
+                                w.put(1, (rng.next() & 1) as u32);
+                            }
+                        }
+                    } else {
+                        let sym = nz_vec4[rng.below(nz_vec4.len())];
+                        w.put_vlc(&c.vec4, sym);
+                        for sh in [12, 8, 4, 0] {
+                            if ((sym >> sh) & 0xf) != 0 {
+                                w.put(1, (rng.next() & 1) as u32);
+                            }
+                        }
+                    }
+                }
+                // Run-level coefficients from `vec_quads * 4` to `subframe_len`.
+                let mut off = vec_quads * 4;
+                let norm = if table == 1 { &normal_coef1 } else { &normal_coef0 };
+                let runs: &[u16] = if table == 1 { &COEF1_RUN } else { &COEF0_RUN };
+                let mut did_esc = false;
+                while off + 10 < subframe_len {
+                    if !did_esc && off > vec_quads * 4 + 16 {
+                        did_esc = true;
+                        // Escape code 0: 8-bit large_value + run + sign.
+                        w.put_vlc(&c.coef[table], 0);
+                        w.put(1, 0); // 8-bit value
+                        w.put(8, 37);
+                        w.put(1, 1);
+                        w.put(1, 1);
+                        w.put(1, 0); // esc_len run + 4
+                        w.put(esc_len, 2);
+                        w.put(1, 1); // positive
+                        off += 7;
+                        continue;
+                    }
+                    let sym = norm[rng.below(norm.len())];
+                    let r = runs[sym as usize] as usize;
+                    if off + r >= subframe_len {
+                        break;
+                    }
+                    w.put_vlc(&c.coef[table], sym);
+                    w.put(1, (rng.next() & 1) as u32);
+                    off += r + 1;
+                }
+                if off < subframe_len {
+                    w.put_vlc(&c.coef[table], 1); // EOB
+                }
+            }
+        }
+        w.finish()
     }
 
     /// A damaged packet whose first frame says it is 0 bits long: finding
@@ -3075,11 +4016,7 @@ mod tests {
         let mut checksum = 0i64;
         for _ in 0..20 {
             for (_, vlc) in tables {
-                let mut b = Bits {
-                    data: &buf,
-                    pos: 0,
-                    end: buf.len() * 8 - 64,
-                };
+                let mut b = Bits::new(&buf, 0, buf.len() * 8 - 64);
                 while b.pos < b.end {
                     checksum = checksum.wrapping_add(i64::from(vlc.read(&mut b)));
                     total_syms += 1;
@@ -3205,6 +4142,39 @@ mod tests {
             (sh_rounds * 2040) as f64 / sh_av_s / 1e6,
             sh_sc_s / sh_av_s,
         );
+
+        // End-to-end `Decoder::decode_into` benchmark on realistic valid XMA2 frames.
+        for (label, channels, subframes, transform) in [
+            ("stereo 1x512 (xform)", 2usize, 1usize, true),
+            ("stereo 2x256 (xform)", 2, 2, true),
+            ("stereo 4x128 (xform)", 2, 4, true),
+            ("mono   1x512", 1, 1, false),
+        ] {
+            let frames: Vec<(Vec<u8>, usize)> = (0..16u64)
+                .map(|i| synth_valid_frame(channels, subframes, transform, 0x3141_5926 + i * 97))
+                .collect();
+            let mut dec = Decoder::new(channels, 48_000);
+            let mut out = vec![0i16; FRAME_SAMPLES * channels];
+            for (data, bits) in &frames {
+                let n = dec.decode_into(data, *bits, &mut out).expect("valid synth frame");
+                assert_eq!(n, FRAME_SAMPLES * channels);
+            }
+            let dec_rounds = 40_000usize;
+            let td = std::time::Instant::now();
+            let mut acc = 0i64;
+            for i in 0..dec_rounds {
+                let (data, bits) = &frames[i & 15];
+                dec.decode_into(std::hint::black_box(data), *bits, &mut out)
+                    .expect("valid synth frame");
+                acc = acc.wrapping_add(i64::from(out[0]));
+            }
+            let ns = td.elapsed().as_secs_f64() * 1e9 / dec_rounds as f64;
+            // 512 samples @ 48 kHz = 10.6667 ms of audio per frame.
+            let realtime_x = (512.0 / 48_000.0) / (ns * 1e-9);
+            println!(
+                "decode_into {label:22}: {ns:7.1} ns/frame ({realtime_x:6.0}x realtime) acc={acc}"
+            );
+        }
     }
 
     /// Exhaustively verifies the 2-level VLC lookup tables match the exact
@@ -3240,11 +4210,7 @@ mod tests {
             for v in probes {
                 let mut buf = [0u8; 8];
                 buf[..4].copy_from_slice(&v.to_be_bytes());
-                let mut b = Bits {
-                    data: &buf,
-                    pos: 0,
-                    end: 64,
-                };
+                let mut b = Bits::new(&buf, 0, 64);
                 let got_sym = vlc.read(&mut b);
                 let got_len = b.pos;
                 let ref_i = vlc.codes.partition_point(|c| c.0 <= v) - 1;
@@ -3484,14 +4450,334 @@ mod tests {
         }
         for vlc in tables {
             for start in 0..1024usize {
-                let mut b1 = Bits { data: &stream, pos: start, end: stream.len() * 8 };
-                let mut b2 = Bits { data: &stream, pos: start, end: stream.len() * 8 };
+                let mut b1 = Bits::new(&stream, start, stream.len() * 8);
+                let mut b2 = Bits::new(&stream, start, stream.len() * 8);
                 let sym1 = vlc.read(&mut b1);
                 let expected_top8 = b1.peek32() >> 24;
                 let (sym2, tail) = vlc.read_with_tail(&mut b2);
                 assert_eq!((sym2, b2.pos), (sym1, b1.pos));
                 assert_eq!(tail >> 24, expected_top8);
             }
+        }
+    }
+
+    /// Exhaustive Wave 3 bit-exact regression test covering:
+    /// 1. `CoefVlc` compact 4-byte lookup tables vs `Vlc` + `COEF*_RUN`/`COEF*_LEVEL` for both `COEF0` & `COEF1`;
+    /// 2. `Vec4Info` + `vec4_idx` branchless decoding vs exact reference `VEC4` element decoding across
+    ///    all 127 non-escape quads, all 16 sign combinations, all `zero_limit` (0..=2), and incoming `num_zeros` (0..=4);
+    /// 3. Explicit AVX-512 vs AVX2 vs scalar `pcm_convert_mono` / `pcm_convert_stereo` bit-exactness;
+    /// 4. Hoisted `dequantize_subframe` and `inverse_channel_transform_avx2` vs scalar (`f32::to_bits()`);
+    /// 5. End-to-end multi-frame `Decoder::decode` vs `decode_into` + `Decoder::flush` across mono/stereo
+    ///    and 1x512 / 2x256 / 4x128 subframes (with and without channel transform).
+    #[test]
+    fn wave3_coef_vec4_dequant_xform_pcm_and_end_to_end_match_reference() {
+        let c = codes();
+        let mut rng = Noise(0x9e37_79b9_7f4a_7c15);
+
+        // 1. `CoefVlc` matches `Vlc` + `COEF*_RUN`/`COEF*_LEVEL` on every code boundary + random probes.
+        let coef_tables: [(&str, &Vlc, &CoefVlc, &[u16], &[f32]); 2] = [
+            ("coef0", &c.coef[0], &c.coef_fast[0], &COEF0_RUN, &COEF0_LEVEL),
+            ("coef1", &c.coef[1], &c.coef_fast[1], &COEF1_RUN, &COEF1_LEVEL),
+        ];
+        for (name, vlc, fast, runs, levels) in coef_tables {
+            let mut probes = Vec::with_capacity(vlc.codes.len() * 3 + 5_000);
+            for &(code, len, _) in &vlc.codes {
+                probes.push(code);
+                if code > 0 {
+                    probes.push(code - 1);
+                }
+                let span = 1u64 << (32 - len);
+                probes.push((u64::from(code) + span - 1) as u32);
+            }
+            for _ in 0..5_000 {
+                probes.push(rng.next() as u32);
+            }
+            for v in probes {
+                let mut buf = [0u8; 8];
+                buf[..4].copy_from_slice(&v.to_be_bytes());
+                let mut b_ref = Bits::new(&buf, 0, 64);
+                let sym = vlc.read(&mut b_ref);
+                let ref_len = b_ref.pos as u32;
+
+                let mut b_fast = Bits::new(&buf, 0, 64);
+                b_fast.ensure32();
+                let top = (b_fast.buf >> (64 - VLC_PRIMARY_BITS)) as usize;
+                let e = fast.primary[top];
+                let (level, run, len) = if e.len != 0 {
+                    (e.level, e.run, u32::from(e.len))
+                } else {
+                    fast.lookup_long((b_fast.buf >> 32) as u32, e)
+                };
+                assert_eq!(len, ref_len, "{name} len mismatch v={v:#010x}");
+                if sym > 1 {
+                    let s = sym as usize;
+                    assert_eq!(u16::from(run), runs[s], "{name} run mismatch sym={sym}");
+                    assert_eq!(
+                        f32::from_bits(COEF_LEVEL_BITS[usize::from(level)]).to_bits(),
+                        levels[s].to_bits(),
+                        "{name} level mismatch sym={sym}"
+                    );
+                } else {
+                    assert_eq!(level, 0, "{name} special level mismatch sym={sym}");
+                    assert_eq!(i32::from(run), sym, "{name} special sym mismatch sym={sym}");
+                }
+            }
+        }
+
+        // 2. `Vec4Info` + `vec4_idx` branchless logic matches reference `VEC4` quad decode exhaustively.
+        assert_eq!(c.vec4.codes.len(), c.vec4_idx.codes.len());
+        for (&(code, len, sym), &(code2, len2, idx)) in
+            c.vec4.codes.iter().zip(c.vec4_idx.codes.iter())
+        {
+            assert_eq!((code, len), (code2, len2));
+            if sym < 0 {
+                assert_eq!(idx, -1);
+                continue;
+            }
+            let info = &c.vec4_info[idx as usize];
+            for sign_bits in 0..16u32 {
+                for zero_limit in 0..=2usize {
+                    for init_zeros in 0..=4usize {
+                        // Reference element-by-element decode (XMA sign bit 0 = negative, 1 = positive).
+                        let mut ref_out = [0f32; 4];
+                        let mut ref_nz = init_zeros;
+                        let mut ref_rl = init_zeros > zero_limit;
+                        let mut shift = 0u32;
+                        for (j, slot) in ref_out.iter_mut().enumerate() {
+                            let val = (sym >> (12 - 4 * j)) & 0xf;
+                            if val != 0 {
+                                let positive = ((sign_bits >> (3 - shift)) & 1) != 0;
+                                shift += 1;
+                                *slot = if positive { val as f32 } else { -(val as f32) };
+                                ref_nz = 0;
+                            } else {
+                                ref_nz += 1;
+                                if ref_nz > zero_limit {
+                                    ref_rl = true;
+                                }
+                            }
+                        }
+
+                        // Exact branchless `Vec4Info` decode matching `coefficients`.
+                        let inv = !(sign_bits << 28);
+                        let mut fast_out = [0f32; 4];
+                        for (j, slot) in fast_out.iter_mut().enumerate() {
+                            let bj = info.bits[j];
+                            *slot = f32::from_bits(
+                                bj | ((inv << info.sign_sh[j]) & bj.wrapping_neg() & 0x8000_0000),
+                            );
+                        }
+                        let keep_mask = usize::from(info.keep_zeros).wrapping_neg();
+                        let fast_rl = (init_zeros > zero_limit)
+                            | (init_zeros + usize::from(info.lead_zeros) > zero_limit)
+                            | (usize::from(info.max_after_nz) > zero_limit);
+                        let fast_nz = (init_zeros & keep_mask) + usize::from(info.trail_zeros);
+
+                        assert_eq!(
+                            fast_out.map(f32::to_bits),
+                            ref_out.map(f32::to_bits),
+                            "vec4 out sym={sym:#x} signs={sign_bits:#x}"
+                        );
+                        assert_eq!(
+                            (fast_nz, fast_rl, u32::from(info.nz_count)),
+                            (ref_nz, ref_rl, shift),
+                            "vec4 zeros sym={sym:#x} lim={zero_limit} init={init_zeros}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Explicit AVX-512 vs AVX2 vs scalar PCM conversion bit-exactness.
+        let mut vals = vec![
+            0.0f32,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            32767.0 / 32768.0,
+            -32768.0 / 32768.0,
+            0.5 / 32768.0,
+            -0.5 / 32768.0,
+            (1.5 / 32768.0f32).next_down(),
+            (1.5 / 32768.0f32),
+            (1.5 / 32768.0f32).next_up(),
+        ];
+        for _ in 0..20_000 {
+            vals.push(f32::from_bits(rng.next() as u32));
+            vals.push(((rng.next() & 0x00ff_ffff) as f32 / (1 << 23) as f32) * 1.2 - 1.2);
+        }
+        // Keep an odd tail (`len % 16 == 7`) to test both vector body and scalar tail.
+        let odd_len = (vals.len() & !15) - 9;
+        let vals = &vals[..odd_len];
+        let ref_mono: Vec<i16> = vals.iter().copied().map(to_i16).collect();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut got = vec![0i16; vals.len()];
+                // SAFETY: runtime check confirmed AVX2.
+                unsafe { pcm_convert_mono_avx2(vals, &mut got, vals.len()) };
+                assert_eq!(got, ref_mono, "pcm_convert_mono_avx2 mismatch");
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut got = vec![0i16; vals.len()];
+                // SAFETY: runtime check confirmed AVX-512F.
+                unsafe { pcm_convert_mono_avx512(vals, &mut got, vals.len()) };
+                assert_eq!(got, ref_mono, "pcm_convert_mono_avx512 mismatch");
+            }
+        }
+        let frames = (vals.len() / 2) - 3;
+        let s0 = &vals[..frames];
+        let s1 = &vals[frames..2 * frames];
+        let mut ref_stereo = vec![0i16; 2 * frames];
+        for i in 0..frames {
+            ref_stereo[2 * i] = to_i16(s0[i]);
+            ref_stereo[2 * i + 1] = to_i16(s1[i]);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut got = vec![0i16; 2 * frames];
+                // SAFETY: runtime check confirmed AVX2.
+                unsafe { pcm_convert_stereo_avx2(s0, s1, &mut got, frames) };
+                assert_eq!(got, ref_stereo, "pcm_convert_stereo_avx2 mismatch");
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+            {
+                let mut got = vec![0i16; 2 * frames];
+                // SAFETY: runtime check confirmed AVX-512F + AVX-512BW.
+                unsafe { pcm_convert_stereo_avx512(s0, s1, &mut got, frames) };
+                assert_eq!(got, ref_stereo, "pcm_convert_stereo_avx512 mismatch");
+            }
+        }
+
+        // 4. `dequantize_subframe` and `inverse_channel_transform_avx2` vs scalar (`f32::to_bits()`).
+        let dec_tmp = Decoder::new(2, 48_000);
+        let pow_table = pow10_db_table();
+        for (table_idx, n) in [(0usize, 512usize), (1, 256), (2, 128)] {
+            let sfb = &dec_tmp.sfb_offsets[table_idx][..dec_tmp.num_sfb[table_idx] + 1];
+            let src = noise(n, 0x3333 + n as u64);
+            let mut sf = [0i32; MAX_BANDS];
+            for (b, slot) in sf.iter_mut().enumerate().take(sfb.len() - 1) {
+                *slot = (b as i32 * 5) % 41;
+            }
+            let max_sf = sf[..sfb.len() - 1].iter().copied().max().unwrap_or(0);
+            let mut uninit = [std::mem::MaybeUninit::<f32>::uninit(); FRAME_SAMPLES];
+            let fast = dequantize_subframe(&src, &mut uninit[..n], sfb, &sf, 37, max_sf, 2, pow_table);
+            let mut ref_deq = vec![0f32; n];
+            for band in 0..sfb.len() - 1 {
+                let exp = 37 - (max_sf - sf[band]) * 2;
+                let quant = 10f32.powf(exp as f32 / 20.0);
+                for i in sfb[band]..sfb[band + 1] {
+                    ref_deq[i] = src[i] * quant;
+                }
+            }
+            assert_eq!(
+                fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_deq.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "dequantize_subframe mismatch n={n}"
+            );
+
+            let mut a_ref = noise(n, 0x4444 + n as u64);
+            let mut b_ref = noise(n, 0x5555 + n as u64);
+            let mut a_fast = a_ref.clone();
+            let mut b_fast = b_ref.clone();
+            let mut xform_band = [false; MAX_BANDS];
+            for (b, slot) in xform_band.iter_mut().enumerate().take(sfb.len() - 1) {
+                *slot = (b % 3) != 0;
+            }
+            for band in 0..sfb.len() - 1 {
+                for i in sfb[band]..sfb[band + 1] {
+                    if xform_band[band] {
+                        let (l, r) = (a_ref[i], b_ref[i]);
+                        (a_ref[i], b_ref[i]) = (l - r, l + r);
+                    } else {
+                        a_ref[i] *= 181.0 / 128.0;
+                        b_ref[i] *= 181.0 / 128.0;
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime check confirmed AVX2.
+                unsafe { inverse_channel_transform_avx2(&mut a_fast, &mut b_fast, sfb, &xform_band) };
+                assert_eq!(
+                    a_fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    a_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "inverse_channel_transform_avx2 L mismatch n={n}"
+                );
+                assert_eq!(
+                    b_fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    b_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "inverse_channel_transform_avx2 R mismatch n={n}"
+                );
+            }
+        }
+
+        // 5. Valid multi-frame end-to-end decode / decode_into / flush across mono/stereo & subframe configs.
+        for (channels, subframes, transform) in [
+            (1usize, 1usize, false),
+            (1, 2, false),
+            (1, 4, false),
+            (2, 1, false),
+            (2, 1, true),
+            (2, 2, true),
+            (2, 4, true),
+        ] {
+            let mut dec_alloc = Decoder::new(channels, 48_000);
+            let mut dec_into = Decoder::new(channels, 48_000);
+            let mut pcm_alloc = Vec::new();
+            let mut pcm_into = vec![0i16; FRAME_SAMPLES * channels];
+            let mut nonzero_samples = 0usize;
+            for f in 0..8u64 {
+                let (data, bits) = synth_valid_frame(
+                    channels,
+                    subframes,
+                    transform,
+                    0xabcd_0001 + f * 313 + (subframes as u64) * 17,
+                );
+                pcm_alloc.clear();
+                dec_alloc
+                    .decode(&data, bits, &mut pcm_alloc)
+                    .expect("valid synthetic frame decode");
+                let written = dec_into
+                    .decode_into(&data, bits, &mut pcm_into)
+                    .expect("valid synthetic frame decode_into");
+                assert_eq!(written, FRAME_SAMPLES * channels);
+                assert_eq!(
+                    pcm_alloc.as_slice(),
+                    pcm_into.as_slice(),
+                    "decode vs decode_into ch={channels} sub={subframes} xform={transform} frame={f}"
+                );
+                nonzero_samples += pcm_into.iter().filter(|&&s| s != 0).count();
+            }
+            assert!(nonzero_samples > 0, "expected non-silent decoded PCM");
+
+            // Verify `Decoder::flush` SIMD output matches scalar `to_i16` on `ch[c].out[..FRAME_SAMPLES / 2]`.
+            let mut expected_flush = Vec::new();
+            if channels == 1 {
+                expected_flush.extend(
+                    dec_alloc.ch[0].out[..FRAME_SAMPLES / 2]
+                        .iter()
+                        .copied()
+                        .map(to_i16),
+                );
+            } else {
+                for (&l, &r) in dec_alloc.ch[0].out[..FRAME_SAMPLES / 2]
+                    .iter()
+                    .zip(&dec_alloc.ch[1].out[..FRAME_SAMPLES / 2])
+                {
+                    expected_flush.push(to_i16(l));
+                    expected_flush.push(to_i16(r));
+                }
+            }
+            let mut flushed = Vec::new();
+            dec_alloc.flush(&mut flushed);
+            assert_eq!(
+                flushed, expected_flush,
+                "flush SIMD mismatch ch={channels} sub={subframes}"
+            );
         }
     }
 }

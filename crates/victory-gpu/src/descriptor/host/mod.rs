@@ -202,9 +202,22 @@ impl Made {
         Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
     }
 
+    /// Stripe index (`0..LOCKS`) protecting slot `index`.
+    #[inline]
+    fn stripe(index: u32) -> usize {
+        index as usize % Self::LOCKS
+    }
+
+    /// Acquires stripe `stripe` directly (callers holding multiple stripes must
+    /// lock strictly ascending stripe indices to stay deadlock-free).
+    #[inline]
+    fn lock_stripe(&self, stripe: usize) -> std::sync::MutexGuard<'_, ()> {
+        self.locks[stripe].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        self.lock_stripe(Self::stripe(index))
     }
 
     fn get(&self, index: u32) -> Option<u64> {

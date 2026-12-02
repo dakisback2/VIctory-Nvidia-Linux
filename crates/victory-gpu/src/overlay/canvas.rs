@@ -666,10 +666,18 @@ impl Canvas {
         } else {
             0.0
         };
-        let spill_gb = snap.memory.vram_nonlocal_used_mb / 1024.0;
-        let vram_col = if spill_gb >= 1.0 || vram_pct >= 92.0 {
+        let nonlocal_pct = if snap.memory.vram_nonlocal_budget_mb > 1.0 {
+            (100.0 * snap.memory.vram_nonlocal_used_mb / snap.memory.vram_nonlocal_budget_mb)
+                .clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let vram_col = if vram_pct >= 92.0
+            || nonlocal_pct >= 92.0
+            || (vram_pct >= 88.0 && snap.memory.vram_nonlocal_used_mb >= 1024.0)
+        {
             COL_RED
-        } else if spill_gb >= 0.3 || vram_pct >= 84.0 {
+        } else if vram_pct >= 84.0 || nonlocal_pct >= 84.0 {
             COL_ORANGE
         } else {
             COL_CYAN
@@ -678,7 +686,7 @@ impl Canvas {
         self.fill_bar(Rect::new(52, 348, 88, 9), (vram_pct / 100.0) as f32, vram_col);
         self.draw_text(144, 346, &format!("{:3.0}%", vram_pct), vram_col, 1, true);
         let vram_r = format!(
-            "{}/{}  Spill {}",
+            "{}/{}  Shared {}",
             fmt_gb(vram_used_mb),
             fmt_gb(vram_budget_mb),
             fmt_gb(snap.memory.vram_nonlocal_used_mb)
@@ -913,7 +921,13 @@ impl Canvas {
         } else {
             "NO-RT"
         };
-        let title = format!("VICTORY {}p {}", snap.resolution.1.min(9999), rt_tag);
+        let present_h = snap.resolution.1.min(9999);
+        let mode_h = snap.display_mode.1.min(9999);
+        let title = if mode_h > 0 && mode_h != present_h {
+            format!("VICTORY {present_h}p (Mode {mode_h}p) {rt_tag}")
+        } else {
+            format!("VICTORY {present_h}p {rt_tag}")
+        };
         self.draw_text(12, 8, &title, TXT_PRIMARY, 1, true);
 
         let hint = if show_hints {
@@ -1873,6 +1887,7 @@ mod tests {
     fn extreme_snapshot() -> OverlaySnapshot {
         OverlaySnapshot {
             resolution: (3840, 2160),
+            display_mode: (2560, 1440),
             cpu_name: "AMD Ryzen 9 7950X3D 16-Core Ultra Long Brand String",
             gpu_name: "AMD Radeon RX 7900 XTX (RADV NAVI31 Super Long Adapter Name)".to_owned(),
             total_frames: 9_999_999,
@@ -1926,6 +1941,7 @@ mod tests {
             memory: MemorySnapshot {
                 vram_local_used_mb: 999_999.0,
                 vram_local_budget_mb: 999_999.0,
+                vram_nonlocal_budget_mb: 999_999.0,
                 vram_nonlocal_used_mb: 999_999.0,
                 vram_rt_mb: 999_999.0,
                 vram_tex_mb: 999_999.0,
@@ -2447,5 +2463,390 @@ mod tests {
         canvas.render(&snap, OverlayMode::Hidden);
         assert!(canvas.encode_png().is_empty());
         assert!(canvas.encode_ppm().is_empty());
+    }
+
+    #[test]
+    fn header_displays_present_and_dxgi_mode_resolutions_cleanly() {
+        let mut canvas = Canvas::new();
+
+        // 1. Matching present & DXGI display mode: compact single resolution tag.
+        let mut matching = sample_snapshot();
+        matching.resolution = (2560, 1440);
+        matching.display_mode = (2560, 1440);
+        for mode in [OverlayMode::Full, OverlayMode::Compact] {
+            canvas.render(&matching, mode);
+            assert_no_clip_or_overlap(&canvas, &format!("hdr-match-{mode:?}"));
+            let texts: Vec<&str> = canvas.placed_texts.iter().map(|t| t.4.as_str()).collect();
+            assert!(
+                texts.contains(&"VICTORY 1440p HW-RT"),
+                "matching mode expected single resolution header in {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("(Mode ")),
+                "matching mode must not duplicate resolution in {texts:?}"
+            );
+        }
+
+        // 2. GTA 6 Series X case: 2160p swapchain presented onto 1440p DXGI mode,
+        //    with normal 7.0 GiB DXGI NonLocal host-RAM staging at healthy 78% local VRAM.
+        let mut mismatch = sample_snapshot();
+        mismatch.resolution = (3840, 2160);
+        mismatch.display_mode = (2560, 1440);
+        mismatch.memory.vram_local_used_mb = 11_674.0;
+        mismatch.memory.vram_local_budget_mb = 14_950.0;
+        mismatch.memory.vram_nonlocal_budget_mb = 65_536.0;
+        mismatch.memory.vram_nonlocal_used_mb = 7_168.0;
+        for mode in [OverlayMode::Full, OverlayMode::Compact] {
+            canvas.render(&mismatch, mode);
+            assert_no_clip_or_overlap(&canvas, &format!("hdr-mismatch-{mode:?}"));
+            let texts: Vec<&str> = canvas.placed_texts.iter().map(|t| t.4.as_str()).collect();
+            assert!(
+                texts.contains(&"VICTORY 2160p (Mode 1440p) HW-RT"),
+                "mismatch expected honest present + DXGI mode header in {texts:?}"
+            );
+            if mode == OverlayMode::Full {
+                assert!(
+                    texts.iter().any(|t| t.contains("Shared 7.0G")),
+                    "expected Shared 7.0G label on VRAM row in {texts:?}"
+                );
+                assert!(
+                    !texts.iter().any(|t| t.contains("Spill")),
+                    "legacy Spill label must not appear in {texts:?}"
+                );
+                // VRAM bar fill pixel at (60, 352) must be healthy cyan, not red.
+                let off = ((352 * MAX_TEX_W + 60) * 4) as usize;
+                let px = &canvas.bytes()[off..off + 4];
+                assert!(
+                    px[2] > px[0] && px[1] > px[0],
+                    "78% local VRAM + 7G shared must render cyan bar, got rgba={px:?}"
+                );
+            }
+        }
+
+        // 3. Worst-case 4-digit heights still leave clean separation before hotkey hints.
+        let mut worst = extreme_snapshot();
+        worst.resolution = (9999, 9999);
+        worst.display_mode = (7680, 4320);
+        for mode in [OverlayMode::Full, OverlayMode::Compact] {
+            canvas.render(&worst, mode);
+            assert_no_clip_or_overlap(&canvas, &format!("hdr-worst-{mode:?}"));
+            let texts: Vec<&str> = canvas.placed_texts.iter().map(|t| t.4.as_str()).collect();
+            assert!(
+                texts.contains(&"VICTORY 9999p (Mode 4320p) HW-RT"),
+                "worst-case header missing in {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_fps_60_to_300_frametimes_percentiles_and_modes_scale_cleanly() {
+        let mut canvas = Canvas::new();
+        let cases = [
+            // (fps, target_interval_ms, expected_fps_txt, expected_base_ms, expected_p95_ms,
+            //  expected_p99_ms, expected_max_ms, expected_axis, expected_guide_ms,
+            //  exact_guide_match, expected_cap)
+            (
+                60.0,
+                16.667,
+                "60.0",
+                "16.7ms",
+                "17.5",
+                "20.0",
+                "45.0ms",
+                "Y:40ms",
+                16.667f32,
+                true,
+                Some("CAP 60"),
+            ),
+            (
+                90.0,
+                0.0,
+                "90.0",
+                "11.1ms",
+                "11.7",
+                "13.3",
+                "35.0ms",
+                "Y:20ms",
+                8.333f32,
+                false,
+                None,
+            ),
+            (
+                100.0,
+                10.0,
+                " 100",
+                "10.0ms",
+                "10.5",
+                "12.0",
+                "32.0ms",
+                "Y:20ms",
+                8.333f32,
+                false,
+                Some("CAP 100"),
+            ),
+            (
+                120.0,
+                8.333,
+                " 120",
+                "8.33ms",
+                "8.75",
+                "10.0",
+                "28.0ms",
+                "Y:20ms",
+                8.333f32,
+                true,
+                Some("CAP 120"),
+            ),
+            (
+                144.0,
+                6.944,
+                " 144",
+                "6.94ms",
+                "7.29",
+                "8.33",
+                "24.0ms",
+                "Y:20ms",
+                8.333f32,
+                false,
+                Some("CAP 144"),
+            ),
+            (
+                180.0,
+                0.0,
+                " 180",
+                "5.56ms",
+                "5.83",
+                "6.67",
+                "20.0ms",
+                "Y:10ms",
+                4.167f32,
+                false,
+                None,
+            ),
+            (
+                240.0,
+                4.167,
+                " 240",
+                "4.17ms",
+                "4.38",
+                "5.00",
+                "18.0ms",
+                "Y:10ms",
+                4.167f32,
+                true,
+                Some("CAP 240"),
+            ),
+            (
+                300.0,
+                0.0,
+                " 300",
+                "3.33ms",
+                "3.50",
+                "4.00",
+                "16.0ms",
+                "Y:10ms",
+                4.167f32,
+                false,
+                None,
+            ),
+        ];
+
+        for (
+            fps,
+            target_interval_ms,
+            expected_fps,
+            expected_base_ms,
+            expected_p95,
+            expected_p99,
+            expected_max_ms,
+            expected_axis,
+            expected_guide_ms,
+            exact_guide_match,
+            expected_cap,
+        ) in cases
+        {
+            let base_ms = 1000.0 / fps;
+            let p95_val = base_ms * 1.05;
+            let p99_val = base_ms * 1.20;
+            let max_val = match fps as u32 {
+                60 => 45.0,
+                90 => 35.0,
+                100 => 32.0,
+                120 => 28.0,
+                144 => 24.0,
+                180 => 20.0,
+                240 => 18.0,
+                _ => 16.0,
+            };
+
+            // 1. Steady-state check: exact FPS and frametime formatting at every target rate.
+            let mut steady = MetricsTracker::new();
+            for _ in 0..HISTORY_LEN {
+                steady.push(FrameSample {
+                    frame_ms: base_ms,
+                    target_interval_ms,
+                    submit_busy_ms: base_ms * 0.25,
+                    gpu_idle_ms: if target_interval_ms >= 1.0 {
+                        base_ms * 0.50
+                    } else {
+                        base_ms * 0.05
+                    },
+                    gpu_idle_behind_us_ms: base_ms * 0.02,
+                    ..Default::default()
+                });
+            }
+            let steady_snap = steady.snapshot(
+                (3840, 2160),
+                MemorySnapshot {
+                    hwrt_active: true,
+                    ..Default::default()
+                },
+                SystemTelemetry::default(),
+            );
+            assert_eq!(fmt_fps_short(steady_snap.fps), expected_fps);
+            assert_eq!(
+                format!("{}ms", fmt_ms_compact(steady_snap.avg_ms)),
+                expected_base_ms
+            );
+
+            // 2. Tail-distribution check: realistic P95/P99/MAX + 1%L/0.1%L + clipped spike.
+            let mut tracker = MetricsTracker::new();
+            for i in 0..HISTORY_LEN {
+                let frame_ms = if i == 0 {
+                    max_val
+                } else if i == 1 || i == 2 {
+                    p99_val
+                } else if (3..13).contains(&i) {
+                    p95_val
+                } else {
+                    base_ms
+                };
+                tracker.push(FrameSample {
+                    frame_ms,
+                    target_interval_ms,
+                    submit_busy_ms: frame_ms * 0.25,
+                    gpu_idle_ms: if target_interval_ms >= 1.0 {
+                        frame_ms * 0.50
+                    } else {
+                        frame_ms * 0.05
+                    },
+                    gpu_idle_behind_us_ms: frame_ms * 0.02,
+                    ..Default::default()
+                });
+            }
+            let mut snap = tracker.snapshot(
+                (3840, 2160),
+                MemorySnapshot {
+                    hwrt_active: true,
+                    ..Default::default()
+                },
+                SystemTelemetry::default(),
+            );
+            snap.display_mode = (2560, 1440);
+
+            // Verify graph ceiling does not collapse to 200ms on a single outlier
+            // and guide lines align pixel-exact with plotted frametime coordinates.
+            let ceil = graph_ceil_ms(&snap.frame_history);
+            let (guides, axis_label) = graph_guides(ceil);
+            assert!(
+                axis_label.contains(expected_axis),
+                "{fps} FPS: expected {expected_axis}, got {axis_label}"
+            );
+            assert!(
+                guides
+                    .iter()
+                    .any(|&(g, _)| (g - expected_guide_ms).abs() < 0.01),
+                "{fps} FPS: missing guide {expected_guide_ms}ms in {guides:?}"
+            );
+            let plot_y = FULL_GRAPH_Y + 14;
+            let guide_y = frametime_y(expected_guide_ms, ceil, plot_y, FULL_GRAPH_PLOT_H);
+            let base_y = frametime_y(base_ms as f32, ceil, plot_y, FULL_GRAPH_PLOT_H);
+            assert!(
+                guide_y > plot_y + 2 && guide_y < plot_y + FULL_GRAPH_PLOT_H - 2,
+                "{fps} FPS: guide_y={guide_y} outside plot interior"
+            );
+            if exact_guide_match {
+                assert_eq!(
+                    base_y, guide_y,
+                    "{fps} FPS: steady frametime {base_ms:.3}ms must land pixel-exact on {expected_guide_ms}ms guide"
+                );
+            }
+            assert_eq!(fps_color(snap.fps, snap.target_interval_ms), COL_GREEN);
+
+            let rendered_fps = fmt_fps_short(snap.fps);
+            let rendered_avg = format!("{}ms", fmt_ms_compact(snap.avg_ms));
+            let rendered_low = format!(
+                "1%L {}  0.1%L {}",
+                fmt_fps_short(snap.low_1pct_fps).trim(),
+                fmt_fps_short(snap.low_01pct_fps).trim()
+            );
+
+            // Render all 4 visible modes and assert zero overlap/clipping + exact formatting.
+            for mode in [
+                OverlayMode::Full,
+                OverlayMode::Compact,
+                OverlayMode::Minimal,
+                OverlayMode::Fps,
+            ] {
+                canvas.render(&snap, mode);
+                assert_no_clip_or_overlap(&canvas, &format!("{fps}fps-{mode:?}"));
+                let texts: Vec<&str> = canvas.placed_texts.iter().map(|t| t.4.as_str()).collect();
+                match mode {
+                    OverlayMode::Full | OverlayMode::Compact => {
+                        assert!(
+                            texts.contains(&rendered_fps.as_str()),
+                            "{fps} FPS ({mode:?}): missing hero {rendered_fps:?} in {texts:?}"
+                        );
+                        assert!(
+                            texts.iter().any(|t| {
+                                t.contains(&format!("AVG {rendered_avg}  CUR {expected_base_ms}"))
+                            }),
+                            "{fps} FPS ({mode:?}): missing AVG/CUR in {texts:?}"
+                        );
+                        assert!(
+                            texts.contains(&rendered_low.as_str()),
+                            "{fps} FPS ({mode:?}): missing {rendered_low:?} in {texts:?}"
+                        );
+                        assert!(
+                            texts.iter().any(|t| {
+                                t.contains(&format!("P99 {expected_p99}  MAX {expected_max_ms}"))
+                            }),
+                            "{fps} FPS ({mode:?}): missing P99/MAX in {texts:?}"
+                        );
+                        let p95_expected = match expected_cap {
+                            Some(cap) => format!("P95 {expected_p95}  {cap}"),
+                            None => format!("P95 {expected_p95}ms"),
+                        };
+                        assert!(
+                            texts.contains(&p95_expected.as_str()),
+                            "{fps} FPS ({mode:?}): missing {p95_expected:?} in {texts:?}"
+                        );
+                        if mode == OverlayMode::Full {
+                            assert!(
+                                texts.iter().any(|t| t.contains(expected_axis)),
+                                "{fps} FPS (Full): missing {expected_axis} in {texts:?}"
+                            );
+                        }
+                    }
+                    OverlayMode::Minimal => {
+                        assert!(
+                            texts
+                                .iter()
+                                .any(|t| t.starts_with(&format!("{rendered_fps} FPS  {rendered_avg}"))),
+                            "{fps} FPS (Minimal): missing FPS/ms prefix in {texts:?}"
+                        );
+                    }
+                    OverlayMode::Fps => {
+                        assert!(
+                            texts
+                                .iter()
+                                .any(|t| t.starts_with(&format!("{rendered_fps} FPS {rendered_avg}"))),
+                            "{fps} FPS (Fps): missing FPS pill in {texts:?}"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 }

@@ -2007,4 +2007,374 @@ mod many_askers_tests {
         // SAFETY: our allocation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
     }
+
+    /// Word-mask clearing (`Blocks::clear_word_mask`), batched `forget_journal_batch`,
+    /// and partly-mapped placeholder fast-path in `protect_here` keep guard/publish
+    /// state exact across mapped views and placeholder holes.
+    #[test]
+    fn word_mask_clear_forget_batch_and_placeholder_gap_fast_path() {
+        use super::{Blocks, HAS_PARTS, PAGE, PUBLISHED, STRIPE_SHIFT, forget_journal_batch, guard_shard, journal, journal_mut, next_asking};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::*;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        // 1. Unit check `Blocks::clear_word_mask` returns exact prior bits & reclaims empty pieces.
+        let base_block = 64 * 17;
+        let shard = guard_shard(base_block);
+        let w = base_block >> STRIPE_SHIFT;
+        let mut blk = Blocks::new_for_shard(shard);
+        blk.insert(base_block + 1);
+        blk.insert(base_block + 5);
+        blk.insert(base_block + 9);
+        let cleared = blk.clear_word_mask(w, (1u64 << 1) | (1u64 << 5) | (1u64 << 3));
+        assert_eq!(cleared, (1u64 << 1) | (1u64 << 5));
+        assert!(!blk.contains(base_block + 1));
+        assert!(!blk.contains(base_block + 5));
+        assert!(blk.contains(base_block + 9));
+        let cleared2 = blk.clear_word_mask(w, 1u64 << 9);
+        assert_eq!(cleared2, 1u64 << 9);
+        assert_eq!(blk.word(w), 0);
+
+        // 2. `forget_journal_batch` clears partial-page entries across multiple ranges.
+        let p0 = 0x7_a000_0000usize / PAGE;
+        let p1 = p0 + 4;
+        {
+            let mut j = journal_mut();
+            let now = next_asking();
+            j.note(p0, 0b0011, now);
+            j.note(p1, 0b1100, now);
+        }
+        assert!(HAS_PARTS.load(std::sync::atomic::Ordering::Acquire));
+        forget_journal_batch(&[(p0 * PAGE, PAGE), (p1 * PAGE, PAGE)], true);
+        assert!(!journal().parts.contains_key(&p0));
+        assert!(!journal().parts.contains_key(&p1));
+        assert!(!journal().written.contains_key(&p0));
+        assert!(!journal().written.contains_key(&p1));
+
+        // 3. Partly-mapped placeholder registered with both `title_memory_placeholder`
+        // and `title_memory_view` protects mapped runs and marks placeholder gaps absent+held.
+        const BLOCKS: usize = 4;
+        // SAFETY: allocating a 4-block placeholder and a 2-block anonymous section.
+        let (at, section) = unsafe {
+            let at = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * PAGE) as u32,
+                std::ptr::null(),
+            );
+            (at, section)
+        };
+        assert_ne!(at, 0);
+        assert!(!section.is_null());
+        super::title_memory_placeholder(at, BLOCKS * PAGE);
+        crate::views::title_memory_section(section as usize, (2 * PAGE) as u64);
+        let map_block = |idx: usize, off: u64| {
+            // SAFETY: splitting and mapping one block of our test placeholder/section.
+            unsafe {
+                let to = at + idx * PAGE;
+                VirtualFree(to as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                let view = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    to as *const _,
+                    off,
+                    PAGE,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert!(!view.Value.is_null());
+                crate::views::title_memory_view(to, PAGE, section as usize, off);
+            }
+        };
+        map_block(0, 0);
+        map_block(2, PAGE as u64);
+        let end = at + BLOCKS * PAGE;
+        let _ = super::writes(at, end, true).expect("partly-mapped placeholder is a view");
+        assert!(super::published(at, end), "mapped runs + placeholder gaps must publish cleanly");
+        assert!(PUBLISHED.all(at / PAGE, end / PAGE));
+
+        // Clean up views, section, and placeholder.
+        super::title_memory_unmapping_batch(&[(at, PAGE), (at + 2 * PAGE, PAGE)]);
+        // SAFETY: unmapping the two views we mapped above and freeing the placeholder.
+        unsafe {
+            for idx in [0usize, 2] {
+                let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: (at + idx * PAGE) as *mut _ };
+                UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER);
+            }
+            super::title_memory_freed(at, BLOCKS * PAGE);
+            crate::views::title_memory_section_gone(section as usize);
+            VirtualFree(at as *mut _, 0, MEM_RELEASE);
+            CloseHandle(section);
+        }
+    }
+
+    /// Stage C lazy demand-readback (`watch/demand.rs`): verifies `PAGE_NOACCESS`
+    /// read fault, write fault, transparent `safecopy::copy`, `kernel_writing`
+    /// pre-pull, `pull_demand_range`, `disarm_demand_range`, concurrent dual-thread
+    /// single-pull deduplication, `guard_with_publishable` skipping `DEMAND` blocks,
+    /// aliased-view refusal, and lock-free unmap disarm on real Win32 views.
+    #[test]
+    fn demand_noaccess_read_write_safecopy_kernel_concurrent_and_disarm() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use super::demand::clear_demand_handler;
+        use super::{
+            BLOCK, arm_demand_blocks, demand_stats, disarm_demand_range, has_demand_in,
+            kernel_writing, pull_demand_range, register_demand_handler,
+        };
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::*;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        const BLOCKS: usize = 5;
+        // SAFETY: creating a 5-block placeholder + anonymous pagefile section + 1-block alias slot.
+        let (at, alias_at, section) = unsafe {
+            let at = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            let alias_at = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (BLOCKS * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            (at, alias_at, section)
+        };
+        assert_ne!(at, 0);
+        assert_ne!(alias_at, 0);
+        assert!(!section.is_null());
+
+        super::title_memory_placeholder(at, BLOCKS * BLOCK);
+        super::title_memory_placeholder(alias_at, BLOCK);
+        crate::views::title_memory_section(section as usize, (BLOCKS * BLOCK) as u64);
+        // Map blocks 0..BLOCKS as one contiguous physical-page view.
+        // SAFETY: mapping our test section onto the reserved placeholder.
+        let mapped = unsafe {
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                at as *const _,
+                0,
+                BLOCKS * BLOCK,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!mapped.Value.is_null());
+        crate::views::title_memory_view(at, BLOCKS * BLOCK, section as usize, 0);
+
+        let first_block = at / BLOCK;
+        let pulls = Arc::new([const { AtomicUsize::new(0) }; BLOCKS]);
+        let saw_beside = Arc::new([const { AtomicUsize::new(0) }; BLOCKS]);
+        let pulls_cb = pulls.clone();
+        let saw_beside_cb = saw_beside.clone();
+        register_demand_handler(move |block, _is_write, beside| {
+            let Some(rel) = block.checked_sub(first_block).filter(|&r| r < BLOCKS) else {
+                return false;
+            };
+            pulls_cb[rel].fetch_add(1, Ordering::SeqCst);
+            let target = if let Some(addr) = beside {
+                saw_beside_cb[rel].fetch_add(1, Ordering::SeqCst);
+                addr
+            } else {
+                block * BLOCK
+            };
+            let fill = 0xA0u8 + rel as u8;
+            // SAFETY: `target` is our 64 KiB `WholeView` (or restored RW title block).
+            unsafe { (target as *mut u8).write_volatile(fill) };
+            true
+        });
+
+        let all_blocks: Vec<usize> = (first_block..first_block + BLOCKS).collect();
+        assert_eq!(arm_demand_blocks(&all_blocks), BLOCKS);
+        assert!(has_demand_in(at, BLOCKS * BLOCK));
+
+        // `writes()` / `guard_with_publishable()` must skip DEMAND blocks without
+        // turning `PAGE_NOACCESS` into `PAGE_READONLY` or marking them published.
+        let _ = super::writes(at, at + BLOCKS * BLOCK, true);
+        assert!(has_demand_in(at, BLOCKS * BLOCK));
+        assert!(!super::published(at, at + BLOCKS * BLOCK));
+
+        // Block 0: CPU READ fault materializes `0xA0` via `beside`.
+        // SAFETY: VEH intercepts `PAGE_NOACCESS` and restores access before resuming.
+        let b0 = unsafe { (at as *const u8).read_volatile() };
+        assert_eq!(b0, 0xA0);
+        assert_eq!(pulls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(saw_beside[0].load(Ordering::SeqCst), 1);
+        assert!(!has_demand_in(at, BLOCK));
+
+        // Block 1: CPU WRITE fault materializes `0xA1` at offset 0, then lands `0xCD` at offset 4.
+        // SAFETY: VEH intercepts WRITE fault on `PAGE_NOACCESS` block 1.
+        unsafe { ((at + BLOCK + 4) as *mut u8).write_volatile(0xCD) };
+        // SAFETY: block 1 is now `PAGE_READWRITE`.
+        assert_eq!(unsafe { ((at + BLOCK) as *const u8).read_volatile() }, 0xA1);
+        // SAFETY: block 1 offset 4 holds our written byte.
+        assert_eq!(unsafe { ((at + BLOCK + 4) as *const u8).read_volatile() }, 0xCD);
+        assert_eq!(pulls[1].load(Ordering::SeqCst), 1);
+
+        // Block 2: `safecopy::copy` must transparently materialize `0xA2` (NOT read zeros!).
+        let mut dst = [0u8; 16];
+        // SAFETY: `dst` is 16 bytes; block 2 is our `PAGE_NOACCESS` view.
+        let copied = unsafe { crate::safecopy::copy(dst.as_mut_ptr(), (at + 2 * BLOCK) as *const u8, 16) };
+        assert!(copied, "safecopy::copy must trigger demand pull instead of failing");
+        assert_eq!(dst[0], 0xA2);
+        assert_eq!(pulls[2].load(Ordering::SeqCst), 1);
+
+        // Block 3: `pull_demand_range`, then re-arm + `kernel_writing`, then re-arm + `disarm_demand_range`.
+        pull_demand_range(at + 3 * BLOCK, BLOCK);
+        assert_eq!(pulls[3].load(Ordering::SeqCst), 1);
+        assert!(!has_demand_in(at + 3 * BLOCK, BLOCK));
+        // SAFETY: block 3 was just materialized to `PAGE_READWRITE`.
+        assert_eq!(unsafe { ((at + 3 * BLOCK) as *const u8).read_volatile() }, 0xA3);
+
+        assert_eq!(arm_demand_blocks(&[first_block + 3]), 1);
+        let kw = kernel_writing(at + 3 * BLOCK, BLOCK);
+        assert_eq!(pulls[3].load(Ordering::SeqCst), 2);
+        assert!(!has_demand_in(at + 3 * BLOCK, BLOCK));
+        drop(kw);
+
+        assert_eq!(arm_demand_blocks(&[first_block + 3]), 1);
+        disarm_demand_range(at + 3 * BLOCK, BLOCK);
+        assert_eq!(pulls[3].load(Ordering::SeqCst), 2, "disarm must not call pull");
+        assert!(!has_demand_in(at + 3 * BLOCK, BLOCK));
+        // SAFETY: block 3 was disarmed back to `PAGE_READWRITE`.
+        assert_eq!(unsafe { ((at + 3 * BLOCK) as *const u8).read_volatile() }, 0xA3);
+
+        // Block 4: concurrent dual-thread READ fault invokes `pull` exactly once.
+        let addr4 = at + 4 * BLOCK;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            // SAFETY: block 4 is armed `PAGE_NOACCESS` and materialized on fault.
+            unsafe { (addr4 as *const u8).read_volatile() }
+        });
+        barrier.wait();
+        // SAFETY: as above.
+        let v_main = unsafe { (addr4 as *const u8).read_volatile() };
+        let v_peer = t1.join().expect("peer thread");
+        assert_eq!(v_main, 0xA4);
+        assert_eq!(v_peer, 0xA4);
+        assert_eq!(pulls[4].load(Ordering::SeqCst), 1, "concurrent fault must pull exactly once");
+
+        // Block 3: concurrent arm/disarm vs READ + `safecopy::copy` stress test
+        // verifying `VirtualProtect(PAGE_READWRITE)` precedes `DEMAND.fetch_clear`
+        // and VEH's `demand_ever_armed() && readable(at)` retry prevents crashes
+        // or `safecopy` false failures when disarm finishes just before VEH entry.
+        let addr3 = at + 3 * BLOCK;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let mut dst = [0u8; 16];
+            let mut reads = 0usize;
+            while !stop_r.load(Ordering::Acquire) || reads < 64 {
+                // SAFETY: `addr3` stays mapped throughout; VEH handles `PAGE_NOACCESS`.
+                let v = unsafe { (addr3 as *const u8).read_volatile() };
+                assert_eq!(v, 0xA3, "concurrent read must see materialized byte");
+                // SAFETY: `dst` is 16 bytes and `addr3` stays mapped.
+                let ok = unsafe { crate::safecopy::copy(dst.as_mut_ptr(), addr3 as *const u8, 16) };
+                assert!(ok, "concurrent safecopy must not fail during disarm race");
+                assert_eq!(dst[0], 0xA3);
+                reads += 1;
+            }
+        });
+        for _ in 0..64 {
+            let _ = arm_demand_blocks(&[first_block + 3]);
+            std::thread::yield_now();
+            disarm_demand_range(addr3, BLOCK);
+        }
+        stop.store(true, Ordering::Release);
+        reader.join().expect("reader thread");
+
+        // Aliasing an ALREADY-ARMED block via `title_memory_view` (outside
+        // `title_memory_remapping`) must pull GPU bytes before exposing the
+        // alias so both views observe `0xA0`, then refuse re-arming.
+        // SAFETY: clobber byte 0 with a sentinel before re-arming block 0.
+        unsafe { (at as *mut u8).write_volatile(0x00) };
+        assert_eq!(arm_demand_blocks(&[first_block]), 1);
+        let pulls0_before_alias = pulls[0].load(Ordering::SeqCst);
+        // SAFETY: mapping an alias of page 0 at `alias_at`.
+        let alias_view = unsafe {
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                alias_at as *const _,
+                0,
+                BLOCK,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!alias_view.Value.is_null());
+        crate::views::title_memory_view(alias_at, BLOCK, section as usize, 0);
+        assert_eq!(
+            pulls[0].load(Ordering::SeqCst),
+            pulls0_before_alias + 1,
+            "mapping an alias onto an armed block must materialize GPU bytes"
+        );
+        assert!(!has_demand_in(at, BLOCK));
+        // SAFETY: block 0 was materialized to `PAGE_READWRITE` and shares physical backing with `alias_at`.
+        assert_eq!(unsafe { (at as *const u8).read_volatile() }, 0xA0);
+        // SAFETY: `alias_at` maps the same physical page 0.
+        assert_eq!(unsafe { (alias_at as *const u8).read_volatile() }, 0xA0);
+        assert_eq!(arm_demand_blocks(&[first_block]), 0, "aliased block must not arm");
+
+        // Re-arm unaliased block 1 and verify `title_memory_unmapping` disarms cleanly without pulling.
+        assert_eq!(arm_demand_blocks(&[first_block + 1]), 1);
+        let pulls_before_unmap = pulls[1].load(Ordering::SeqCst);
+        super::title_memory_unmapping(at, BLOCKS * BLOCK);
+        assert!(!has_demand_in(at, BLOCKS * BLOCK));
+        assert_eq!(pulls[1].load(Ordering::SeqCst), pulls_before_unmap);
+        let stats = demand_stats();
+        assert!(stats[1] >= 3 && stats[2] >= 1 && stats[3] >= 2 && stats[4] >= 2);
+
+        // Clean up handler, views, section, and placeholders.
+        clear_demand_handler();
+        super::title_memory_unmapping(alias_at, BLOCK);
+        // SAFETY: unmapping test views and freeing placeholders/section.
+        unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), mapped, MEM_PRESERVE_PLACEHOLDER);
+            UnmapViewOfFile2(GetCurrentProcess(), alias_view, MEM_PRESERVE_PLACEHOLDER);
+            super::title_memory_freed(at, BLOCKS * BLOCK);
+            super::title_memory_freed(alias_at, BLOCK);
+            crate::views::title_memory_section_gone(section as usize);
+            VirtualFree(at as *mut _, 0, MEM_RELEASE);
+            VirtualFree(alias_at as *mut _, 0, MEM_RELEASE);
+            CloseHandle(section);
+        }
+    }
 }

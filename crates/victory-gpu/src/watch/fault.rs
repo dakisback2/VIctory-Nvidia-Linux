@@ -54,6 +54,7 @@ fn invalidate_aliases(aliases: &[(usize, Vec<usize>)]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    materialize_demand_range(at, len, true, true);
     // The length is the title's (`fread`'s size times count, saturated);
     // clamp block range to 128 TiB user space so huge lengths never hang.
     let first = at / BLOCK;
@@ -88,6 +89,7 @@ pub struct KernelWrite(usize, usize, u64);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    materialize_demand_range(at, len, true, true);
     let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
     let range_mask = if len == 0 || first >= last { 0 } else { shards_in(first, last) };
@@ -238,10 +240,12 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         }
         if notice {
             let aliases = journal_note_beside(at, len);
-            crate::descriptor::host::remapped(at, len);
-            if !aliases.is_empty() {
-                let spans: Vec<(usize, usize)> =
-                    aliases.into_iter().flat_map(|(_, others)| others).map(|o| (o, BLOCK)).collect();
+            if aliases.is_empty() {
+                crate::descriptor::host::remapped(at, len);
+            } else {
+                let mut spans: Vec<(usize, usize)> = Vec::with_capacity(1 + aliases.len());
+                spans.push((at, len));
+                spans.extend(aliases.into_iter().flat_map(|(_, others)| others).map(|o| (o, BLOCK)));
                 crate::descriptor::host::remapped_all(&spans);
             }
         } else {
@@ -255,10 +259,12 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     WRITTEN[3].fetch_add(1, Relaxed);
     if notice {
         let aliases = journal_note_beside(at, len);
-        crate::descriptor::host::remapped(at, len);
-        if !aliases.is_empty() {
-            let spans: Vec<(usize, usize)> =
-                aliases.into_iter().flat_map(|(_, others)| others).map(|o| (o, BLOCK)).collect();
+        if aliases.is_empty() {
+            crate::descriptor::host::remapped(at, len);
+        } else {
+            let mut spans: Vec<(usize, usize)> = Vec::with_capacity(1 + aliases.len());
+            spans.push((at, len));
+            spans.extend(aliases.into_iter().flat_map(|(_, others)| others).map(|o| (o, BLOCK)));
             crate::descriptor::host::remapped_all(&spans);
         }
         return;
@@ -279,13 +285,34 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
-    if !view_guard() {
+    let vg = view_guard();
+    let demand = demand_active();
+    if !vg && !demand {
         return;
     }
     let ranges = crate::views::views_of_section(section, offset, len);
+    let mut need_demand_disarm = false;
+    if demand {
+        if !CHANGING.get().0 {
+            // Direct alias mapping outside `title_memory_remapping()`: pull
+            // GPU-authoritative bytes into physical storage before the new
+            // alias view can read or write them.
+            for &(at, n) in &ranges {
+                materialize_demand_range(at, n, false, true);
+            }
+        } else {
+            need_demand_disarm = ranges.iter().any(|&(at, n)| {
+                DEMAND.any(at / BLOCK, at.saturating_add(n).div_ceil(BLOCK))
+            });
+        }
+    }
     // (A block is noted in `PROTECTED` ahead of the look at its page's views
     // that did not find this one yet.)
-    if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
+    let has_protected = vg
+        && ranges
+            .iter()
+            .any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK)));
+    if !has_protected && !need_demand_disarm {
         return;
     }
     // All of them, once one is guarded: another may have been made clean
@@ -297,6 +324,28 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         mask |= shards_in(at / BLOCK, (at + n).div_ceil(BLOCK));
     }
     let mut set = GuardSet::lock(mask);
+    if need_demand_disarm {
+        let mut forced = 0usize;
+        for &(at, n) in &ranges {
+            forced += disarm_demand_range_on_unmap(
+                at / BLOCK,
+                at.saturating_add(n).div_ceil(BLOCK),
+                true,
+            );
+        }
+        if forced > 0 {
+            tracing::warn!(
+                section,
+                offset,
+                len,
+                forced,
+                "alias view mapped under title_memory_remapping onto armed demand blocks; force-disarmed without pre-pull"
+            );
+        }
+    }
+    if !vg || !has_protected {
+        return;
+    }
     let one = open_one_view();
     let mut blocks: Vec<usize> = Vec::new();
     let mut noted = 0u64;
@@ -615,10 +664,34 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::hwrt::title_memory_freed(at, len);
     crate::texback::remapped(at, len);
-    let mut set = title_memory_changed(at, len);
+    let mut set = title_memory_changed(at, len, true);
     // `title_memory_changed` cleared `aliased` across `[at, at + len)`, so all
     // required shards are already locked in `set`.
     let _ = try_open_in_set(&mut set, at, at.saturating_add(len));
+}
+
+/// Word-level zero-allocation clearing of per-stripe `absent`, `held`, `foreign`,
+/// and (optionally) `aliased` bits for `[a, b)` inside one 64-block stripe.
+#[inline]
+fn clear_stripe_tracking(g: &mut Guards, a: usize, b: usize, clear_aliased: bool) {
+    let w = a >> STRIPE_SHIFT;
+    let m = in_word(w << STRIPE_SHIFT, a, b);
+    let had_absent = g.absent.clear_word_mask(w, m);
+    if had_absent != 0 {
+        let had_held = g.held.clear_word_mask(w, had_absent);
+        if had_held != 0 {
+            PUBLISHED.clear_word(w, had_held);
+        }
+    }
+    if !g.foreign.is_empty() {
+        let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
+        for block in foreign {
+            g.foreign.remove(&block);
+        }
+    }
+    if clear_aliased {
+        let _ = g.aliased.clear_word_mask(w, m);
+    }
 }
 
 /// Batched [`title_memory_remapped`] + [`crate::views::title_memory_view`] for
@@ -630,6 +703,7 @@ pub fn title_memory_remapped_views(entries: &[(usize, usize, usize, u64)]) {
     if entries.is_empty() {
         return;
     }
+    let mut remapped_spans: Vec<(usize, usize)> = Vec::with_capacity(entries.len());
     let mut mask = 0u64;
     for &(at, len, _, _) in entries {
         if len == 0 {
@@ -637,11 +711,12 @@ pub fn title_memory_remapped_views(entries: &[(usize, usize, usize, u64)]) {
         }
         crate::hwrt::title_memory_freed(at, len);
         crate::texback::remapped(at, len);
-        crate::descriptor::host::remapped(at, len);
+        remapped_spans.push((at, len));
         let first = at / BLOCK;
         let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
         mask |= shards_in(first, last);
     }
+    crate::descriptor::host::remapped_all(&remapped_spans);
     if mask != 0 {
         let mut set = GuardSet::lock(mask);
         for &(at, len, _, _) in entries {
@@ -650,27 +725,16 @@ pub fn title_memory_remapped_views(entries: &[(usize, usize, usize, u64)]) {
             }
             let first = at / BLOCK;
             let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+            let _ = disarm_demand_range_on_unmap(first, last, true);
             NON_WATCHED.clear_range(first, last);
             VIEW_BLOCKS.set_range(first, last);
             clear_reservations(first, last);
             set.for_stripes_mut(first, last, |a, b, g| {
-                let absent: Vec<usize> = g.absent.range(a..b).collect();
-                for block in absent {
-                    g.absent.remove(block);
-                    if g.held.remove(block) {
-                        PUBLISHED.clear(block);
-                    }
-                }
-                let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
-                for block in foreign {
-                    g.foreign.remove(&block);
-                }
-                let aliased: Vec<usize> = g.aliased.range(a..b).collect();
-                for block in aliased {
-                    g.aliased.remove(block);
-                }
+                clear_stripe_tracking(g, a, b, true);
             });
-            let _ = try_open_in_set(&mut set, at, at.saturating_add(len));
+            if PROTECTED.any(first, last) {
+                let _ = try_open_in_set(&mut set, at, at.saturating_add(len));
+            }
         }
     }
     let aliased = crate::views::replace_views(entries);
@@ -694,7 +758,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     }
     crate::hwrt::title_memory_freed(at, len);
     crate::texback::remapped(at, len);
-    let mut set = title_memory_changed(at, len);
+    let mut set = title_memory_changed(at, len, false);
     if len != 0 {
         VIEW_BLOCKS.clear_range(first, last);
     }
@@ -707,12 +771,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
                 _ => g.changing.push((a, b)),
             }
         }
-        let blocks: Vec<usize> = g.protected.range(a..b).collect();
-        for block in blocks {
-            g.protected.remove(block);
-            g.clean.remove(block);
-            PUBLISHED.clear(block);
-            PROTECTED.clear(block);
+        let w = a >> STRIPE_SHIFT;
+        let m = in_word(w << STRIPE_SHIFT, a, b);
+        let had_prot = g.protected.clear_word_mask(w, m);
+        if had_prot != 0 {
+            let _ = g.clean.clear_word_mask(w, had_prot);
+            PUBLISHED.clear_word(w, had_prot);
+            PROTECTED.clear_word(w, had_prot);
         }
     });
     if in_changing && len != 0 {
@@ -721,11 +786,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 }
 
 /// Batched [`title_memory_unmapping`] for multiple `(at, len)` ranges: acquires
-/// `VIEWS` write lock once and `GUARDS` once across the whole batch.
+/// `JOURNAL`, `REMAPPED`, `VIEWS`, and `GUARDS` at most once across the batch.
 pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
     if ranges.is_empty() {
         return;
     }
+    forget_journal_batch(ranges, false);
     let mut mask = 0u64;
     for &(at, len) in ranges {
         if len == 0 {
@@ -733,12 +799,11 @@ pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
         }
         let first = at / BLOCK;
         let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
-        forget_journal(first, last, false);
         crate::hwrt::title_memory_freed(at, len);
         crate::texback::remapped(at, len);
-        crate::descriptor::host::remapped(at, len);
         mask |= shards_in(first, last);
     }
+    crate::descriptor::host::remapped_all(ranges);
     crate::views::views_gone_batch(ranges);
     if mask == 0 {
         return;
@@ -751,25 +816,12 @@ pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
         }
         let first = at / BLOCK;
         let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+        let _ = disarm_demand_range_on_unmap(first, last, false);
         NON_WATCHED.clear_range(first, last);
         VIEW_BLOCKS.clear_range(first, last);
         clear_reservations(first, last);
         set.for_stripes_mut(first, last, |a, b, g| {
-            let absent: Vec<usize> = g.absent.range(a..b).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
-            }
-            let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
-            for block in foreign {
-                g.foreign.remove(&block);
-            }
-            let aliased: Vec<usize> = g.aliased.range(a..b).collect();
-            for block in aliased {
-                g.aliased.remove(block);
-            }
+            clear_stripe_tracking(g, a, b, true);
             if in_changing {
                 touched_mask |= 1u64 << guard_shard(a);
                 match g.changing.last_mut() {
@@ -777,12 +829,13 @@ pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
                     _ => g.changing.push((a, b)),
                 }
             }
-            let blocks: Vec<usize> = g.protected.range(a..b).collect();
-            for block in blocks {
-                g.protected.remove(block);
-                g.clean.remove(block);
-                PUBLISHED.clear(block);
-                PROTECTED.clear(block);
+            let w = a >> STRIPE_SHIFT;
+            let m = in_word(w << STRIPE_SHIFT, a, b);
+            let had_prot = g.protected.clear_word_mask(w, m);
+            if had_prot != 0 {
+                let _ = g.clean.clear_word_mask(w, had_prot);
+                PUBLISHED.clear_word(w, had_prot);
+                PROTECTED.clear_word(w, had_prot);
             }
         });
     }
@@ -810,6 +863,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         let mut mask = shards_in(first, end);
         loop {
             let mut set = GuardSet::lock(mask);
+            let _ = disarm_demand_range_on_unmap(first, end, true);
             let mut any_noted = false;
             set.for_each_mut(|_, g| {
                 if !any_noted
@@ -829,19 +883,11 @@ pub fn title_memory_freed(at: usize, len: usize) {
                 mask |= extra;
                 continue;
             }
-            set.for_each_mut(|_, g| {
-                g.placeholders.remove_all(first..end);
-                let absent: Vec<usize> = g.absent.range(first..end).collect();
-                for block in absent {
-                    g.absent.remove(block);
-                    if g.held.remove(block) {
-                        PUBLISHED.clear(block);
-                    }
-                }
-                let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
-                for block in foreign {
-                    g.foreign.remove(&block);
-                }
+            set.for_stripes_mut(first, end, |a, b, g| {
+                let w = a >> STRIPE_SHIFT;
+                let m = in_word(w << STRIPE_SHIFT, a, b);
+                let _ = g.placeholders.clear_word_mask(w, m);
+                clear_stripe_tracking(g, a, b, false);
             });
             PLACEHOLDERS.clear_range(first, end);
             return;
@@ -862,6 +908,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
         crate::views::views_gone(at, actual_len);
     }
     let mut set = GuardSet::lock(u64::MAX);
+    if alloc_end > at {
+        let end = alloc_end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+        let _ = disarm_demand_range_on_unmap(first, end, true);
+    }
     if VIEW_BLOCKS.any(first, first + 1) || NON_WATCHED.any(first, first + 1) {
         let end = alloc_end.div_ceil(BLOCK).max(first + 1);
         VIEW_BLOCKS.clear_range(first, end);
@@ -890,26 +940,19 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if noted >= end {
         return;
     }
+    let _ = disarm_demand_range_on_unmap(first, end, true);
     PLACEHOLDERS.clear_range(first, end);
     VIEW_BLOCKS.clear_range(first, end);
     NON_WATCHED.clear_range(first, end);
     clear_reservations(first, end);
     set.for_stripes_mut(first, end, |a, b, g| {
-        g.placeholders.remove_all(a..b);
-        let absent: Vec<usize> = g.absent.range(a..b).collect();
-        for block in absent {
-            g.absent.remove(block);
-            if g.held.remove(block) {
-                PUBLISHED.clear(block);
-            }
-        }
-        let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
-        for block in foreign {
-            g.foreign.remove(&block);
-        }
+        let w = a >> STRIPE_SHIFT;
+        let m = in_word(w << STRIPE_SHIFT, a, b);
+        let _ = g.placeholders.clear_word_mask(w, m);
+        clear_stripe_tracking(g, a, b, false);
     });
     // (Memory that is still a view is not freed by that call, which fails:
-    // it must not stay read-only. All 32 shards are locked.)
+    // it must not stay read-only. All 64 shards are locked.)
     let _ = try_open_in_set(&mut set, at, end * BLOCK);
 }
 
@@ -935,7 +978,7 @@ pub(super) fn allocation_end(at: usize, inside: usize) -> usize {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-pub(super) fn title_memory_changed(at: usize, len: usize) -> GuardSet {
+pub(super) fn title_memory_changed(at: usize, len: usize, restore_demand_rw: bool) -> GuardSet {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -943,24 +986,13 @@ pub(super) fn title_memory_changed(at: usize, len: usize) -> GuardSet {
     crate::views::views_gone(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut set = GuardSet::lock(shards_in(first, last));
+    if len != 0 {
+        let _ = disarm_demand_range_on_unmap(first, last, restore_demand_rw);
+    }
     NON_WATCHED.clear_range(first, last);
     clear_reservations(first, last);
     set.for_stripes_mut(first, last, |a, b, g| {
-        let absent: Vec<usize> = g.absent.range(a..b).collect();
-        for block in absent {
-            g.absent.remove(block);
-            if g.held.remove(block) {
-                PUBLISHED.clear(block);
-            }
-        }
-        let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
-        for block in foreign {
-            g.foreign.remove(&block);
-        }
-        let aliased: Vec<usize> = g.aliased.range(a..b).collect();
-        for block in aliased {
-            g.aliased.remove(block);
-        }
+        clear_stripe_tracking(g, a, b, true);
     });
     set
 }
@@ -978,6 +1010,23 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // Stage C lazy demand-readback (`PAGE_NOACCESS`): intercept READ/WRITE
+        // faults (including `safecopy` reads) ahead of `safecopy`'s failing exit
+        // so GPU-authoritative blocks materialize transparently before any
+        // reader observes zeros. Single atomic load fast-skip when inactive.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && matches!(r.ExceptionInformation[0], READ | WRITE)
+            && demand_active()
+        {
+            let at = r.ExceptionInformation[1];
+            let block = at / BLOCK;
+            if DEMAND.any(block, block + 1)
+                && materialize_demand_block(block, r.ExceptionInformation[0] == WRITE, false)
+            {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
@@ -992,6 +1041,18 @@ pub(crate) fn install() {
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
+            // A thread that trapped on a hardware READ of a `PAGE_NOACCESS`
+            // demand block right before another thread restored `PAGE_READWRITE`
+            // and dropped `DEMAND_ACTIVE` to `0` must resume cleanly ahead of
+            // `safecopy`'s failing exit or `EXCEPTION_CONTINUE_SEARCH`.
+            if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                && r.NumberParameters >= 2
+                && r.ExceptionInformation[0] == READ
+                && demand_ever_armed()
+                && readable(r.ExceptionInformation[1])
+            {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             return match ours {
                 Some(exit) => fail(exit),
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -1046,5 +1107,24 @@ pub(super) fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+/// Whether `at` is committed readable memory now (`PAGE_READWRITE`,
+/// `PAGE_READONLY`, or their execute equivalents — excluding `PAGE_GUARD`).
+pub(super) fn readable(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0
+        && info.State == MEM_COMMIT
+        && matches!(
+            info.Protect,
+            PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE
+        )
 }
 

@@ -365,14 +365,29 @@ impl Recording {
     }
 }
 
-/// Maximum idle closed backing lists retained in [`BACKS`].
-const BACKS_CAP: usize = 512;
+/// Maximum idle backing list shells retained in [`BACKS`] (each holds zero
+/// `HostList`s — pure CPU wrapper shells).
+const BACKS_CAP: usize = 128;
 
 /// Returns a closed backing `List` shell (`refs == 0`, allocated via
-/// `Box::into_raw` in [`back_list`]) to [`BACKS`], or recycles its warm
-/// `HostList`s into `list::IDLE` and drops the `Box<List>` directly when
-/// [`BACKS`] is full.
+/// `Box::into_raw` in [`back_list`]) to [`BACKS`] after stripping any still-
+/// attached `HostList`s back to `list::IDLE`, or reclaims the `Box<List>`
+/// directly via `Box::from_raw` when [`BACKS`] is full.
 fn recycle_back(back: usize) {
+    // Strip any attached `HostList`s (e.g. from abandoned/unsubmitted lists)
+    // before storing in `BACKS` so idle shells never hoard `HostList` VRAM.
+    // SAFETY: `back` was created by `Box::into_raw(super::boxed_with(...))` in
+    // `back_list()`, is uniquely owned here, and is never exposed to the title.
+    let (host, earlier) = unsafe {
+        let list = &mut *(back as *mut List);
+        (list.host.take(), std::mem::take(&mut list.earlier))
+    };
+    if let Some(host) = host {
+        super::return_idle_host(host);
+    }
+    for part in earlier {
+        super::return_idle_host(part.host);
+    }
     let mut backs = held(&BACKS);
     if backs.len() < BACKS_CAP {
         backs.push(back);
@@ -381,19 +396,9 @@ fn recycle_back(back: usize) {
     drop(backs);
     // `back_list()` constructs `List` via `Box::into_raw` (leaving COM
     // `refs == 0`), so `object::release_boxed` would underflow-bail and
-    // permanently leak the `Box<List>` + `HostList` + VRAM buffers. Reclaim
-    // ownership directly via `Box::from_raw` and return any warm `HostList`s
-    // to `IDLE` first.
-    // SAFETY: `back` was created by `Box::into_raw(super::boxed(...))` in
-    // `back_list()`, is uniquely owned here, and is never exposed to the title.
-    let mut boxed = unsafe { Box::from_raw(back as *mut List) };
-    if let Some(host) = boxed.host.take() {
-        super::return_idle_host(host);
-    }
-    for part in std::mem::take(&mut boxed.earlier) {
-        super::return_idle_host(part.host);
-    }
-    drop(boxed);
+    // permanently leak the `Box<List>`. Reclaim ownership directly.
+    // SAFETY: uniquely owned here; `host` and `earlier` were already detached above.
+    drop(unsafe { Box::from_raw(back as *mut List) });
 }
 
 impl Drop for Recording {
@@ -425,16 +430,16 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A backing `List` shell (host list acquired lazily on the leading `RESET` op).
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_with(kind, std::ptr::null(), false, false))
+        .cast_const()
+        .cast()
 }
 
 fn start() {

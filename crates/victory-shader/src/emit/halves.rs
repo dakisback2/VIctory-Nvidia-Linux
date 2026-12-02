@@ -20,47 +20,50 @@ impl<'a> Lower<'a> {
     /// without a use.
     pub(super) fn read_only_as_halves(&self, value: Value) -> bool {
         let p = self.x.p;
+        let idx = self.val_uses();
         let mut used = false;
         let mut seen = HashSet::from([value]);
         let mut todo = vec![value];
         while let Some(value) = todo.pop() {
-            for b in &p.blocks {
-                for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {
-                    if seen.insert(phi.value) {
-                        todo.push(phi.value);
+            let k = value.0 as usize;
+            if let Some(puses) = idx.phi_uses.get(k) {
+                for &pv in puses {
+                    if seen.insert(pv) {
+                        todo.push(pv);
                     }
                 }
-                for i in &b.insts {
-                    if !i.reads.iter().any(|r| r.1 == value) {
-                        continue;
-                    }
-                    let operands = crate::ir::operand_reads(p, i);
-                    let regs: Vec<Reg> = i
-                        .reads
-                        .iter()
-                        .filter(|r| r.1 == value && operands.contains(&r.0))
-                        .map(|r| r.0)
-                        .collect();
-                    if regs.is_empty() {
-                        continue;
-                    }
-                    used = true;
-                    let Fields::Valu(v) = &i.fields else {
-                        return false;
-                    };
-                    match i.name() {
-                        "v_cvt_f32_f16" => {}
-                        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                            let whole = v.src.iter().enumerate().any(|(k, op)| {
-                                matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
-                                    && v.opsel_hi >> k & 1 == 0
-                            });
-                            if whole {
-                                return false;
-                            }
+            }
+            let Some(iuses) = idx.inst_uses.get(k) else {
+                continue;
+            };
+            for &(bi, ii) in iuses {
+                let i = &p.blocks[bi as usize].insts[ii as usize];
+                let operands = crate::ir::operand_reads(p, i);
+                let regs: Vec<Reg> = i
+                    .reads
+                    .iter()
+                    .filter(|r| r.1 == value && operands.contains(&r.0))
+                    .map(|r| r.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                used = true;
+                let Fields::Valu(v) = &i.fields else {
+                    return false;
+                };
+                match i.name() {
+                    "v_cvt_f32_f16" => {}
+                    "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                        let whole = v.src.iter().enumerate().any(|(k, op)| {
+                            matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
+                                && v.opsel_hi >> k & 1 == 0
+                        });
+                        if whole {
+                            return false;
                         }
-                        _ => return false,
                     }
+                    _ => return false,
                 }
             }
         }

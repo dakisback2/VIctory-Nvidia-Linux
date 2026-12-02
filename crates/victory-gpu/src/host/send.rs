@@ -129,13 +129,110 @@ fn kept() -> u64 {
     }
 }
 
-/// Drops idle upload buffers kept in [`SPARE`] when host memory is pressured.
+/// Drops idle upload buffers kept in [`SPARE`] and idle VRAM staging buffers
+/// kept in [`VRAM_STAGES`] when host/card memory is pressured.
 pub(super) fn trim_spare() {
     let freed = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *spare)
     };
     drop(freed);
+    trim_vram_stages_to(0);
+}
+
+/// Private device-local `DEFAULT` staging buffer used by async Copy-Queue H2D
+/// DMA (`CopyQueue` writes SysRAM `UPLOAD` -> `VramStage`, then Direct-Queue
+/// `sync` reads `VramStage` at full GDDR7 bandwidth). Tracks live bytes in
+/// [`VRAM_STAGE_BYTES`] automatically across drop.
+pub(super) struct VramStage {
+    pub(super) buffer: ID3D12Resource,
+    pub(super) size: u64,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded with exclusive ownership here.
+unsafe impl Send for VramStage {}
+
+impl Drop for VramStage {
+    fn drop(&mut self) {
+        VRAM_STAGE_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
+
+const VRAM_STAGE_POOL_MOST: u64 = 256 << 20;
+const VRAM_STAGE_POOL_PRESSURED: u64 = 192 << 20;
+static VRAM_STAGES: Mutex<Vec<VramStage>> = Mutex::new(Vec::new());
+static VRAM_STAGE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Live VRAM bytes across all active and pooled [`VramStage`] buffers.
+pub(super) fn vram_stage_bytes() -> u64 {
+    VRAM_STAGE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Takes a pooled `COMMON`-state device-local staging buffer of at least `size`
+/// bytes, or allocates a power-of-two `DEFAULT` buffer (`>= 4 MiB`).
+pub(super) fn take_vram_stage(host: &Host, size: u64) -> Option<VramStage> {
+    {
+        let mut spare = VRAM_STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let fit = spare
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.size >= size)
+            .min_by_key(|(_, s)| s.size)
+            .map(|(i, _)| i);
+        if let Some(i) = fit {
+            return Some(spare.swap_remove(i));
+        }
+    }
+    let alloc = size.max(4 << 20).next_power_of_two();
+    let buffer = host.default_buffer_local(alloc)?;
+    name(&buffer, || format!("send vram stage {alloc:#x}"));
+    VRAM_STAGE_BYTES.fetch_add(alloc, Ordering::Relaxed);
+    Some(VramStage { buffer, size: alloc })
+}
+
+/// Returns a GPU-completed `COMMON`-state [`VramStage`] to [`VRAM_STAGES`],
+/// evicting oldest entries past the pool cap outside the lock.
+pub(super) fn give_vram_stage(stage: VramStage) {
+    if crate::residency::pressured() {
+        drop(stage);
+        return;
+    }
+    let limit = if keep_freed() {
+        VRAM_STAGE_POOL_MOST
+    } else {
+        VRAM_STAGE_POOL_PRESSURED
+    };
+    let mut evicted = Vec::new();
+    {
+        let mut spare = VRAM_STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(stage);
+        let mut total: u64 = spare.iter().map(|s| s.size).sum();
+        while total > limit && !spare.is_empty() {
+            let old = spare.remove(0);
+            total = total.saturating_sub(old.size);
+            evicted.push(old);
+        }
+    }
+    drop(evicted);
+}
+
+/// Trims idle pooled [`VRAM_STAGES`] down to at most `max_bytes` outside lock.
+pub(crate) fn trim_vram_stages_to(max_bytes: u64) {
+    let mut evicted = Vec::new();
+    {
+        let mut spare = VRAM_STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if max_bytes == 0 {
+            evicted = std::mem::take(&mut *spare);
+        } else {
+            let mut total: u64 = spare.iter().map(|s| s.size).sum();
+            while total > max_bytes && !spare.is_empty() {
+                let old = spare.remove(0);
+                total = total.saturating_sub(old.size);
+                evicted.push(old);
+            }
+        }
+    }
+    drop(evicted);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -208,6 +305,7 @@ pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
     total_bytes: u64,
+    used_bytes: u64,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -334,6 +432,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
         memory,
         copies,
         total_bytes: copy_bytes + pair_words * 4,
+        used_bytes: at,
     })
 }
 
@@ -341,6 +440,12 @@ impl Own {
     /// Total dirty bytes taken across all copies (bulk runs + scatter words).
     pub(super) fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// Packed upload buffer and exact byte extent (`used_bytes <= memory.size`)
+    /// needed to stage this submission onto a Copy-Queue VRAM buffer.
+    pub(super) fn upload_slice(&self) -> (&ID3D12Resource, u64) {
+        (&self.memory.buffer, self.used_bytes)
     }
 
     /// Records the sends into `list`, starting from the common state. Shadows
@@ -356,17 +461,48 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
         rehashed: &[*mut std::ffi::c_void],
     ) {
+        // SAFETY: `self.memory.buffer` is an UPLOAD heap (`GENERIC_READ`), so
+        // no `COPY_SOURCE -> NON_PIXEL_SHADER_RESOURCE` transition is needed.
+        unsafe { self.record_from(host, list, dirty, rehashed, &self.memory.buffer, false) };
+    }
+
+    /// As [`Self::record`], reading bulk runs and `SCATTER` word pairs from
+    /// `src` (either `self.memory.buffer` or a Copy-Queue-staged `DEFAULT`
+    /// `VramStage` buffer in `COMMON`). When `transition_src` is `true` and
+    /// both bulk runs and scatter pairs are present, inserts a
+    /// `COPY_SOURCE -> NON_PIXEL_SHADER_RESOURCE` barrier on `src` before
+    /// `SCATTER` reads it.
+    ///
+    /// # Safety
+    /// An open list of ours, whose compute state is set anew behind this, and
+    /// a live `src` buffer holding `self.used_bytes` of packed send data in
+    /// `COMMON` (if `transition_src`) or `GENERIC_READ`.
+    pub(super) unsafe fn record_from(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
+        rehashed: &[*mut std::ffi::c_void],
+        src: &ID3D12Resource,
+        transition_src: bool,
+    ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
+        let mut has_runs = false;
+        let mut has_pairs = false;
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            if !copy.runs.is_empty() {
+                has_runs = true;
+            }
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, src, from, n as u64) };
             }
             let mut state = (!copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
+                has_pairs = true;
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -380,17 +516,18 @@ impl Own {
                 last.push(transition(&shadow.buffer, was, read));
             }
         }
+        if transition_src && has_runs && has_pairs {
+            first.push(transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, read));
+        }
         // SAFETY: the caller's; live objects.
         unsafe {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
-            {
+            if has_pairs && let Some(pass) = pass(host) {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -414,5 +551,26 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_stage_pool_accounts_bytes_and_trims() {
+        let Some(host) = host() else { return };
+        let Some(stage) = take_vram_stage(host, 1 << 20) else { return };
+        assert_eq!(stage.size, 4 << 20);
+        assert!(vram_stage_bytes() >= 4 << 20);
+        give_vram_stage(stage);
+        if let Some(reused) = take_vram_stage(host, 2 << 20) {
+            assert!(reused.size >= 4 << 20);
+            give_vram_stage(reused);
+        }
+        trim_vram_stages_to(0);
+        // SAFETY: plain device-removed query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

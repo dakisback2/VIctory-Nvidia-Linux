@@ -471,7 +471,7 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    let original_ex = emit_program_ex(c, native, p, st, io, res);
+    let original_ex = emit_program_ex(c, native, p, st, io, res, false);
     // A single-wave compute shader with live LDS on a non-RDNA ITS host whose original CFG
     // had a divergent LDS region mixing reads and writes (e.g. behind a screen-edge early-out
     // or a per-lane skip): on native wave32 first try surgical `structure_wide` around only
@@ -529,7 +529,7 @@ pub fn emit(
                     break;
                 };
                 lower::take_needs();
-                match emit_program_ex(c, native, p, &st2, &io2, &res2) {
+                match emit_program_ex(c, native, p, &st2, &io2, &res2, true) {
                     Ok((shader, w, false)) if w != Some(64) => {
                         let bad_latch = wide.iter().any(|&b| {
                             let nm = p.blocks[b].insts.last().map_or("", |i| i.name());
@@ -577,7 +577,7 @@ pub fn emit(
             if let Ok(st2) = structure::structure(&candidate)
                 && let Ok(io2) = io::raise(&candidate, native)
                 && let Ok(res2) = resource::track(&candidate, &native.layout, native.stage, Some(&st2))
-                && let Ok((shader, w, false)) = emit_program_ex(c, native, &candidate, &st2, &io2, &res2)
+                && let Ok((shader, w, false)) = emit_program_ex(c, native, &candidate, &st2, &io2, &res2, true)
                 && w != Some(64)
             {
                 if why {
@@ -675,16 +675,29 @@ pub fn emit(
             };
             Some((p, st, io, res))
         };
+        let cfg_sig = |prog: &ir::Program| -> Vec<(usize, usize, ir::Exit)> {
+            prog.blocks
+                .iter()
+                .map(|b| (b.offset, b.insts.len(), b.exit))
+                .collect()
+        };
         let try_targeted_skips =
             |label: &str, deep: bool, seeds: &mut std::collections::HashSet<usize>| -> Option<HostShader> {
                 if seeds.is_empty() {
                     return None;
                 }
                 let mut needed = seeds.clone();
+                let mut prev_sig: Option<Vec<(usize, usize, ir::Exit)>> = None;
                 for _round in 0..16 {
-                    let Some((p2, st2, io2, res2)) =
-                        form(label, ir::without_skips_for(p, deep, Some(&needed)))
-                    else {
+                    let Some(p_cand) = ir::without_skips_for(p, deep, Some(&needed)) else {
+                        break;
+                    };
+                    let sig = cfg_sig(&p_cand);
+                    if prev_sig.as_ref() == Some(&sig) {
+                        break;
+                    }
+                    prev_sig = Some(sig);
+                    let Some((p2, st2, io2, res2)) = form(label, Some(p_cand)) else {
                         break;
                     };
                     lower::take_needs();
@@ -810,14 +823,17 @@ pub fn emit(
                     // discovered blocks into `skip_seeds` and retry once before falling
                     // back to stripping all skips.
                     let mut group_too_wide = false;
+                    let mut tried_widen_sigs: Vec<Vec<(usize, usize, ir::Exit)>> = Vec::new();
                     if deep_on && !skip_seeds.is_empty() {
                         for _attempt in 0..2 {
-                            let Some((base, _, _, _)) = form(
-                                "without needed skips (for widen)",
-                                ir::without_skips_for(p, true, Some(&skip_seeds)),
-                            ) else {
+                            let Some(base) = ir::without_skips_for(p, true, Some(&skip_seeds)) else {
                                 break;
                             };
+                            let sig = cfg_sig(&base);
+                            if tried_widen_sigs.contains(&sig) {
+                                break;
+                            }
+                            tried_widen_sigs.push(sig);
                             let before = skip_seeds.len();
                             let again = widen(c, native, &base, why, driver_loop, check, Some(&mut skip_seeds));
                             report(label, &again);
@@ -844,6 +860,7 @@ pub fn emit(
                     .next();
                     if !group_too_wide
                         && let Some(base) = fallback
+                        && !tried_widen_sigs.contains(&cfg_sig(base))
                     {
                         let again = widen(c, native, base, why, driver_loop, check, None);
                         report(label, &again);
@@ -1061,6 +1078,7 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    let io = io::raise(p, native)?;
     let mut wide = std::collections::HashSet::new();
     loop {
         if check == WideCheck::SafeLowOverhead && wide.len() > MAX_LOW_OVERHEAD_WIDE {
@@ -1076,7 +1094,6 @@ fn widen(
             });
         }
         let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
@@ -1189,7 +1206,7 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    emit_program_ex(c, native, p, st, io, res).map(|(s, w, _)| (s, w))
+    emit_program_ex(c, native, p, st, io, res, false).map(|(s, w, _)| (s, w))
 }
 
 fn emit_program_ex(
@@ -1199,6 +1216,7 @@ fn emit_program_ex(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    skip_loose_single_wave_dxil: bool,
 ) -> Result<(HostShader, Option<u32>, bool), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -1263,17 +1281,20 @@ fn emit_program_ex(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
-    })?;
+    let l = lower::lower_for_emit(
+        &lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs,
+            outputs,
+            prims,
+            mesh_stride,
+        },
+        skip_loose_single_wave_dxil,
+    )?;
     let wave_size = l.wave_size;
     let lds_loose_single_wave = l.lds_loose_single_wave;
     let shader = HostShader {

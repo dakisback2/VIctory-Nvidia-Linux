@@ -285,8 +285,61 @@ impl Wide {
     }
 }
 
+/// O(1) prefix check for whether a NUL-terminated UTF-16 path could lie on a
+/// mounted virtual drive (`X:...` or `\\?\X:...`), avoiding a full-length scan
+/// and `DRIVES.read()` on ordinary host/relative paths.
+fn might_be_mounted_wide(path: *const u16) -> bool {
+    let mask = MOUNTED_MASK.load(Ordering::Acquire);
+    if mask == 0 {
+        return false;
+    }
+    // SAFETY: `path` is non-null and NUL-terminated; every index `k` is only
+    // read after confirming all preceding units `0..k` are non-zero.
+    unsafe {
+        let u0 = *path;
+        if u0 == 0 {
+            return false;
+        }
+        let u1 = *path.add(1);
+        if u1 == 0 {
+            return false;
+        }
+        let letter = if u1 == u16::from(b':') {
+            u0
+        } else if u0 == VERBATIM[0] && u1 == VERBATIM[1] {
+            let u2 = *path.add(2);
+            if u2 != VERBATIM[2] {
+                return false;
+            }
+            let u3 = *path.add(3);
+            if u3 != VERBATIM[3] {
+                return false;
+            }
+            let u4 = *path.add(4);
+            if u4 == 0 {
+                return false;
+            }
+            let u5 = *path.add(5);
+            if u5 != u16::from(b':') {
+                return false;
+            }
+            u4
+        } else {
+            return false;
+        };
+        let Some(letter) = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic) else {
+            return false;
+        };
+        let idx = (letter.to_ascii_uppercase() - b'A') as usize;
+        mask & (1u32 << idx) != 0
+    }
+}
+
 fn wide(path: *const u16) -> Wide {
     if path.is_null() {
+        return Wide(path, None);
+    }
+    if !tracing::enabled!(tracing::Level::DEBUG) && !might_be_mounted_wide(path) {
         return Wide(path, None);
     }
     // SAFETY: the title passes a NUL-terminated path.
@@ -1148,5 +1201,41 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["present.txt"]);
+    }
+
+    #[test]
+    fn wide_fast_reject_handles_short_unmounted_and_verbatim_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        for no_match in [
+            "",
+            "a",
+            "\\",
+            r"\\",
+            r"\\?",
+            r"\\?\",
+            r"\\?\a",
+            r"relative\path.bin",
+            r"C:\Windows\System32\kernel32.dll",
+            r"\\?\C:\Windows\System32\kernel32.dll",
+        ] {
+            let p = w(no_match);
+            assert!(
+                !might_be_mounted_wide(p.as_ptr()),
+                "unexpected match for {no_match:?}"
+            );
+        }
+        for yes_match in [
+            format!("{letter}:"),
+            format!(r"{letter}:\asset.rpf"),
+            format!(r"{}:/asset.rpf", letter.to_ascii_lowercase()),
+            format!(r"\\?\{letter}:\asset.rpf"),
+        ] {
+            let p = w(&yes_match);
+            assert!(
+                might_be_mounted_wide(p.as_ptr()),
+                "expected match for {yes_match:?}"
+            );
+        }
     }
 }

@@ -10,6 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -758,12 +759,119 @@ impl Physical {
     }
 }
 
-/// The title's pages by number, recycling freed 21-bit page numbers FIFO so
-/// long sessions never wrap past `MAX_PAGE_NUMBER` (~128 GiB cumulative).
+/// Base physical page number (0 stays unused).
+const PAGE_BASE: usize = 0x10_0000;
+
+/// Converts a 64 KiB physical page number (`PAGE_BASE + slot * FRAMES`) into
+/// its dense 0-based slot index in [`Pages::slots`].
+#[inline]
+fn page_slot(num: usize) -> Option<usize> {
+    let rel = num.checked_sub(PAGE_BASE)?;
+    (rel & (FRAMES - 1) == 0).then_some(rel / FRAMES)
+}
+
+/// The title's pages by number, stored in a dense flat vector indexed by
+/// `(num - PAGE_BASE) / FRAMES` for O(1) zero-hash lookups while recycling
+/// freed 21-bit page numbers FIFO so long sessions never wrap `MAX_PAGE_NUMBER`.
 struct Pages {
     next_page: usize,
     free: VecDeque<usize>,
-    pages: HashMap<usize, Slice>,
+    slots: Vec<Option<Slice>>,
+}
+
+impl Pages {
+    #[inline]
+    fn get(&self, num: usize) -> Option<&Slice> {
+        let slot = page_slot(num)?;
+        self.slots.get(slot)?.as_ref()
+    }
+
+    #[inline]
+    fn contains(&self, num: usize) -> bool {
+        self.get(num).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, num: usize, slice: Slice) {
+        let slot = page_slot(num).expect("allocated physical page number aligned to FRAMES");
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, None);
+        }
+        self.slots[slot] = Some(slice);
+    }
+
+    #[inline]
+    fn remove(&mut self, num: usize) -> Option<Slice> {
+        let slot = page_slot(num)?;
+        self.slots.get_mut(slot)?.take()
+    }
+}
+
+/// Fast non-cryptographic hasher for `(section_ptr, page_index)` keys in [`Shown`].
+#[derive(Default)]
+struct ShownHash(u64);
+
+impl std::hash::Hasher for ShownHash {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+/// Virtual addresses currently showing one physical 64 KiB page: inline for
+/// the ~99% single-view case (zero per-page heap allocation).
+enum ShownAt {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl ShownAt {
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            ShownAt::One(at) => std::slice::from_ref(at),
+            ShownAt::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn push(&mut self, at: usize) {
+        match self {
+            ShownAt::One(first) => {
+                let prev = *first;
+                *self = ShownAt::Many(vec![prev, at]);
+            }
+            ShownAt::Many(v) => v.push(at),
+        }
+    }
+
+    /// Removes all occurrences of `at`, returning `true` when empty.
+    fn remove(&mut self, at: usize) -> bool {
+        match self {
+            ShownAt::One(only) => *only == at,
+            ShownAt::Many(v) => {
+                v.retain(|&addr| addr != at);
+                if v.is_empty() {
+                    return true;
+                }
+                if v.len() == 1 {
+                    *self = ShownAt::One(v[0]);
+                }
+                false
+            }
+        }
+    }
 }
 
 /// Where the title sees its pages: [`Physical::views`] the other way.
@@ -772,7 +880,7 @@ struct Pages {
 struct Shown {
     /// The addresses that show a page, by the page's section and index.
     /// Views of more than [`SHORT`] pages are in `long`.
-    pages: HashMap<(usize, usize), Vec<usize>>,
+    pages: HashMap<(usize, usize), ShownAt, BuildHasherDefault<ShownHash>>,
     /// Address, bytes, section, first page.
     long: Vec<(usize, usize, usize, usize)>,
 }
@@ -795,7 +903,14 @@ impl Shown {
             return;
         }
         for k in 0..len / PAGE {
-            self.pages.entry((section, slice.index + k)).or_default().push(base + k * PAGE);
+            let key = (section, slice.index + k);
+            let addr = base + k * PAGE;
+            match self.pages.get_mut(&key) {
+                Some(shown) => shown.push(addr),
+                None => {
+                    self.pages.insert(key, ShownAt::One(addr));
+                }
+            }
         }
     }
 
@@ -807,11 +922,10 @@ impl Shown {
         let section = Arc::as_ptr(&slice.section) as usize;
         for k in 0..len / PAGE {
             let key = (section, slice.index + k);
-            if let Some(at) = self.pages.get_mut(&key) {
-                at.retain(|&at| at != base + k * PAGE);
-                if at.is_empty() {
-                    self.pages.remove(&key);
-                }
+            if let Some(at) = self.pages.get_mut(&key)
+                && at.remove(base + k * PAGE)
+            {
+                self.pages.remove(&key);
             }
         }
     }
@@ -820,7 +934,7 @@ impl Shown {
     fn push_at(&self, section: usize, index: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
         let bytes = hi - lo;
         if let Some(addrs) = self.pages.get(&(section, index)) {
-            for &at in addrs {
+            for &at in addrs.as_slice() {
                 out.push((at + lo, bytes));
             }
         }
@@ -856,9 +970,9 @@ fn physical() -> MutexGuard<'static, Physical> {
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
         // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        next_page: PAGE_BASE,
         free: VecDeque::new(),
-        pages: HashMap::new(),
+        slots: Vec::new(),
     })
 });
 
@@ -931,6 +1045,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
+    let fresh_needed = n.saturating_sub(table.free.len());
+    if fresh_needed > 0 {
+        let needed_len = page_slot(table.next_page).unwrap_or(0) + fresh_needed;
+        let cur_len = table.slots.len();
+        if needed_len > cur_len {
+            table.slots.reserve(needed_len - cur_len);
+        }
+    }
     let mut assigned = Vec::with_capacity(n);
     for index in 0..n {
         let num = if let Some(reused) = table.free.pop_front() {
@@ -944,7 +1066,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             section: section.clone(),
             index,
         };
-        table.pages.insert(num, slice);
+        table.insert(num, slice);
         assigned.push(num);
     }
     ALLOC_PHYS_PAGES.fetch_add(n, Ordering::Relaxed);
@@ -976,7 +1098,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let mut gone: Vec<Slice> = Vec::with_capacity(numbers.len());
     for &number in &numbers {
-        if let Some(slice) = table.pages.remove(&number) {
+        if let Some(slice) = table.remove(number) {
             table.free.push_back(number);
             gone.push(slice);
         }
@@ -1053,8 +1175,8 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
     let table = page_table();
     let mut runs: Vec<(Slice, usize)> = Vec::new();
-    for page in pages {
-        let Some(slice) = table.pages.get(page) else {
+    for &page in pages {
+        let Some(slice) = table.get(page) else {
             tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
             return None;
         };
@@ -1071,12 +1193,32 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
     Some(runs)
 }
 
+/// Zero-allocation fast path of [`runs`] for [`page_window`]: returns
+/// `Some((first_slice, page_count))` only when every page covering
+/// `[offset, offset + len)` belongs to a single contiguous run of one section.
+fn single_run(pages: &[usize], offset: usize, len: usize) -> Option<(Slice, usize)> {
+    let end = offset.checked_add(len)?;
+    let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    let (&first_page, rest) = pages.split_first()?;
+    let table = page_table();
+    let first = table.get(first_page)?;
+    let mut n = 1usize;
+    for &page in rest {
+        let slice = table.get(page)?;
+        if !Arc::ptr_eq(&first.section, &slice.section) || slice.index != first.index + n {
+            return None;
+        }
+        n += 1;
+    }
+    Some((first.clone(), n))
+}
+
 /// Whether the title owns every page under bytes `[offset, offset + len)`.
 pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
     let table = page_table();
     pages
         .get(offset / PAGE..(offset + len).div_ceil(PAGE))
-        .is_some_and(|pages| pages.iter().all(|page| table.pages.contains_key(page)))
+        .is_some_and(|pages| pages.iter().all(|&page| table.contains(page)))
 }
 
 /// Where the title sees the pages under bytes `[offset, offset + len)` now,
@@ -1087,7 +1229,7 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
     let numbers = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
     let slices: Vec<Slice> = {
         let table = page_table();
-        numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
+        numbers.iter().filter_map(|&n| table.get(n)).cloned().collect()
     };
     let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
     let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
@@ -1127,13 +1269,16 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 /// would then copy.
 pub(crate) struct PageWindow {
     view: Window,
+    section: Arc<Section>,
+    first_index: usize,
+    page_count: usize,
     within: usize,
     len: usize,
 }
 
 enum Window {
-    /// In the section's own view, which the section holds.
-    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    /// In the section's own view (kept alive by [`PageWindow::section`]).
+    Kept(usize),
     Own(View),
 }
 
@@ -1144,8 +1289,48 @@ impl PageWindow {
             // SAFETY: committed bytes of the section's view, ours alone as
             // far as the runtime goes (other views alias them, as the
             // console's do).
-            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
+            Window::Kept(at) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
             Window::Own(view) => &mut view.bytes()[within..within + len],
+        }
+    }
+
+    /// Notifies `victory_gpu` of every title address currently mapping this
+    /// contiguous window's bytes directly via `SHOWN.read()`, skipping a
+    /// second `PAGES.read()` pass and `Arc<Section>` cloning.
+    pub(crate) fn notify_written(&self) {
+        if self.len == 0 || self.page_count == 0 {
+            return;
+        }
+        let section_ptr = Arc::as_ptr(&self.section) as usize;
+        let end = self.within + self.len;
+        let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(self.page_count);
+        {
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            for i in 0..self.page_count {
+                let lo = if i == 0 { self.within } else { 0 };
+                let hi = (end - i * PAGE).min(PAGE);
+                shown.push_at(section_ptr, self.first_index + i, lo, hi, &mut pieces);
+            }
+        }
+        if pieces.is_empty() {
+            return;
+        }
+        if pieces.len() > 1 {
+            pieces.sort_unstable();
+        }
+        let mut cur: Option<(usize, usize)> = None;
+        for (at, bytes) in pieces {
+            match cur {
+                Some((start, n)) if start + n == at => cur = Some((start, n + bytes)),
+                Some((start, n)) => {
+                    victory_gpu::title_memory_written(start, n, true);
+                    cur = Some((at, bytes));
+                }
+                None => cur = Some((at, bytes)),
+            }
+        }
+        if let Some((start, n)) = cur {
+            victory_gpu::title_memory_written(start, n, true);
         }
     }
 }
@@ -1156,16 +1341,16 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
-    let [(slice, n)] = runs.as_slice() else {
-        return None;
-    };
-    let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
-        None => Window::Own(View::map(slice, *n)?),
+    let (slice, n) = single_run(pages, offset, len)?;
+    let view = match slice.section.window(slice.index, n) {
+        Some(at) => Window::Kept(at),
+        None => Window::Own(View::map(&slice, n)?),
     };
     Some(PageWindow {
         view,
+        section: slice.section,
+        first_index: slice.index,
+        page_count: n,
         within: offset % PAGE,
         len,
     })
@@ -1192,8 +1377,8 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     let mut refs: Vec<Option<(usize, usize)>> = Vec::with_capacity(touched.len());
     {
         let table = page_table();
-        for page in touched {
-            let entry = table.pages.get(page).map(|slice| {
+        for &page in touched {
+            let entry = table.get(page).map(|slice| {
                 let section = Arc::as_ptr(&slice.section) as usize;
                 if !kept.iter().any(|s| Arc::as_ptr(s) as usize == section) {
                     kept.push(slice.section.clone());
@@ -1401,7 +1586,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     };
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+        pages.iter().map(|&page| table.get(page).cloned()).collect()
     };
     // Same-page remap no-op check: if every target page already shows the
     // exact same physical slice, skip unmapping, remapping, and GPU/view churn.
@@ -1599,7 +1784,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
                 if ops.len() == GROUP || !touched.insert(to) {
                     break;
                 }
-                let slice = table.pages.get(&page).cloned();
+                let slice = table.get(page).cloned();
                 if page != 0 && slice.is_none() {
                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
                     ok = false;
@@ -2987,7 +3172,7 @@ mod tests {
 
     /// The bytes of one page, through a view of our own.
     fn page_bytes(page: usize) -> Vec<u8> {
-        let slice = page_table().pages.get(&page).cloned().expect("known page");
+        let slice = page_table().get(page).cloned().expect("known page");
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
     }
 
@@ -3243,5 +3428,53 @@ mod tests {
         // Clean up both halves.
         assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn page_window_single_run_and_shown_at_notify_written_match_views() {
+        let pages = allocate(4);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            6 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(a, 0);
+        // Map pages 0..3 at `a`, and alias page 1 at `a + 4 * PAGE`.
+        assert_eq!(XMemMapPhysicalPages(a as *mut c_void, 3, pages.as_ptr()), a as *mut c_void);
+        assert_eq!(
+            XMemMapPhysicalPages((a + 4 * PAGE) as *mut c_void, 1, &pages[1]),
+            (a + 4 * PAGE) as *mut c_void
+        );
+        // Contiguous sub-range spanning page 0 tail + page 1 head opens via `page_window`.
+        let offset = PAGE - 32;
+        let len = 96;
+        let mut win = page_window(&pages, offset, len).expect("contiguous run opens a PageWindow");
+        win.bytes().fill(0x3c);
+        assert_eq!(
+            shown_at(&pages, offset, len),
+            vec![(a + offset, len), (a + 4 * PAGE, 64)]
+        );
+        win.notify_written();
+        drop(win);
+        // Verify writes are visible through both primary and aliased views.
+        // SAFETY: `a + offset` is inside the mapped primary view of pages 0..2.
+        assert_eq!(unsafe { ((a + offset) as *const u8).read() }, 0x3c);
+        // SAFETY: `a + 4 * PAGE + 63` is inside the mapped alias view of page 1.
+        assert_eq!(unsafe { ((a + 4 * PAGE + 63) as *const u8).read() }, 0x3c);
+        // Scattered page list (page 0 followed by page 2) must reject `page_window`.
+        let scattered = [pages[0], pages[2]];
+        assert!(page_window(&scattered, 0, 2 * PAGE).is_none());
+        // Unmapping the alias transitions `ShownAt` from `Many` back to `One`.
+        assert_eq!(
+            XMemMapPhysicalPages((a + 4 * PAGE) as *mut c_void, 1, std::ptr::null()),
+            (a + 4 * PAGE) as *mut c_void
+        );
+        assert_eq!(shown_at(&pages, offset, len), vec![(a + offset, len)]);
+        // Clean up primary view and free pages.
+        assert_eq!(XMemMapPhysicalPages(a as *mut c_void, 3, std::ptr::null()), a as *mut c_void);
+        assert!(shown_at(&pages, offset, len).is_empty());
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 }

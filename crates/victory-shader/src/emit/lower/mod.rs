@@ -127,8 +127,19 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
+}
+
+/// [`lower`] for [`super::emit`], skipping final DXIL optimization and bitcode
+/// serialization when the result cannot be used on this host (`wave == 64` on a
+/// 32-lane host, or `lds_loose_single_wave` during single-wave widening retries).
+pub(crate) fn lower_for_emit(
+    parts: &Parts,
+    skip_loose_single_wave_dxil: bool,
+) -> Result<Lowered, ShaderError> {
+    lower_counted_ex(parts, counted_in_threads(parts), true, skip_loose_single_wave_dxil)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -151,10 +162,24 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
+#[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_counted_ex(parts, counted, false, false)
+}
+
+fn lower_counted_ex(
+    parts: &Parts,
+    counted: bool,
+    skip_unusable_wave64_dxil: bool,
+    skip_loose_single_wave_dxil: bool,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad, counted).run(counted) {
+        match Lower::new(parts, &bad, counted).run(
+            counted,
+            skip_unusable_wave64_dxil,
+            skip_loose_single_wave_dxil,
+        ) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -500,6 +525,16 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Lazily-built O(N) use index (`phi_used`, `inst_uses`) for `read_as_number`,
+    /// `computed_with`, and `sized_view` so large shaders never scan `p.blocks`
+    /// quadratically per `s_load`.
+    val_uses: std::cell::OnceCell<ValUses>,
+}
+
+pub(super) struct ValUses {
+    pub(super) phi_used: Vec<bool>,
+    pub(super) phi_uses: Vec<Vec<Value>>,
+    pub(super) inst_uses: Vec<Vec<(u32, u32)>>,
 }
 
 /// Whether lanes entering a pixel-shader IR block have already executed a
@@ -1493,11 +1528,17 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            val_uses: std::cell::OnceCell::new(),
         }
     }
 
 
-    fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+    fn run(
+        mut self,
+        counted: bool,
+        skip_unusable_wave64_dxil: bool,
+        skip_loose_single_wave_dxil: bool,
+    ) -> Result<Lowered, Stop> {
         let p = self.x.p;
         if counted {
             // Before anything else, so that wave counts, reads of the first
@@ -1637,17 +1678,25 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
-        if !self.exchange_sites.is_empty() {
-            let dropped = self.s.m.batch_exchange_barriers(&self.exchange_sites);
-            if !dropped.is_empty() {
-                self.trailing_exchange_barriers
-                    .retain(|&(_, _, _, b)| !dropped.contains(&b));
+        let wave_size = self.s.wave_size;
+        let lds_loose_single_wave = self.lds_loose_single_wave;
+        let skip_finish = (skip_unusable_wave64_dxil
+            && wave_size == Some(64)
+            && host_max_wave() == 32)
+            || (skip_loose_single_wave_dxil && lds_loose_single_wave);
+        if !skip_finish {
+            if !self.exchange_sites.is_empty() {
+                let dropped = self.s.m.batch_exchange_barriers(&self.exchange_sites);
+                if !dropped.is_empty() {
+                    self.trailing_exchange_barriers
+                        .retain(|&(_, _, _, b)| !dropped.contains(&b));
+                }
             }
-        }
-        if !self.trailing_exchange_barriers.is_empty() {
-            self.s
-                .m
-                .prune_exchange_barriers(&self.trailing_exchange_barriers);
+            if !self.trailing_exchange_barriers.is_empty() {
+                self.s
+                    .m
+                    .prune_exchange_barriers(&self.trailing_exchange_barriers);
+            }
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -1663,8 +1712,15 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
-        let wave_size = self.s.wave_size;
-        let lds_loose_single_wave = self.lds_loose_single_wave;
+        #[cfg(test)]
+        let nonuniform_handles = self.s.nonuniform_handles;
+        #[cfg(test)]
+        let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        let dxil = if skip_finish {
+            Vec::new()
+        } else {
+            self.s.finish()
+        };
         Ok(Lowered {
             wave_size,
             lds_loose_single_wave,
@@ -1675,14 +1731,14 @@ impl<'a> Lower<'a> {
             half_views,
             tlas_srvs,
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            wave_ops,
             #[cfg(test)]
             barriers: self.barriers,
             #[cfg(test)]
             safe_lane_guards: self.safe_lane_guards,
-            dxil: self.s.finish(),
+            dxil,
             user_data,
             samplers: self.samplers,
         })
@@ -2153,15 +2209,70 @@ impl<'a> Lower<'a> {
         self.s.m.extract(entry, r, index % 4)
     }
 
+    pub(super) fn val_uses(&self) -> &ValUses {
+        self.val_uses.get_or_init(|| {
+            let mut max_id = 0usize;
+            for b in &self.x.p.blocks {
+                for p in &b.phis {
+                    max_id = max_id.max(p.value.0 as usize + 1);
+                    for &a in &p.args {
+                        max_id = max_id.max(a.0 as usize + 1);
+                    }
+                }
+                for i in &b.insts {
+                    for &(_, r) in &i.reads {
+                        max_id = max_id.max(r.0 as usize + 1);
+                    }
+                    for &(_, w) in &i.writes {
+                        max_id = max_id.max(w.0 as usize + 1);
+                    }
+                }
+            }
+            let mut phi_used = vec![false; max_id];
+            let mut phi_uses: Vec<Vec<Value>> = vec![Vec::new(); max_id];
+            let mut inst_uses: Vec<Vec<(u32, u32)>> = vec![Vec::new(); max_id];
+            for (bi, b) in self.x.p.blocks.iter().enumerate() {
+                for p in &b.phis {
+                    for &a in &p.args {
+                        let k = a.0 as usize;
+                        phi_used[k] = true;
+                        let list = &mut phi_uses[k];
+                        if list.last().copied() != Some(p.value) {
+                            list.push(p.value);
+                        }
+                    }
+                }
+                for (ii, i) in b.insts.iter().enumerate() {
+                    let site = (bi as u32, ii as u32);
+                    for &(_, r) in &i.reads {
+                        let list = &mut inst_uses[r.0 as usize];
+                        if list.last().copied() != Some(site) {
+                            list.push(site);
+                        }
+                    }
+                }
+            }
+            ValUses {
+                phi_used,
+                phi_uses,
+                inst_uses,
+            }
+        })
+    }
+
     /// Whether some instruction reads `v` as a number (or may, through a
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-                        && i.reads.iter().any(|r| r.1 == v)
-                })
+        let idx = self.val_uses();
+        let k = v.0 as usize;
+        if idx.phi_used.get(k).copied().unwrap_or(false) {
+            return true;
+        }
+        idx.inst_uses.get(k).is_some_and(|uses| {
+            uses.iter().any(|&(bi, ii)| {
+                let i = &self.x.p.blocks[bi as usize].insts[ii as usize];
+                matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
+            })
         })
     }
 
@@ -2171,10 +2282,21 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
-            }
+        let mut seen: HashMap<Value, u32> = HashMap::new();
+        self.computed_with_memo(v, depth, &mut seen)
+    }
+
+    fn computed_with_memo(&self, v: Value, depth: u32, seen: &mut HashMap<Value, u32>) -> bool {
+        if seen.get(&v).is_some_and(|&prev| prev >= depth) {
+            return false;
+        }
+        seen.insert(v, depth);
+        let idx = self.val_uses();
+        let Some(uses) = idx.inst_uses.get(v.0 as usize) else {
+            return false;
+        };
+        uses.iter().any(|&(bi, ii)| {
+            let i = &self.x.p.blocks[bi as usize].insts[ii as usize];
             let name = i.name();
             let moves = matches!(
                 name,
@@ -2188,7 +2310,10 @@ impl<'a> Lower<'a> {
             );
             match &i.fields {
                 Fields::Sop { .. } | Fields::Valu(_) if moves => {
-                    depth > 0 && i.writes.iter().any(|w| self.computed_with(w.1, depth - 1))
+                    depth > 0
+                        && i.writes
+                            .iter()
+                            .any(|w| self.computed_with_memo(w.1, depth - 1, seen))
                 }
                 Fields::Sop { .. } | Fields::Valu(_) => {
                     !(name.starts_with("v_cmp") || name.starts_with("s_cmp"))
@@ -2267,12 +2392,12 @@ impl<'a> Lower<'a> {
     ///   (a typed or raw view has at most 4): a test for a null view reads
     ///   the record count, nothing else.
     fn sized_view(&self, inst: &Inst, site: Site, code: u8, count: u32) -> Option<bool> {
+        let idx = self.val_uses();
         let dword = |k: u8| inst.write(Reg::S(code + k));
         let read = |v: Value| {
-            self.x.p.blocks.iter().any(|b| {
-                b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
-                    || b.phis.iter().any(|p| p.args.contains(&v))
-            })
+            let k = v.0 as usize;
+            idx.phi_used.get(k).copied().unwrap_or(false)
+                || idx.inst_uses.get(k).is_some_and(|u| !u.is_empty())
         };
         let only = |allowed: &[u8]| {
             (0..count as u8).all(|k| allowed.contains(&k) || !dword(k).is_some_and(read))
@@ -2281,11 +2406,13 @@ impl<'a> Lower<'a> {
             8 => {
                 const HEIGHT: u32 = 16 << 16 | 14;
                 let v = dword(2)?;
-                let height = self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                    i.name() == "s_bfe_u32"
-                        && i.reads.iter().any(|r| r.1 == v)
-                        && matches!(&i.fields, Fields::Sop { src, .. }
-                            if matches!(src.get(1), Some(Operand::Literal(HEIGHT))))
+                let height = idx.inst_uses.get(v.0 as usize).is_some_and(|uses| {
+                    uses.iter().any(|&(bi, ii)| {
+                        let i = &self.x.p.blocks[bi as usize].insts[ii as usize];
+                        i.name() == "s_bfe_u32"
+                            && matches!(&i.fields, Fields::Sop { src, .. }
+                                if matches!(src.get(1), Some(Operand::Literal(HEIGHT))))
+                    })
                 });
                 (height && only(&[1, 2, 3])).then_some(true)
             }

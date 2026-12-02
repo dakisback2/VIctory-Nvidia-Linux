@@ -174,6 +174,7 @@ pub(super) fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<us
         && (PROTECTED.any(first, first + 1)
             || PLACEHOLDERS.any(first, first + 1)
             || VIEW_BLOCKS.any(first, first + 1)
+            || (demand_active() && DEMAND.any(first, first + 1))
             || crate::views::is_mapped_view(start, end.saturating_sub(start))
             || {
                 let g = guard_lock_timed(guard_shard(first));
@@ -262,8 +263,14 @@ pub(super) fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<us
             clean_w = g.clean.word(w) & stripe_mask;
             absent_w = g.absent.word(w) & stripe_mask;
         }
-        // The stripe's blocks that are neither clean nor known to be holes.
-        let written_w = stripe_mask & !(clean_w | absent_w);
+        // The stripe's blocks that are neither clean, known holes, nor armed
+        // `PAGE_NOACCESS` for lazy GPU demand readback (`DEMAND`).
+        let demand_w = if demand_active() {
+            DEMAND.word_load(w) & stripe_mask
+        } else {
+            0
+        };
+        let written_w = stripe_mask & !(clean_w | absent_w | demand_w);
         let mut pub_w = if light_on {
             (clean_w | (absent_w & g.held.word(w))) & !PUBLISHED.word_load(w)
         } else {
@@ -399,14 +406,20 @@ pub(super) fn protect_needed_in_shard(
     deferred_aliases: &mut Vec<(usize, Vec<usize>)>,
 ) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    // Build maximal contiguous runs from sorted `need`.
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    // Build maximal contiguous runs from sorted `need` (all blocks lie inside a
+    // single 64-block stripe, so at most 32 disjoint runs can exist).
+    let mut runs_buf = [(0usize, 0usize); 32];
+    let mut run_count = 0usize;
     for &b in need {
-        match runs.last_mut() {
-            Some(last) if last.1 == b => last.1 = b + 1,
-            _ => runs.push((b, b + 1)),
+        if run_count > 0 && runs_buf[run_count - 1].1 == b {
+            runs_buf[run_count - 1].1 = b + 1;
+        } else {
+            debug_assert!(run_count < runs_buf.len());
+            runs_buf[run_count] = (b, b + 1);
+            run_count += 1;
         }
     }
+    let runs = &runs_buf[..run_count];
     let mut i = 0;
     while i < runs.len() {
         // Only bridge runs whose blocks are already known view memory and whose
@@ -708,15 +721,20 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
     };
     // Partly-mapped placeholder stripes: split lock-free by `views::MAPPED_VIEWS`
-    // so mapped runs take 1 `VirtualProtect` each and holes never trigger a
-    // failing stripe-wide `VirtualProtect` + 63 per-block fallback syscalls.
+    // so mapped runs take 1 `VirtualProtect` each and known `PLACEHOLDERS` gaps
+    // are marked absent+held without `VirtualQuery` syscalls.
     if to - from > 1 {
         let (any_mapped, all_mapped) = crate::views::mapped_blocks_state(from, to);
         if any_mapped && !all_mapped {
+            let hold_holes = known_holes();
             let mut cur = from;
             for (r_from, r_to) in crate::views::mapped_runs_in_blocks(from, to) {
                 if cur < r_from {
-                    protect_fallback(g, cur, r_from);
+                    if hold_holes && PLACEHOLDERS.all(cur, r_from) {
+                        mark_absent(g, cur, r_from);
+                    } else {
+                        protect_fallback(g, cur, r_from);
+                    }
                 }
                 if set(r_from, r_to) {
                     note(g, r_from, r_to);
@@ -726,7 +744,11 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
                 cur = r_to;
             }
             if cur < to {
-                protect_fallback(g, cur, to);
+                if hold_holes && PLACEHOLDERS.all(cur, to) {
+                    mark_absent(g, cur, to);
+                } else {
+                    protect_fallback(g, cur, to);
+                }
             }
             return;
         }

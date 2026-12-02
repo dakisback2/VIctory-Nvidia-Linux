@@ -68,6 +68,11 @@ pub fn registry() -> &'static [HleModule] {
     &REGISTRY
 }
 
+/// Lock-free check for whether any HLE module overrides `name`.
+pub(crate) fn has_export(name: &str) -> bool {
+    BY_NAME.contains_key(name)
+}
+
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
     let candidates = BY_NAME.get(name)?;
     let modules = registry();

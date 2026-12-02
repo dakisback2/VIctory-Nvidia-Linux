@@ -1861,8 +1861,8 @@ fn execute_bcpack_batch(batch: &[Job]) -> Vec<Result<(), HRESULT>> {
                             len,
                             list,
                         } => {
+                            window.notify_written();
                             drop(window);
-                            super::xmem::pages_written(&pages, offset, len);
                             if list_unchanged(list, offset, len, &pages) {
                                 results[item.job_idx] = Some(Ok(()));
                             } else {
@@ -2096,7 +2096,7 @@ fn into_pages(
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
-        super::xmem::pages_written(pages, offset, len);
+        window.notify_written();
         return filled;
     }
     with_scratch(&DST_SCRATCH, len, |data| {

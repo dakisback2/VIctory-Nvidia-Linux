@@ -1415,12 +1415,79 @@ pub(super) fn compute_live_outside(
     other_skipped: &HashSet<usize>,
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
+    meets: &mut crate::structure::Meets,
 ) -> HashSet<Value> {
+    // 0. Forward-reachability cone from `loop_blocks` definitions along the exact
+    //    reverse of Step 2's backward edges (non-mask PHIs outside `loop_blocks`
+    //    and guarded old-dst overwrites outside `loop_blocks`). A backward path
+    //    from any seed to a value defined inside `loop_blocks` lies 100% inside
+    //    `relevant`, so restricting seeds & propagation to `relevant` yields the
+    //    exact same `obs` state on every `v ∈ relevant` while avoiding full-shader
+    //    scans and unrelated BDD queries.
+    let mut relevant: HashSet<Value> = HashSet::new();
+    let mut fwd_work: Vec<Value> = Vec::new();
+    let mut push_rel = |v: Value| {
+        if relevant.insert(v) {
+            fwd_work.push(v);
+        }
+    };
+    for &b in loop_blocks {
+        for phi in &ir.p.blocks[b].phis {
+            if !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                push_rel(phi.value);
+            }
+        }
+        for inst in &ir.p.blocks[b].insts {
+            for &(r, w) in &inst.writes {
+                if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
+                    push_rel(w);
+                }
+            }
+        }
+    }
+    while let Some(u) = fwd_work.pop() {
+        if let Some(puses) = ir.phi_uses.get(&u) {
+            for &(pb, pi) in puses {
+                if loop_blocks.contains(&pb) || ir.rpo[pb] == usize::MAX {
+                    continue;
+                }
+                let pv = ir.p.blocks[pb].phis[pi].value;
+                if st.masks.contains_key(&pv) || st.highs.contains_key(&pv) {
+                    continue;
+                }
+                if relevant.insert(pv) {
+                    fwd_work.push(pv);
+                }
+            }
+        }
+        if let Some(iuses) = ir.inst_uses.get(&u) {
+            for &site in iuses {
+                if loop_blocks.contains(&site.0) || ir.rpo[site.0] == usize::MAX {
+                    continue;
+                }
+                if st.guards[site.0][site.1].is_none() {
+                    continue;
+                }
+                let inst = ir.inst(site);
+                for &(wreg, wval) in &inst.writes {
+                    if inst.read(wreg) == Some(u)
+                        && !is_explicit_read(inst, wreg)
+                        && relevant.insert(wval)
+                    {
+                        fwd_work.push(wval);
+                    }
+                }
+            }
+        }
+    }
+
     let mut obs: HashMap<Value, ObsState> = HashMap::new();
     let mut work: Vec<Value> = Vec::new();
-    let mut meets = crate::structure::Meets::default();
 
     let mark = |obs: &mut HashMap<Value, ObsState>, work: &mut Vec<Value>, val: Value, cs: ClauseSet| {
+        if !relevant.contains(&val) {
+            return;
+        }
         match obs.get_mut(&val) {
             None => {
                 obs.insert(val, ObsState::single(cs));
@@ -1435,29 +1502,40 @@ pub(super) fn compute_live_outside(
     };
 
     // 1. Seed with genuine explicit data reads of reachable instructions outside
-    //    `loop_blocks` and `other_skipped`, PLUS entry inputs of other lifted queries!
+    //    `loop_blocks` and `other_skipped`, PLUS entry inputs of other lifted queries
+    //    (restricted to `relevant` values via `ir.inst_uses`).
     for &(sv, sb) in other_seeds {
-        if !loop_blocks.contains(&sb) && ir.rpo[sb] != usize::MAX {
+        if relevant.contains(&sv) && !loop_blocks.contains(&sb) && ir.rpo[sb] != usize::MAX {
             mark(&mut obs, &mut work, sv, ClauseSet::from_pair(st.reach[sb], Bool::TRUE));
         }
     }
-    for (b, block) in ir.p.blocks.iter().enumerate() {
-        if loop_blocks.contains(&b) || other_skipped.contains(&b) || ir.rpo[b] == usize::MAX {
+    for &val in &relevant {
+        let Some(uses) = ir.inst_uses.get(&val) else {
             continue;
-        }
-        let reach = st.reach[b];
-        for (i, inst) in block.insts.iter().enumerate() {
-            if other_dead_sites.contains(&(b, i)) {
-                continue;
-            }
-            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
-                && inst.writes.iter().all(|&(r, _)| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1))
+        };
+        for &(b, i) in uses {
+            if loop_blocks.contains(&b)
+                || other_skipped.contains(&b)
+                || ir.rpo[b] == usize::MAX
+                || other_dead_sites.contains(&(b, i))
             {
                 continue;
             }
+            let inst = &ir.p.blocks[b].insts[i];
+            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
+                && inst
+                    .writes
+                    .iter()
+                    .all(|&(r, _)| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1))
+            {
+                continue;
+            }
+            let reach = st.reach[b];
             let guard = st.guards[b][i].unwrap_or(Bool::TRUE);
-            let cs = ClauseSet::from_pair(reach, guard);
-            for &(reg, val) in &inst.reads {
+            for &(reg, rv) in &inst.reads {
+                if rv != val {
+                    continue;
+                }
                 if matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) || reg == Reg::Scc {
                     continue;
                 }
@@ -1465,7 +1543,7 @@ pub(super) fn compute_live_outside(
                     continue;
                 }
                 if is_explicit_read(inst, reg) {
-                    mark(&mut obs, &mut work, val, cs.clone());
+                    mark(&mut obs, &mut work, val, ClauseSet::from_pair(reach, guard));
                 }
             }
         }
@@ -1510,13 +1588,13 @@ pub(super) fn compute_live_outside(
                 let forward = ir.rpo[pred] < ir.rpo[pb];
                 match &v_obs {
                     ObsState::Any => {
-                        if edge_extra.is_empty() || st.bools.meet_seen(&edge_extra, &mut meets) {
+                        if edge_extra.is_empty() || st.bools.meet_seen(&edge_extra, meets) {
                             mark(&mut obs, &mut work, arg, ClauseSet(edge_extra));
                         }
                     }
                     ObsState::Disj(sets) => {
                         for cs in sets {
-                            if !cs.meets_with(st, &edge_extra, &mut meets) {
+                            if !cs.meets_with(st, &edge_extra, meets) {
                                 continue;
                             }
                             let prop = if forward {
@@ -1556,7 +1634,7 @@ pub(super) fn compute_live_outside(
                 }
                 ObsState::Disj(sets) => {
                     for cs in sets {
-                        if !cs.meets_with(st, &[(def_g, false)], &mut meets) {
+                        if !cs.meets_with(st, &[(def_g, false)], meets) {
                             continue;
                         }
                         let next_cs = cs.with_lit(def_g, false);
@@ -1585,6 +1663,7 @@ pub(super) fn classify_live_outs(
     other_seeds: &[(Value, usize)],
     tmax_phi: Option<Value>,
     tri: &TriHitInfo,
+    meets: &mut crate::structure::Meets,
 ) -> Result<
     (
         Vec<(Value, LiveOutKind, Option<Value>)>,
@@ -1602,6 +1681,7 @@ pub(super) fn classify_live_outs(
         other_skipped,
         other_dead_sites,
         other_seeds,
+        meets,
     );
 
     // Collect EVERY SSA value defined inside `loop_blocks` that is referenced

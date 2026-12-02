@@ -814,7 +814,17 @@ impl Layout {
         }
 
         if self.desc.swizzle == Swizzle::LINEAR {
-            self.walk_linear::<DETILE>(src, dst, m, first, depth, row_pitch, depth_pitch, bytes);
+            self.walk_linear::<DETILE>(
+                src,
+                dst,
+                m,
+                first,
+                depth,
+                row_pitch,
+                depth_pitch,
+                bytes,
+                max_threads,
+            );
             return Ok(());
         }
 
@@ -863,16 +873,29 @@ impl Layout {
                     );
                 }
                 if full_h < m.height {
-                    self.walk_rows_range_z::<DETILE>(
-                        src,
-                        dst,
-                        m,
-                        first,
-                        0..depth,
-                        row_pitch,
-                        depth_pitch,
-                        full_h..m.height,
-                    );
+                    if m.tail.is_none() {
+                        self.walk_thin_strip::<DETILE>(
+                            src,
+                            dst,
+                            m,
+                            first,
+                            0..depth,
+                            row_pitch,
+                            depth_pitch,
+                            full_h..m.height,
+                        );
+                    } else {
+                        self.walk_rows_range_z::<DETILE>(
+                            src,
+                            dst,
+                            m,
+                            first,
+                            0..depth,
+                            row_pitch,
+                            depth_pitch,
+                            full_h..m.height,
+                        );
+                    }
                 }
                 return Ok(());
             }
@@ -880,6 +903,21 @@ impl Layout {
             // (all small mip-tail levels: 1x1, 2x2, 4x2, 8x4, etc.).
             if m.width <= micro_w && m.height <= micro_h {
                 self.walk_thin_tiny::<DETILE>(src, dst, m, first, depth, row_pitch, depth_pitch);
+                return Ok(());
+            }
+            // Fast macro-block-repeated strip path for 1D textures (`Tex1d`) and wide-and-short
+            // Thin strips (`m.height < micro_h`, `m.width > micro_w`, `m.tail.is_none()`).
+            if m.tail.is_none() && m.height < micro_h {
+                self.walk_thin_strip::<DETILE>(
+                    src,
+                    dst,
+                    m,
+                    first,
+                    0..depth,
+                    row_pitch,
+                    depth_pitch,
+                    0..m.height,
+                );
                 return Ok(());
             }
         } else if self.micro_kind == 2 {
@@ -944,6 +982,12 @@ impl Layout {
                 }
                 return Ok(());
             }
+            // Fast zero-TLS-borrow path for tiny 3D Thick mips fitting inside one 256B micro-tile
+            // (all small 3D mip-tail levels: 1x1x1, 2x2x2, 4x4x4, etc.).
+            if m.width <= micro_w && m.height <= micro_h && depth <= micro_d {
+                self.walk_thick_tiny::<DETILE>(src, dst, m, first, depth, row_pitch, depth_pitch);
+                return Ok(());
+            }
         }
 
         // General zero-alloc fallback (wide-and-short partial strips or tiny 3D thick mips).
@@ -971,23 +1015,214 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
         bytes: usize,
+        max_threads: usize,
     ) {
         let tiled_pitch = (m.pitch as usize) << self.element_log2;
+        let height = m.height as usize;
+        let slice_size = self.slice_size as usize;
+        let mip_off = m.offset as usize;
         let contiguous = row_pitch == bytes && tiled_pitch == bytes;
-        for z in 0..depth {
-            let base = (u64::from(first + z) * self.slice_size + m.offset) as usize;
-            let linear_z = z as usize * depth_pitch;
-            if contiguous {
-                let len = bytes * m.height as usize;
-                copy_run::<DETILE>(src, dst, base, linear_z, len);
-            } else {
-                for y in 0..m.height as usize {
-                    let tiled_row = base + y * tiled_pitch;
-                    let linear_row = linear_z + y * row_pitch;
-                    copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
+        let total_active = bytes * height * depth as usize;
+
+        if max_threads > 1 && total_active >= (12 << 20) {
+            if depth >= 2 {
+                let workers = max_threads.min(depth as usize);
+                let slices_per = (depth as usize).div_ceil(workers);
+                if DETILE {
+                    std::thread::scope(|s| {
+                        let mut rest = dst;
+                        let mut z0 = 0usize;
+                        let d_total = depth as usize;
+                        while z0 < d_total {
+                            let z1 = (z0 + slices_per).min(d_total);
+                            let take = if z1 < d_total {
+                                ((z1 - z0) * depth_pitch).min(rest.len())
+                            } else {
+                                rest.len()
+                            };
+                            let (chunk, next) = rest.split_at_mut(take);
+                            rest = next;
+                            let mut run_slice = move || {
+                                copy_linear_slices::<true>(
+                                    src,
+                                    chunk,
+                                    first as usize + z0,
+                                    0,
+                                    z1 - z0,
+                                    height,
+                                    slice_size,
+                                    mip_off,
+                                    tiled_pitch,
+                                    row_pitch,
+                                    depth_pitch,
+                                    bytes,
+                                    contiguous,
+                                );
+                            };
+                            if z1 == d_total {
+                                run_slice();
+                            } else {
+                                s.spawn(run_slice);
+                            }
+                            z0 = z1;
+                        }
+                    });
+                } else {
+                    let base_tiled = first as usize * slice_size;
+                    let tiled_sub = &mut dst[base_tiled..];
+                    std::thread::scope(|s| {
+                        let mut rest = tiled_sub;
+                        let mut z0 = 0usize;
+                        let d_total = depth as usize;
+                        while z0 < d_total {
+                            let z1 = (z0 + slices_per).min(d_total);
+                            let take = if z1 < d_total {
+                                ((z1 - z0) * slice_size).min(rest.len())
+                            } else {
+                                rest.len()
+                            };
+                            let (chunk, next) = rest.split_at_mut(take);
+                            rest = next;
+                            let mut run_slice = move || {
+                                copy_linear_slices::<false>(
+                                    src,
+                                    chunk,
+                                    0,
+                                    z0,
+                                    z1 - z0,
+                                    height,
+                                    slice_size,
+                                    mip_off,
+                                    tiled_pitch,
+                                    row_pitch,
+                                    depth_pitch,
+                                    bytes,
+                                    contiguous,
+                                );
+                            };
+                            if z1 == d_total {
+                                run_slice();
+                            } else {
+                                s.spawn(run_slice);
+                            }
+                            z0 = z1;
+                        }
+                    });
                 }
+                return;
+            }
+            if height >= 2 {
+                let workers = max_threads.min(height);
+                let rows_per = height.div_ceil(workers);
+                let base = first as usize * slice_size + mip_off;
+                if DETILE {
+                    std::thread::scope(|s| {
+                        let mut rest = dst;
+                        let mut y0 = 0usize;
+                        while y0 < height {
+                            let y1 = (y0 + rows_per).min(height);
+                            let take = if y1 < height {
+                                ((y1 - y0) * row_pitch).min(rest.len())
+                            } else {
+                                rest.len()
+                            };
+                            let (chunk, next) = rest.split_at_mut(take);
+                            rest = next;
+                            let mut run_rows = move || {
+                                copy_linear_rows::<true>(
+                                    src,
+                                    chunk,
+                                    base + y0 * tiled_pitch,
+                                    0,
+                                    y1 - y0,
+                                    tiled_pitch,
+                                    row_pitch,
+                                    bytes,
+                                    contiguous,
+                                );
+                            };
+                            if y1 == height {
+                                run_rows();
+                            } else {
+                                s.spawn(run_rows);
+                            }
+                            y0 = y1;
+                        }
+                    });
+                } else {
+                    let tiled_mip = &mut dst[base..];
+                    std::thread::scope(|s| {
+                        let mut rest = tiled_mip;
+                        let mut y0 = 0usize;
+                        while y0 < height {
+                            let y1 = (y0 + rows_per).min(height);
+                            let take = if y1 < height {
+                                ((y1 - y0) * tiled_pitch).min(rest.len())
+                            } else {
+                                rest.len()
+                            };
+                            let (chunk, next) = rest.split_at_mut(take);
+                            rest = next;
+                            let mut run_rows = move || {
+                                copy_linear_rows::<false>(
+                                    src,
+                                    chunk,
+                                    0,
+                                    y0 * row_pitch,
+                                    y1 - y0,
+                                    tiled_pitch,
+                                    row_pitch,
+                                    bytes,
+                                    contiguous,
+                                );
+                            };
+                            if y1 == height {
+                                run_rows();
+                            } else {
+                                s.spawn(run_rows);
+                            }
+                            y0 = y1;
+                        }
+                    });
+                }
+                return;
             }
         }
+
+        // Single-threaded fast path (coalesces contiguous 3D linear volumes when possible).
+        if contiguous
+            && depth > 1
+            && slice_size == depth_pitch
+            && depth_pitch == bytes * height
+            && mip_off == 0
+        {
+            let base = first as usize * slice_size;
+            let len = depth as usize * depth_pitch;
+            // SAFETY: `walk` validated `src`/`dst` lengths and slice/depth bounds.
+            unsafe {
+                if DETILE {
+                    std::ptr::copy_nonoverlapping(src.as_ptr().add(base), dst.as_mut_ptr(), len);
+                } else {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(base), len);
+                }
+            }
+            return;
+        }
+        copy_linear_slices::<DETILE>(
+            src,
+            dst,
+            first as usize,
+            0,
+            depth as usize,
+            height,
+            slice_size,
+            mip_off,
+            tiled_pitch,
+            row_pitch,
+            depth_pitch,
+            bytes,
+            contiguous,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1706,32 +1941,57 @@ impl Layout {
 
         macro_rules! dispatch_kernel {
             ($k:expr) => {
-                for by in by_start..by_end {
-                    let y0 = by << bh_sh;
-                    let my_end = ((y_end - y0).min(bh) >> micro_h_sh) as usize;
-                    for bx in 0..bx_end {
-                        let x0 = bx << bw_sh;
-                        let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
-                        let macro_base = base + ((by as usize * blocks_x + bx as usize) << align_sh);
+                if DETILE {
+                    for by in by_start..by_end {
+                        let y0 = by << bh_sh;
+                        let my_end = ((y_end - y0).min(bh) >> micro_h_sh) as usize;
+                        let row_macro_base = base + ((by as usize * blocks_x) << align_sh);
                         for my in 0..my_end {
                             let y = y0 + ((my as u32) << micro_h_sh);
                             // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
                             let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
-                            let lin_base = lin_z
-                                + (y - lin_y_origin) as usize * row_pitch
-                                + ((x0 as usize) << elem_sh);
-                            for mx in 0..mx_end {
-                                // SAFETY: `mx < max_mx <= 32`, and all tile/linear offsets are in-bounds.
-                                unsafe {
-                                    let t_off = macro_base + row_off + *col_offs.get_unchecked(mx);
-                                    let l_off = lin_base + mx * micro_row_bytes;
-                                    if DETILE {
+                            let lin_row_base = lin_z + (y - lin_y_origin) as usize * row_pitch;
+                            for bx in 0..bx_end {
+                                let x0 = bx << bw_sh;
+                                let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
+                                let macro_row_off =
+                                    row_macro_base + ((bx as usize) << align_sh) + row_off;
+                                let lin_base = lin_row_base + ((x0 as usize) << elem_sh);
+                                for mx in 0..mx_end {
+                                    // SAFETY: `mx < max_mx <= 16`, and all tile/linear offsets are in-bounds.
+                                    unsafe {
+                                        let t_off = macro_row_off + *col_offs.get_unchecked(mx);
+                                        let l_off = lin_base + mx * micro_row_bytes;
                                         detile_micro_avx2_const::<$k>(
                                             src.as_ptr().add(t_off),
                                             dst.as_mut_ptr().add(l_off),
                                             row_pitch,
                                         );
-                                    } else {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for by in by_start..by_end {
+                        let y0 = by << bh_sh;
+                        let my_end = ((y_end - y0).min(bh) >> micro_h_sh) as usize;
+                        for bx in 0..bx_end {
+                            let x0 = bx << bw_sh;
+                            let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
+                            let macro_base = base + ((by as usize * blocks_x + bx as usize) << align_sh);
+                            for my in 0..my_end {
+                                let y = y0 + ((my as u32) << micro_h_sh);
+                                // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
+                                let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
+                                let lin_base = lin_z
+                                    + (y - lin_y_origin) as usize * row_pitch
+                                    + ((x0 as usize) << elem_sh);
+                                for mx in 0..mx_end {
+                                    // SAFETY: `mx < max_mx <= 16`, and all tile/linear offsets are in-bounds.
+                                    unsafe {
+                                        let t_off = macro_base + row_off + *col_offs.get_unchecked(mx);
+                                        let l_off = lin_base + mx * micro_row_bytes;
                                         tile_micro_avx2_const::<$k>(
                                             src.as_ptr().add(l_off),
                                             dst.as_mut_ptr().add(t_off),
@@ -1945,6 +2205,197 @@ impl Layout {
         }
     }
 
+    /// Fast zero-TLS macro-block-repeated copy for 1D textures (`Tex1d`) and
+    /// partial bottom strips (`y_range`, `m.tail.is_none()`, Thin S/D modes).
+    /// Computes the intra-block x-run list once on the stack (<= 64 runs) instead
+    /// of scanning all `m.width` elements into a thread-local `Vec`.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_thin_strip<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        z_range: std::ops::Range<u32>,
+        row_pitch: usize,
+        depth_pitch: usize,
+        y_range: std::ops::Range<u32>,
+    ) {
+        let n = self.desc.element_bytes as usize;
+        let bw = self.block[0];
+        let bw_sh = self.block_shift[0];
+        let bh_sh = self.block_shift[1];
+        let bh_mask = self.block_mask[1];
+        let align_sh = self.align_log2;
+        let elem_sh = self.element_log2;
+        let blocks_x = (m.pitch >> bw_sh) as usize;
+        let pat_x = self.pattern[0].as_slice();
+        let pat_y = self.pattern[1].as_slice();
+        let full_bx = (m.width >> bw_sh) as usize;
+        let rem_w = (m.width & self.block_mask[0]) as usize;
+
+        // Helper building contiguous `(tiled_x_off, linear_x_off, len)` runs for `0..count`.
+        let build_runs = |count: usize, out: &mut [(usize, usize, usize); 64]| -> usize {
+            if count == 0 {
+                return 0;
+            }
+            let mut n_runs = 0usize;
+            let mut first_lin = 0usize;
+            let mut first_tiled = pat_x[0] as usize;
+            for (x, &px) in pat_x.iter().enumerate().take(count).skip(1) {
+                let offset = px as usize;
+                let at = x * n;
+                if offset != first_tiled + (at - first_lin) {
+                    out[n_runs] = (first_tiled, first_lin, at - first_lin);
+                    n_runs += 1;
+                    first_tiled = offset;
+                    first_lin = at;
+                }
+            }
+            out[n_runs] = (first_tiled, first_lin, count * n - first_lin);
+            n_runs + 1
+        };
+
+        let mut full_runs_buf = [(0usize, 0usize, 0usize); 64];
+        let full_count = if full_bx > 0 {
+            build_runs(bw as usize, &mut full_runs_buf)
+        } else {
+            0
+        };
+        let full_runs = &full_runs_buf[..full_count];
+        let uniform_len = full_runs
+            .first()
+            .map(|r| r.2)
+            .filter(|&sz| full_runs.iter().all(|r| r.2 == sz));
+
+        let mut tail_runs_buf = [(0usize, 0usize, 0usize); 64];
+        let tail_count = build_runs(rem_w, &mut tail_runs_buf);
+        let tail_runs = &tail_runs_buf[..tail_count];
+
+        let block_lin_bytes = (bw as usize) << elem_sh;
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+
+        for z in z_range {
+            let base = (u64::from(first + z) * self.slice_size + m.offset) as usize;
+            let lin_z = z as usize * depth_pitch;
+            for y in y_range.clone() {
+                let by = (y >> bh_sh) as usize;
+                let row_macro_base = base + ((by * blocks_x) << align_sh) + pat_y[(y & bh_mask) as usize] as usize;
+                let lin_row = lin_z + y as usize * row_pitch;
+                if full_bx > 0 {
+                    match uniform_len {
+                        Some(8) => {
+                            for bx in 0..full_bx {
+                                let t_base = row_macro_base + (bx << align_sh);
+                                let l_base = lin_row + bx * block_lin_bytes;
+                                // SAFETY: `walk` validated tiled and linear bounds for every element.
+                                unsafe { copy_runs_fixed_unchecked::<8, DETILE>(src_ptr, dst_ptr, full_runs, t_base, l_base) };
+                            }
+                        }
+                        Some(16) => {
+                            for bx in 0..full_bx {
+                                let t_base = row_macro_base + (bx << align_sh);
+                                let l_base = lin_row + bx * block_lin_bytes;
+                                // SAFETY: `walk` validated tiled and linear bounds for every element.
+                                unsafe { copy_runs_fixed_unchecked::<16, DETILE>(src_ptr, dst_ptr, full_runs, t_base, l_base) };
+                            }
+                        }
+                        Some(32) => {
+                            for bx in 0..full_bx {
+                                let t_base = row_macro_base + (bx << align_sh);
+                                let l_base = lin_row + bx * block_lin_bytes;
+                                // SAFETY: `walk` validated tiled and linear bounds for every element.
+                                unsafe { copy_runs_fixed_unchecked::<32, DETILE>(src_ptr, dst_ptr, full_runs, t_base, l_base) };
+                            }
+                        }
+                        _ => {
+                            for bx in 0..full_bx {
+                                let t_base = row_macro_base + (bx << align_sh);
+                                let l_base = lin_row + bx * block_lin_bytes;
+                                // SAFETY: `walk` validated tiled and linear bounds for every element.
+                                unsafe { copy_runs_var_unchecked::<DETILE>(src_ptr, dst_ptr, full_runs, t_base, l_base) };
+                            }
+                        }
+                    }
+                }
+                if !tail_runs.is_empty() {
+                    let t_base = row_macro_base + (full_bx << align_sh);
+                    let l_base = lin_row + full_bx * block_lin_bytes;
+                    // SAFETY: `walk` validated tiled and linear bounds for every element.
+                    unsafe { copy_runs_var_unchecked::<DETILE>(src_ptr, dst_ptr, tail_runs, t_base, l_base) };
+                }
+            }
+        }
+    }
+
+    /// Fast zero-TLS-borrow copy for tiny 3D Thick mips fitting inside one 256B micro-tile
+    /// (`m.width <= micro_w && m.height <= micro_h && depth <= micro_d`, e.g. 1x1x1..4x4x4).
+    #[allow(clippy::too_many_arguments)]
+    fn walk_thick_tiny<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        first: u32,
+        depth: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) {
+        let n = self.desc.element_bytes as usize;
+        let (tx, ty) = m.tail.map_or((0usize, 0usize), |t| (t.x as usize, t.y as usize));
+        let pat_x = self.pattern[0].as_slice();
+        let pat_y = self.pattern[1].as_slice();
+        let pat_z = self.pattern[2].as_slice();
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        if m.width == 1 && m.height == 1 && depth == 1 {
+            let (s, inner) = self.split(first);
+            let t_off = (u64::from(s) * self.slice_size + m.offset) as usize
+                + (pat_y[ty] | pat_z[inner as usize]) as usize
+                + pat_x[tx] as usize;
+            // SAFETY: `walk` validated tiled and linear buffer lengths for this mip.
+            unsafe {
+                if DETILE {
+                    std::ptr::copy_nonoverlapping(src_ptr.add(t_off), dst_ptr, n);
+                } else {
+                    std::ptr::copy_nonoverlapping(src_ptr, dst_ptr.add(t_off), n);
+                }
+            }
+            return;
+        }
+        // Thick micro-tile width is at most 8 elements, so at most 8 runs on the stack.
+        let mut runs = [(0usize, 0usize, 0usize); 8];
+        let mut count = 0usize;
+        let mut first_lin = 0usize;
+        let mut first_tiled = pat_x[tx] as usize;
+        for x in 1..m.width as usize {
+            let offset = pat_x[tx + x] as usize;
+            let at = x * n;
+            if offset != first_tiled + (at - first_lin) {
+                runs[count] = (first_tiled, first_lin, at - first_lin);
+                count += 1;
+                first_tiled = offset;
+                first_lin = at;
+            }
+        }
+        runs[count] = (first_tiled, first_lin, m.width as usize * n - first_lin);
+        count += 1;
+        let active_runs = &runs[..count];
+        for z in 0..depth {
+            let (s, inner) = self.split(first + z);
+            let base = (u64::from(s) * self.slice_size + m.offset) as usize;
+            let z_bits = pat_z[inner as usize];
+            let lin_z = z as usize * depth_pitch;
+            for y in 0..m.height as usize {
+                let t_row = base + (pat_y[ty + y] | z_bits) as usize;
+                let l_row = lin_z + y * row_pitch;
+                // SAFETY: `walk` validated tiled and linear buffer lengths for this mip.
+                unsafe { copy_runs_var_unchecked::<DETILE>(src_ptr, dst_ptr, active_runs, t_row, l_row) };
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn detile_thick_parallel(
         &self,
@@ -2061,24 +2512,47 @@ impl Layout {
         tiled_bz_origin: u32,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime check confirmed AVX2 support.
-            unsafe {
-                self.walk_thick_micro_band_avx2::<DETILE>(
-                    src,
-                    dst,
-                    m,
-                    row_pitch,
-                    depth_pitch,
-                    full_w,
-                    full_h,
-                    z_start,
-                    z_end,
-                    lin_z_origin,
-                    tiled_bz_origin,
-                );
+        {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                // SAFETY: runtime check confirmed AVX-512F + AVX2 support.
+                unsafe {
+                    self.walk_thick_micro_band_avx512::<DETILE>(
+                        src,
+                        dst,
+                        m,
+                        row_pitch,
+                        depth_pitch,
+                        full_w,
+                        full_h,
+                        z_start,
+                        z_end,
+                        lin_z_origin,
+                        tiled_bz_origin,
+                    );
+                }
+                return;
             }
-            return;
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime check confirmed AVX2 support.
+                unsafe {
+                    self.walk_thick_micro_band_avx2::<DETILE>(
+                        src,
+                        dst,
+                        m,
+                        row_pitch,
+                        depth_pitch,
+                        full_w,
+                        full_h,
+                        z_start,
+                        z_end,
+                        lin_z_origin,
+                        tiled_bz_origin,
+                    );
+                }
+                return;
+            }
         }
         self.walk_thick_micro_band_scalar::<DETILE>(
             src,
@@ -2093,6 +2567,221 @@ impl Layout {
             lin_z_origin,
             tiled_bz_origin,
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn walk_thick_micro_band_avx512<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        row_pitch: usize,
+        depth_pitch: usize,
+        full_w: u32,
+        full_h: u32,
+        z_start: u32,
+        z_end: u32,
+        lin_z_origin: u32,
+        tiled_bz_origin: u32,
+    ) {
+        let bw = self.block[0];
+        let bh = self.block[1];
+        let bd = self.block[2];
+        let bw_sh = self.block_shift[0];
+        let bh_sh = self.block_shift[1];
+        let bd_sh = self.block_shift[2];
+        let align_sh = self.align_log2;
+        let elem_sh = self.element_log2;
+        let [micro_w, micro_h, micro_d] = BLOCK_256_3D[elem_sh as usize];
+        let micro_w_sh = micro_w.trailing_zeros();
+        let micro_h_sh = micro_h.trailing_zeros();
+        let micro_d_sh = micro_d.trailing_zeros();
+        let micro_row_bytes = (micro_w as usize) << elem_sh;
+        let pat_x = self.pattern[0].as_slice();
+        let pat_y = self.pattern[1].as_slice();
+        let pat_z = self.pattern[2].as_slice();
+        let kernel_id = thick_kernel_id(elem_sh);
+        let slice_size = self.slice_size as usize;
+        let mip_off = m.offset as usize;
+        let bz_start = z_start >> bd_sh;
+        let bz_end = (z_end + bd - 1) >> bd_sh;
+
+        if let Some(tail) = m.tail {
+            let tx = tail.x as usize;
+            let ty = tail.y as usize;
+            let mx_end = (full_w >> micro_w_sh) as usize;
+            let my_end = (full_h >> micro_h_sh) as usize;
+            let mut col_offs = [0usize; 16];
+            debug_assert!(mx_end <= 16);
+            for (mx, slot) in col_offs.iter_mut().enumerate().take(mx_end) {
+                *slot = pat_x[tx + (mx << micro_w_sh)] as usize;
+            }
+            macro_rules! dispatch_thick_tail512 {
+                ($k:expr) => {
+                    for bz in bz_start..bz_end {
+                        let z0 = bz << bd_sh;
+                        let mz_end = ((z_end - z0).min(bd) >> micro_d_sh) as usize;
+                        let slab_base = (bz - tiled_bz_origin) as usize * slice_size + mip_off;
+                        for mz in 0..mz_end {
+                            let z = z0 + ((mz as u32) << micro_d_sh);
+                            // SAFETY: `(mz << micro_d_sh) < bd == pat_z.len()`.
+                            let z_off = unsafe { *pat_z.get_unchecked(mz << micro_d_sh) } as usize;
+                            let lin_z = (z - lin_z_origin) as usize * depth_pitch;
+                            for my in 0..my_end {
+                                let y = my << micro_h_sh;
+                                let row_off = pat_y[ty + y] as usize;
+                                let lin_base = lin_z + y * row_pitch;
+                                for mx in 0..mx_end {
+                                    // SAFETY: `walk` validated tiled and linear buffer bounds.
+                                    unsafe {
+                                        let t_off =
+                                            slab_base + z_off + row_off + *col_offs.get_unchecked(mx);
+                                        let l_off = lin_base + mx * micro_row_bytes;
+                                        if DETILE {
+                                            detile_thick_micro_avx512_const::<$k>(
+                                                src.as_ptr().add(t_off),
+                                                dst.as_mut_ptr().add(l_off),
+                                                row_pitch,
+                                                depth_pitch,
+                                            );
+                                        } else {
+                                            tile_thick_micro_avx512_const::<$k>(
+                                                src.as_ptr().add(l_off),
+                                                dst.as_mut_ptr().add(t_off),
+                                                row_pitch,
+                                                depth_pitch,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+            match kernel_id {
+                0 => dispatch_thick_tail512!(0),
+                1 => dispatch_thick_tail512!(1),
+                _ => dispatch_thick_tail512!(2),
+            }
+            return;
+        }
+
+        let blocks_x = (m.pitch >> bw_sh) as usize;
+        let by_end = (full_h + bh - 1) >> bh_sh;
+        let bx_end = (full_w + bw - 1) >> bw_sh;
+        let mut col_offs = [0usize; 16];
+        let max_mx = (bw >> micro_w_sh) as usize;
+        debug_assert!(max_mx <= 16);
+        for (mx, slot) in col_offs.iter_mut().enumerate().take(max_mx) {
+            *slot = pat_x[mx << micro_w_sh] as usize;
+        }
+
+        macro_rules! dispatch_thick512 {
+            ($k:expr) => {
+                if DETILE {
+                    // For detile, sweep `mz`/`my` outside `bx` so linear output streams
+                    // strictly sequentially along `x` across just `micro_d x micro_h` active
+                    // rows instead of thrashing across `bd` depth slices per macro-tile.
+                    for bz in bz_start..bz_end {
+                        let z0 = bz << bd_sh;
+                        let mz_end = ((z_end - z0).min(bd) >> micro_d_sh) as usize;
+                        let slab_base = (bz - tiled_bz_origin) as usize * slice_size + mip_off;
+                        for mz in 0..mz_end {
+                            let z = z0 + ((mz as u32) << micro_d_sh);
+                            // SAFETY: `(mz << micro_d_sh) < bd == pat_z.len()`.
+                            let z_off = unsafe { *pat_z.get_unchecked(mz << micro_d_sh) } as usize;
+                            let lin_z = (z - lin_z_origin) as usize * depth_pitch;
+                            for by in 0..by_end {
+                                let y0 = by << bh_sh;
+                                let my_end = ((full_h - y0).min(bh) >> micro_h_sh) as usize;
+                                let row_macro_base =
+                                    slab_base + ((by as usize * blocks_x) << align_sh) + z_off;
+                                for my in 0..my_end {
+                                    let y = y0 + ((my as u32) << micro_h_sh);
+                                    // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
+                                    let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
+                                    let lin_row_base = lin_z + y as usize * row_pitch;
+                                    let macro_row_z = row_macro_base + row_off;
+                                    for bx in 0..bx_end {
+                                        let x0 = bx << bw_sh;
+                                        let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
+                                        let t_base = macro_row_z + ((bx as usize) << align_sh);
+                                        let l_base = lin_row_base + ((x0 as usize) << elem_sh);
+                                        for mx in 0..mx_end {
+                                            // SAFETY: `mx < max_mx <= 16` and caller validated all bounds.
+                                            unsafe {
+                                                let t_off = t_base + *col_offs.get_unchecked(mx);
+                                                let l_off = l_base + mx * micro_row_bytes;
+                                                detile_thick_micro_avx512_const::<$k>(
+                                                    src.as_ptr().add(t_off),
+                                                    dst.as_mut_ptr().add(l_off),
+                                                    row_pitch,
+                                                    depth_pitch,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for bz in bz_start..bz_end {
+                        let z0 = bz << bd_sh;
+                        let mz_end = ((z_end - z0).min(bd) >> micro_d_sh) as usize;
+                        let slab_base = (bz - tiled_bz_origin) as usize * slice_size + mip_off;
+                        for by in 0..by_end {
+                            let y0 = by << bh_sh;
+                            let my_end = ((full_h - y0).min(bh) >> micro_h_sh) as usize;
+                            for bx in 0..bx_end {
+                                let x0 = bx << bw_sh;
+                                let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
+                                let macro_base =
+                                    slab_base + ((by as usize * blocks_x + bx as usize) << align_sh);
+                                for mz in 0..mz_end {
+                                    let z = z0 + ((mz as u32) << micro_d_sh);
+                                    // SAFETY: `(mz << micro_d_sh) < bd == pat_z.len()`.
+                                    let z_off = unsafe { *pat_z.get_unchecked(mz << micro_d_sh) } as usize;
+                                    let lin_z = (z - lin_z_origin) as usize * depth_pitch
+                                        + ((x0 as usize) << elem_sh);
+                                    for my in 0..my_end {
+                                        let y = y0 + ((my as u32) << micro_h_sh);
+                                        // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
+                                        let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
+                                        let lin_base = lin_z + y as usize * row_pitch;
+                                        for mx in 0..mx_end {
+                                            // SAFETY: `mx < max_mx <= 16` and caller validated all bounds.
+                                            unsafe {
+                                                let t_off = macro_base
+                                                    + z_off
+                                                    + row_off
+                                                    + *col_offs.get_unchecked(mx);
+                                                let l_off = lin_base + mx * micro_row_bytes;
+                                                tile_thick_micro_avx512_const::<$k>(
+                                                    src.as_ptr().add(l_off),
+                                                    dst.as_mut_ptr().add(t_off),
+                                                    row_pitch,
+                                                    depth_pitch,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+        }
+
+        match kernel_id {
+            0 => dispatch_thick512!(0),
+            1 => dispatch_thick512!(1),
+            _ => dispatch_thick512!(2),
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2207,45 +2896,82 @@ impl Layout {
 
         macro_rules! dispatch_thick {
             ($k:expr) => {
-                for bz in bz_start..bz_end {
-                    let z0 = bz << bd_sh;
-                    let mz_end = ((z_end - z0).min(bd) >> micro_d_sh) as usize;
-                    let slab_base = (bz - tiled_bz_origin) as usize * slice_size + mip_off;
-                    for by in 0..by_end {
-                        let y0 = by << bh_sh;
-                        let my_end = ((full_h - y0).min(bh) >> micro_h_sh) as usize;
-                        for bx in 0..bx_end {
-                            let x0 = bx << bw_sh;
-                            let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
-                            let macro_base =
-                                slab_base + ((by as usize * blocks_x + bx as usize) << align_sh);
-                            for mz in 0..mz_end {
-                                let z = z0 + ((mz as u32) << micro_d_sh);
-                                // SAFETY: `(mz << micro_d_sh) < bd == pat_z.len()`.
-                                let z_off = unsafe { *pat_z.get_unchecked(mz << micro_d_sh) } as usize;
-                                let lin_z = (z - lin_z_origin) as usize * depth_pitch
-                                    + ((x0 as usize) << elem_sh);
+                if DETILE {
+                    for bz in bz_start..bz_end {
+                        let z0 = bz << bd_sh;
+                        let mz_end = ((z_end - z0).min(bd) >> micro_d_sh) as usize;
+                        let slab_base = (bz - tiled_bz_origin) as usize * slice_size + mip_off;
+                        for mz in 0..mz_end {
+                            let z = z0 + ((mz as u32) << micro_d_sh);
+                            // SAFETY: `(mz << micro_d_sh) < bd == pat_z.len()`.
+                            let z_off = unsafe { *pat_z.get_unchecked(mz << micro_d_sh) } as usize;
+                            let lin_z = (z - lin_z_origin) as usize * depth_pitch;
+                            for by in 0..by_end {
+                                let y0 = by << bh_sh;
+                                let my_end = ((full_h - y0).min(bh) >> micro_h_sh) as usize;
+                                let row_macro_base =
+                                    slab_base + ((by as usize * blocks_x) << align_sh) + z_off;
                                 for my in 0..my_end {
                                     let y = y0 + ((my as u32) << micro_h_sh);
                                     // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
                                     let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
-                                    let lin_base = lin_z + y as usize * row_pitch;
-                                    for mx in 0..mx_end {
-                                        // SAFETY: `mx < max_mx <= 16` and caller validated all bounds.
-                                        unsafe {
-                                            let t_off = macro_base
-                                                + z_off
-                                                + row_off
-                                                + *col_offs.get_unchecked(mx);
-                                            let l_off = lin_base + mx * micro_row_bytes;
-                                            if DETILE {
+                                    let lin_row_base = lin_z + y as usize * row_pitch;
+                                    let macro_row_z = row_macro_base + row_off;
+                                    for bx in 0..bx_end {
+                                        let x0 = bx << bw_sh;
+                                        let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
+                                        let t_base = macro_row_z + ((bx as usize) << align_sh);
+                                        let l_base = lin_row_base + ((x0 as usize) << elem_sh);
+                                        for mx in 0..mx_end {
+                                            // SAFETY: `mx < max_mx <= 16` and caller validated all bounds.
+                                            unsafe {
+                                                let t_off = t_base + *col_offs.get_unchecked(mx);
+                                                let l_off = l_base + mx * micro_row_bytes;
                                                 detile_thick_micro_avx2_const::<$k>(
                                                     src.as_ptr().add(t_off),
                                                     dst.as_mut_ptr().add(l_off),
                                                     row_pitch,
                                                     depth_pitch,
                                                 );
-                                            } else {
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for bz in bz_start..bz_end {
+                        let z0 = bz << bd_sh;
+                        let mz_end = ((z_end - z0).min(bd) >> micro_d_sh) as usize;
+                        let slab_base = (bz - tiled_bz_origin) as usize * slice_size + mip_off;
+                        for by in 0..by_end {
+                            let y0 = by << bh_sh;
+                            let my_end = ((full_h - y0).min(bh) >> micro_h_sh) as usize;
+                            for bx in 0..bx_end {
+                                let x0 = bx << bw_sh;
+                                let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
+                                let macro_base =
+                                    slab_base + ((by as usize * blocks_x + bx as usize) << align_sh);
+                                for mz in 0..mz_end {
+                                    let z = z0 + ((mz as u32) << micro_d_sh);
+                                    // SAFETY: `(mz << micro_d_sh) < bd == pat_z.len()`.
+                                    let z_off = unsafe { *pat_z.get_unchecked(mz << micro_d_sh) } as usize;
+                                    let lin_z = (z - lin_z_origin) as usize * depth_pitch
+                                        + ((x0 as usize) << elem_sh);
+                                    for my in 0..my_end {
+                                        let y = y0 + ((my as u32) << micro_h_sh);
+                                        // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
+                                        let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
+                                        let lin_base = lin_z + y as usize * row_pitch;
+                                        for mx in 0..mx_end {
+                                            // SAFETY: `mx < max_mx <= 16` and caller validated all bounds.
+                                            unsafe {
+                                                let t_off = macro_base
+                                                    + z_off
+                                                    + row_off
+                                                    + *col_offs.get_unchecked(mx);
+                                                let l_off = lin_base + mx * micro_row_bytes;
                                                 tile_thick_micro_avx2_const::<$k>(
                                                     src.as_ptr().add(l_off),
                                                     dst.as_mut_ptr().add(t_off),
@@ -2452,13 +3178,16 @@ impl Layout {
         );
         count += 1;
         let active_runs = &runs[..count];
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
         for z in z_range {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
             for y in 0..full_h {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                 let tiled_row = (base + self.row(m, y, inner)) as usize;
-                copy_runs::<0, DETILE>(src, dst, active_runs, tiled_row, linear_row);
+                // SAFETY: `walk` validated tiled and linear buffer lengths for this mip.
+                unsafe { copy_runs_var_unchecked::<DETILE>(src_ptr, dst_ptr, active_runs, tiled_row, linear_row) };
             }
         }
     }
@@ -2479,6 +3208,37 @@ impl Layout {
     ) {
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        if m.width <= 16 {
+            let mut runs = [(0usize, 0usize, 0usize); 16];
+            let mut count = 0usize;
+            let mut first_linear = 0;
+            let mut first_tiled = self.column(m, 0) as usize;
+            for x in 1..m.width {
+                let offset = self.column(m, x) as usize;
+                let at = x as usize * n;
+                if offset != first_tiled + (at - first_linear) {
+                    runs[count] = (first_tiled, first_linear, at - first_linear);
+                    count += 1;
+                    first_tiled = offset;
+                    first_linear = at;
+                }
+            }
+            runs[count] = (first_tiled, first_linear, bytes - first_linear);
+            let active = &runs[..count + 1];
+            for z in z_range {
+                let (s, inner) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in y_range.clone() {
+                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let tiled_row = (base + self.row(m, y, inner)) as usize;
+                    // SAFETY: `walk` validated tiled and linear buffer lengths for this mip.
+                    unsafe { copy_runs_var_unchecked::<DETILE>(src_ptr, dst_ptr, active, tiled_row, linear_row) };
+                }
+            }
+            return;
+        }
         RUN_SCRATCH.with(|cell| {
             let mut runs = cell.borrow_mut();
             runs.clear();
@@ -2496,29 +3256,34 @@ impl Layout {
             runs.push((first_tiled, first_linear, bytes - first_linear));
 
             let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-            let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-                body.iter()
-                    .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-            });
+            let chunk_size = body
+                .first()
+                .map(|run| run.2)
+                .filter(|&size| body.iter().all(|&(_, _, len)| len == size));
             for z in z_range {
                 let (s, inner) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
                 for y in y_range.clone() {
                     let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                    // SAFETY: `walk` validated tiled and linear buffer lengths for this mip.
+                    unsafe {
+                        match chunk_size {
+                            Some(8) => copy_runs_fixed_unchecked::<8, DETILE>(
+                                src_ptr, dst_ptr, body, tiled_row, linear_row,
+                            ),
+                            Some(16) => copy_runs_fixed_unchecked::<16, DETILE>(
+                                src_ptr, dst_ptr, body, tiled_row, linear_row,
+                            ),
+                            Some(32) => copy_runs_fixed_unchecked::<32, DETILE>(
+                                src_ptr, dst_ptr, body, tiled_row, linear_row,
+                            ),
+                            _ => copy_runs_var_unchecked::<DETILE>(
+                                src_ptr, dst_ptr, body, tiled_row, linear_row,
+                            ),
                         }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        copy_runs_var_unchecked::<DETILE>(src_ptr, dst_ptr, last, tiled_row, linear_row);
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                 }
             }
         });
@@ -2566,8 +3331,9 @@ const fn thick_kernel_id(elem_log2: u8) -> u8 {
 }
 
 /// AVX-512F 256-byte micro-tile detilers: full 64-byte ZMM row stores for
-/// 64B-wide BC1/BC3/BC4/BC5/BC6H/BC7 tiles (`K = 0, 1, 2`), delegating
-/// narrower 32B/16B tiles (`K = 3..=6`) to AVX2.
+/// 64B-wide BC1/BC3/BC4/BC5/BC6H/BC7 tiles (`K = 0, 1, 2`) and 512-bit ZMM
+/// loads for 32B-wide RGBA8/R16/RG8 tiles (`K = 3, 4`), delegating 16B-wide
+/// R8 tiles (`K = 5, 6`) to AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2")]
 #[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
@@ -2616,6 +3382,48 @@ unsafe fn detile_micro_avx512_const<const K: u8>(t: *const u8, l: *mut u8, pitch
                 let v3 = _mm512_loadu_si512(t.add(192).cast());
                 _mm512_storeu_si512(l.add(2 * pitch).cast(), _mm512_shuffle_i64x2::<0x88>(v2, v3));
                 _mm512_storeu_si512(l.add(3 * pitch).cast(), _mm512_shuffle_i64x2::<0xDD>(v2, v3));
+            }
+            // D4: 8 rows x 32B (RGBA8 Display) — 4 ZMM loads per 256B micro-tile.
+            3 => {
+                for &(t_base, row) in &[(0usize, 0usize), (128, 4)] {
+                    let v0 = _mm512_loadu_si512(t.add(t_base).cast());
+                    let v1 = _mm512_loadu_si512(t.add(t_base + 64).cast());
+                    let a = _mm512_shuffle_i64x2::<0x88>(v0, v1);
+                    let b = _mm512_shuffle_i64x2::<0xDD>(v0, v1);
+                    let p0 = _mm512_shuffle_i64x2::<0xD8>(a, a);
+                    let p1 = _mm512_shuffle_i64x2::<0xD8>(b, b);
+                    _mm256_storeu_si256(l.add(row * pitch).cast(), _mm512_castsi512_si256(p0));
+                    _mm256_storeu_si256(l.add((row + 1) * pitch).cast(), _mm512_castsi512_si256(p1));
+                    _mm256_storeu_si256(
+                        l.add((row + 2) * pitch).cast(),
+                        _mm512_extracti64x4_epi64::<1>(p0),
+                    );
+                    _mm256_storeu_si256(
+                        l.add((row + 3) * pitch).cast(),
+                        _mm512_extracti64x4_epi64::<1>(p1),
+                    );
+                }
+            }
+            // S4_SD2: 8 rows x 32B (RGBA8 Standard, R16/RG8 Standard & Display).
+            4 => {
+                for &(t_base, row) in &[(0usize, 0usize), (64, 4)] {
+                    let v0 = _mm512_loadu_si512(t.add(t_base).cast());
+                    let v1 = _mm512_loadu_si512(t.add(t_base + 128).cast());
+                    let a = _mm512_shuffle_i64x2::<0x88>(v0, v1);
+                    let b = _mm512_shuffle_i64x2::<0xDD>(v0, v1);
+                    let p0 = _mm512_shuffle_i64x2::<0xD8>(a, a);
+                    let p1 = _mm512_shuffle_i64x2::<0xD8>(b, b);
+                    _mm256_storeu_si256(l.add(row * pitch).cast(), _mm512_castsi512_si256(p0));
+                    _mm256_storeu_si256(l.add((row + 1) * pitch).cast(), _mm512_castsi512_si256(p1));
+                    _mm256_storeu_si256(
+                        l.add((row + 2) * pitch).cast(),
+                        _mm512_extracti64x4_epi64::<1>(p0),
+                    );
+                    _mm256_storeu_si256(
+                        l.add((row + 3) * pitch).cast(),
+                        _mm512_extracti64x4_epi64::<1>(p1),
+                    );
+                }
             }
             _ => detile_micro_avx2_const::<K>(t, l, pitch),
         }
@@ -2673,7 +3481,267 @@ unsafe fn tile_micro_avx512_const<const K: u8>(l: *const u8, t: *mut u8, pitch: 
                 _mm512_storeu_si512(t.add(128).cast(), _mm512_shuffle_i64x2::<0xD8>(t2, t2));
                 _mm512_storeu_si512(t.add(192).cast(), _mm512_shuffle_i64x2::<0xD8>(t3, t3));
             }
+            3 => {
+                for &(t_base, row) in &[(0usize, 0usize), (128, 4)] {
+                    let p0 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(l.add(row * pitch).cast())),
+                        _mm256_loadu_si256(l.add((row + 2) * pitch).cast()),
+                    );
+                    let p1 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(l.add((row + 1) * pitch).cast())),
+                        _mm256_loadu_si256(l.add((row + 3) * pitch).cast()),
+                    );
+                    let t0 = _mm512_shuffle_i64x2::<0x88>(p0, p1);
+                    let t1 = _mm512_shuffle_i64x2::<0xDD>(p0, p1);
+                    _mm512_storeu_si512(t.add(t_base).cast(), _mm512_shuffle_i64x2::<0xD8>(t0, t0));
+                    _mm512_storeu_si512(
+                        t.add(t_base + 64).cast(),
+                        _mm512_shuffle_i64x2::<0xD8>(t1, t1),
+                    );
+                }
+            }
+            4 => {
+                for &(t_base, row) in &[(0usize, 0usize), (64, 4)] {
+                    let p0 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(l.add(row * pitch).cast())),
+                        _mm256_loadu_si256(l.add((row + 2) * pitch).cast()),
+                    );
+                    let p1 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(l.add((row + 1) * pitch).cast())),
+                        _mm256_loadu_si256(l.add((row + 3) * pitch).cast()),
+                    );
+                    let t0 = _mm512_shuffle_i64x2::<0x88>(p0, p1);
+                    let t1 = _mm512_shuffle_i64x2::<0xDD>(p0, p1);
+                    _mm512_storeu_si512(t.add(t_base).cast(), _mm512_shuffle_i64x2::<0xD8>(t0, t0));
+                    _mm512_storeu_si512(
+                        t.add(t_base + 128).cast(),
+                        _mm512_shuffle_i64x2::<0xD8>(t1, t1),
+                    );
+                }
+            }
             _ => tile_micro_avx2_const::<K>(l, t, pitch),
+        }
+    }
+}
+
+/// AVX-512F 3D Thick 256-byte micro-tile detilers (`MICRO[2]` for all 5 element sizes):
+/// loads 128 bytes per depth pair in 2 ZMM instructions instead of 4 YMM loads.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+#[inline]
+unsafe fn detile_thick_micro_avx512_const<const K: u8>(
+    t: *const u8,
+    l: *mut u8,
+    row_pitch: usize,
+    depth_pitch: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `t` points to 256 readable bytes and `l` has
+    // `micro_d` slices spaced by `depth_pitch` of `micro_h` rows spaced by `row_pitch`.
+    unsafe {
+        match K {
+            // 8B & 16B: 4 slices x 2 rows x 32B.
+            0 => {
+                for z_hi in 0..2usize {
+                    let tb = t.add(z_hi * 128);
+                    let z0 = l.add((2 * z_hi) * depth_pitch);
+                    let z1 = l.add((2 * z_hi + 1) * depth_pitch);
+                    let v0 = _mm512_loadu_si512(tb.cast());
+                    let v1 = _mm512_loadu_si512(tb.add(64).cast());
+                    let a = _mm512_shuffle_i64x2::<0x88>(v0, v1);
+                    let b = _mm512_shuffle_i64x2::<0xDD>(v0, v1);
+                    let z0_pair = _mm512_shuffle_i64x2::<0xD8>(a, a);
+                    let z1_pair = _mm512_shuffle_i64x2::<0xD8>(b, b);
+                    _mm256_storeu_si256(z0.cast(), _mm512_castsi512_si256(z0_pair));
+                    _mm256_storeu_si256(
+                        z0.add(row_pitch).cast(),
+                        _mm512_extracti64x4_epi64::<1>(z0_pair),
+                    );
+                    _mm256_storeu_si256(z1.cast(), _mm512_castsi512_si256(z1_pair));
+                    _mm256_storeu_si256(
+                        z1.add(row_pitch).cast(),
+                        _mm512_extracti64x4_epi64::<1>(z1_pair),
+                    );
+                }
+            }
+            // 4B: 4 slices x 4 rows x 16B.
+            1 => {
+                let r1 = row_pitch;
+                let r2 = 2 * row_pitch;
+                let r3 = 3 * row_pitch;
+                for z_hi in 0..2usize {
+                    let tb = t.add(z_hi * 128);
+                    let z0 = l.add((2 * z_hi) * depth_pitch);
+                    let z1 = l.add((2 * z_hi + 1) * depth_pitch);
+                    let v0 = _mm512_loadu_si512(tb.cast());
+                    let v1 = _mm512_loadu_si512(tb.add(64).cast());
+                    let lo = _mm512_unpacklo_epi64(v0, v1);
+                    let hi = _mm512_unpackhi_epi64(v0, v1);
+                    _mm_storeu_si128(z0.cast(), _mm512_castsi512_si128(lo));
+                    _mm_storeu_si128(z1.cast(), _mm512_extracti32x4_epi32::<1>(lo));
+                    _mm_storeu_si128(z0.add(r2).cast(), _mm512_extracti32x4_epi32::<2>(lo));
+                    _mm_storeu_si128(z1.add(r2).cast(), _mm512_extracti32x4_epi32::<3>(lo));
+                    _mm_storeu_si128(z0.add(r1).cast(), _mm512_castsi512_si128(hi));
+                    _mm_storeu_si128(z1.add(r1).cast(), _mm512_extracti32x4_epi32::<1>(hi));
+                    _mm_storeu_si128(z0.add(r3).cast(), _mm512_extracti32x4_epi32::<2>(hi));
+                    _mm_storeu_si128(z1.add(r3).cast(), _mm512_extracti32x4_epi32::<3>(hi));
+                }
+            }
+            // 1B & 2B: 8 slices x 4 rows x 8B.
+            _ => {
+                let r1 = row_pitch;
+                let r2 = 2 * row_pitch;
+                let r3 = 3 * row_pitch;
+                for z_hi in 0..2usize {
+                    let tb = t.add(z_hi * 128);
+                    let zb = 4 * z_hi;
+                    let z0 = l.add(zb * depth_pitch);
+                    let z1 = l.add((zb + 1) * depth_pitch);
+                    let z2 = l.add((zb + 2) * depth_pitch);
+                    let z3 = l.add((zb + 3) * depth_pitch);
+                    let v0 = _mm512_loadu_si512(tb.cast());
+                    let v1 = _mm512_loadu_si512(tb.add(64).cast());
+                    let lo = _mm512_unpacklo_epi32(v0, v1);
+                    let hi = _mm512_unpackhi_epi32(v0, v1);
+
+                    let l0 = _mm512_castsi512_si128(lo);
+                    let l1 = _mm512_extracti32x4_epi32::<1>(lo);
+                    let l2 = _mm512_extracti32x4_epi32::<2>(lo);
+                    let l3 = _mm512_extracti32x4_epi32::<3>(lo);
+                    _mm_storel_epi64(z0.cast(), l0);
+                    (z1 as *mut i64).write_unaligned(_mm_extract_epi64::<1>(l0));
+                    _mm_storel_epi64(z2.cast(), l1);
+                    (z3 as *mut i64).write_unaligned(_mm_extract_epi64::<1>(l1));
+                    _mm_storel_epi64(z0.add(r2).cast(), l2);
+                    (z1.add(r2) as *mut i64).write_unaligned(_mm_extract_epi64::<1>(l2));
+                    _mm_storel_epi64(z2.add(r2).cast(), l3);
+                    (z3.add(r2) as *mut i64).write_unaligned(_mm_extract_epi64::<1>(l3));
+
+                    let h0 = _mm512_castsi512_si128(hi);
+                    let h1 = _mm512_extracti32x4_epi32::<1>(hi);
+                    let h2 = _mm512_extracti32x4_epi32::<2>(hi);
+                    let h3 = _mm512_extracti32x4_epi32::<3>(hi);
+                    _mm_storel_epi64(z0.add(r1).cast(), h0);
+                    (z1.add(r1) as *mut i64).write_unaligned(_mm_extract_epi64::<1>(h0));
+                    _mm_storel_epi64(z2.add(r1).cast(), h1);
+                    (z3.add(r1) as *mut i64).write_unaligned(_mm_extract_epi64::<1>(h1));
+                    _mm_storel_epi64(z0.add(r3).cast(), h2);
+                    (z1.add(r3) as *mut i64).write_unaligned(_mm_extract_epi64::<1>(h2));
+                    _mm_storel_epi64(z2.add(r3).cast(), h3);
+                    (z3.add(r3) as *mut i64).write_unaligned(_mm_extract_epi64::<1>(h3));
+                }
+            }
+        }
+    }
+}
+
+/// AVX-512F 3D Thick 256-byte micro-tile tilers (exact inverses of `detile_thick_micro_avx512_const`),
+/// writing every 256-byte micro-tile as four full 64-byte ZMM stores.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+#[inline]
+unsafe fn tile_thick_micro_avx512_const<const K: u8>(
+    l: *const u8,
+    t: *mut u8,
+    row_pitch: usize,
+    depth_pitch: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `l` has `micro_d` slices of `micro_h` rows and `t` has 256 bytes.
+    unsafe {
+        match K {
+            0 => {
+                for z_hi in 0..2usize {
+                    let tb = t.add(z_hi * 128);
+                    let z0 = l.add((2 * z_hi) * depth_pitch);
+                    let z1 = l.add((2 * z_hi + 1) * depth_pitch);
+                    let z0_pair = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(z0.cast())),
+                        _mm256_loadu_si256(z0.add(row_pitch).cast()),
+                    );
+                    let z1_pair = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(z1.cast())),
+                        _mm256_loadu_si256(z1.add(row_pitch).cast()),
+                    );
+                    let p0 = _mm512_shuffle_i64x2::<0x88>(z0_pair, z1_pair);
+                    let p1 = _mm512_shuffle_i64x2::<0xDD>(z0_pair, z1_pair);
+                    _mm512_storeu_si512(tb.cast(), _mm512_shuffle_i64x2::<0xD8>(p0, p0));
+                    _mm512_storeu_si512(tb.add(64).cast(), _mm512_shuffle_i64x2::<0xD8>(p1, p1));
+                }
+            }
+            1 => {
+                let r1 = row_pitch;
+                let r2 = 2 * row_pitch;
+                let r3 = 3 * row_pitch;
+                for z_hi in 0..2usize {
+                    let tb = t.add(z_hi * 128);
+                    let z0 = l.add((2 * z_hi) * depth_pitch);
+                    let z1 = l.add((2 * z_hi + 1) * depth_pitch);
+                    let p0_lo = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(_mm_loadu_si128(z0.cast())),
+                        _mm_loadu_si128(z1.cast()),
+                    );
+                    let p0_hi = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(_mm_loadu_si128(z0.add(r2).cast())),
+                        _mm_loadu_si128(z1.add(r2).cast()),
+                    );
+                    let p1_lo = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(_mm_loadu_si128(z0.add(r1).cast())),
+                        _mm_loadu_si128(z1.add(r1).cast()),
+                    );
+                    let p1_hi = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(_mm_loadu_si128(z0.add(r3).cast())),
+                        _mm_loadu_si128(z1.add(r3).cast()),
+                    );
+                    let p0 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p0_lo), p0_hi);
+                    let p1 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p1_lo), p1_hi);
+                    _mm512_storeu_si512(tb.cast(), _mm512_unpacklo_epi64(p0, p1));
+                    _mm512_storeu_si512(tb.add(64).cast(), _mm512_unpackhi_epi64(p0, p1));
+                }
+            }
+            _ => {
+                let r1 = row_pitch;
+                let r2 = 2 * row_pitch;
+                let r3 = 3 * row_pitch;
+                for z_hi in 0..2usize {
+                    let tb = t.add(z_hi * 128);
+                    let zb = 4 * z_hi;
+                    let z0 = l.add(zb * depth_pitch);
+                    let z1 = l.add((zb + 1) * depth_pitch);
+                    let z2 = l.add((zb + 2) * depth_pitch);
+                    let z3 = l.add((zb + 3) * depth_pitch);
+                    let q0 = _mm512_castsi512_ps(_mm512_setr_epi64(
+                        (z0 as *const i64).read_unaligned(),
+                        (z1 as *const i64).read_unaligned(),
+                        (z2 as *const i64).read_unaligned(),
+                        (z3 as *const i64).read_unaligned(),
+                        (z0.add(r2) as *const i64).read_unaligned(),
+                        (z1.add(r2) as *const i64).read_unaligned(),
+                        (z2.add(r2) as *const i64).read_unaligned(),
+                        (z3.add(r2) as *const i64).read_unaligned(),
+                    ));
+                    let q1 = _mm512_castsi512_ps(_mm512_setr_epi64(
+                        (z0.add(r1) as *const i64).read_unaligned(),
+                        (z1.add(r1) as *const i64).read_unaligned(),
+                        (z2.add(r1) as *const i64).read_unaligned(),
+                        (z3.add(r1) as *const i64).read_unaligned(),
+                        (z0.add(r3) as *const i64).read_unaligned(),
+                        (z1.add(r3) as *const i64).read_unaligned(),
+                        (z2.add(r3) as *const i64).read_unaligned(),
+                        (z3.add(r3) as *const i64).read_unaligned(),
+                    ));
+                    _mm512_storeu_si512(
+                        tb.cast(),
+                        _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(q0, q1)),
+                    );
+                    _mm512_storeu_si512(
+                        tb.add(64).cast(),
+                        _mm512_castps_si512(_mm512_shuffle_ps::<0xDD>(q0, q1)),
+                    );
+                }
+            }
         }
     }
 }
@@ -3358,46 +4426,143 @@ unsafe fn tile_micro_scalar(kernel_id: u8, l: *const u8, t: *mut u8, pitch: usiz
     }
 }
 
-fn copy_run<const DETILE: bool>(
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn copy_linear_rows<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
-    tiled: usize,
-    linear: usize,
-    len: usize,
+    tiled_base: usize,
+    linear_base: usize,
+    rows: usize,
+    tiled_pitch: usize,
+    row_pitch: usize,
+    bytes: usize,
+    contiguous: bool,
 ) {
-    let (from, to) = if DETILE {
-        (tiled, linear)
-    } else {
-        (linear, tiled)
-    };
-    dst[to..][..len].copy_from_slice(&src[from..][..len]);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    if contiguous {
+        let len = bytes * rows;
+        // SAFETY: `walk` validated tiled and linear buffer lengths for this subresource.
+        unsafe {
+            if DETILE {
+                std::ptr::copy_nonoverlapping(src_ptr.add(tiled_base), dst_ptr.add(linear_base), len);
+            } else {
+                std::ptr::copy_nonoverlapping(src_ptr.add(linear_base), dst_ptr.add(tiled_base), len);
+            }
+        }
+        return;
+    }
+    let mut t_off = tiled_base;
+    let mut l_off = linear_base;
+    for _ in 0..rows {
+        // SAFETY: `walk` validated tiled and linear buffer lengths for every row.
+        unsafe {
+            if DETILE {
+                std::ptr::copy_nonoverlapping(src_ptr.add(t_off), dst_ptr.add(l_off), bytes);
+            } else {
+                std::ptr::copy_nonoverlapping(src_ptr.add(l_off), dst_ptr.add(t_off), bytes);
+            }
+        }
+        t_off += tiled_pitch;
+        l_off += row_pitch;
+    }
 }
 
-/// A row of equal runs is contiguous in linear memory. Treat it as a
-/// slice of arrays so only the tiled chunk needs a bounds check per copy.
-/// Use the byte ranges for irregular runs and the last run of each row.
-fn copy_runs<const N: usize, const DETILE: bool>(
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn copy_linear_slices<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
+    tiled_slice_start: usize,
+    linear_slice_start: usize,
+    slice_count: usize,
+    height: usize,
+    slice_size: usize,
+    mip_off: usize,
+    tiled_pitch: usize,
+    row_pitch: usize,
+    depth_pitch: usize,
+    bytes: usize,
+    contiguous: bool,
+) {
+    for z in 0..slice_count {
+        let tiled_base = (tiled_slice_start + z) * slice_size + mip_off;
+        let linear_base = (linear_slice_start + z) * depth_pitch;
+        copy_linear_rows::<DETILE>(
+            src,
+            dst,
+            tiled_base,
+            linear_base,
+            height,
+            tiled_pitch,
+            row_pitch,
+            bytes,
+            contiguous,
+        );
+    }
+}
+
+/// Unchecked fixed-size contiguous run copy (`N` = 8, 16, or 32 bytes).
+///
+/// # Safety
+/// Every `(tiled_row + t_off, linear_row + l_off, N)` must lie inside `src`/`dst`.
+#[inline]
+unsafe fn copy_runs_fixed_unchecked<const N: usize, const DETILE: bool>(
+    src: *const u8,
+    dst: *mut u8,
     runs: &[(usize, usize, usize)],
     tiled_row: usize,
     linear_row: usize,
 ) {
-    if N == 0 {
-        for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
+    for &(tiled, linear, _) in runs {
+        // SAFETY: caller validated bounds for every run.
+        unsafe {
+            if DETILE {
+                std::ptr::copy_nonoverlapping(
+                    src.add(tiled_row + tiled),
+                    dst.add(linear_row + linear),
+                    N,
+                );
+            } else {
+                std::ptr::copy_nonoverlapping(
+                    src.add(linear_row + linear),
+                    dst.add(tiled_row + tiled),
+                    N,
+                );
+            }
         }
-    } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
-        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
-        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
-        }
-    } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
-        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
-        for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+    }
+}
+
+/// Unchecked variable-length contiguous run copy.
+///
+/// # Safety
+/// Every `(tiled_row + t_off, linear_row + l_off, len)` must lie inside `src`/`dst`.
+#[inline]
+unsafe fn copy_runs_var_unchecked<const DETILE: bool>(
+    src: *const u8,
+    dst: *mut u8,
+    runs: &[(usize, usize, usize)],
+    tiled_row: usize,
+    linear_row: usize,
+) {
+    for &(tiled, linear, len) in runs {
+        // SAFETY: caller validated bounds for every run.
+        unsafe {
+            if DETILE {
+                std::ptr::copy_nonoverlapping(
+                    src.add(tiled_row + tiled),
+                    dst.add(linear_row + linear),
+                    len,
+                );
+            } else {
+                std::ptr::copy_nonoverlapping(
+                    src.add(linear_row + linear),
+                    dst.add(tiled_row + tiled),
+                    len,
+                );
+            }
         }
     }
 }
@@ -4328,6 +5493,172 @@ mod tests {
                 );
             }
         }
+
+        // Linear, 1D, odd-edge 1080p, and 3D Thick mip-tail benchmarks.
+        for (name, d, pad_pitch) in [
+            (
+                "4K RGBA8 LINEAR",
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 4096,
+                    height: 2048,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::LINEAR,
+                },
+                0usize,
+            ),
+            (
+                "1080p RGBA8 LINEAR pad",
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 1920,
+                    height: 1080,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::LINEAR,
+                },
+                256usize,
+            ),
+            (
+                "3D 256x256x64 LINEAR",
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    width: 256,
+                    height: 256,
+                    depth: 64,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::LINEAR,
+                },
+                0usize,
+            ),
+            (
+                "1D 4096x1 RGBA8 64K_S",
+                Desc {
+                    dimension: Dimension::Tex1d,
+                    width: 4096,
+                    height: 1,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0usize,
+            ),
+            (
+                "1080p RGBA8 64K_D odd",
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 1925,
+                    height: 1083,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_D,
+                },
+                0usize,
+            ),
+        ] {
+            let l = Layout::new(&d).unwrap();
+            let m = l.mips[0];
+            let bytes = m.width as usize * d.element_bytes as usize;
+            let pitch = if pad_pitch > 0 {
+                (bytes + pad_pitch).next_multiple_of(256)
+            } else {
+                bytes.next_multiple_of(256)
+            };
+            let plane = pitch * m.height as usize;
+            let total = plane * m.depth as usize;
+            let active = bytes * m.height as usize * m.depth as usize;
+            let mut tiled: Vec<u8> = (0..l.size as usize).map(|i| (i.wrapping_mul(29) ^ (i >> 5)) as u8).collect();
+            let mut linear = vec![0u8; total];
+            l.detile(&tiled, 0, 0, &mut linear, pitch, plane).unwrap();
+            let runs = if active >= 12 << 20 { 30 } else if active >= 1 << 20 { 100 } else { 5000 };
+            let t0 = std::time::Instant::now();
+            for _ in 0..runs {
+                l.detile(std::hint::black_box(&tiled), 0, 0, &mut linear, pitch, plane).unwrap();
+            }
+            let d_s = t0.elapsed().as_secs_f64() / runs as f64;
+            let t1 = std::time::Instant::now();
+            for _ in 0..runs {
+                l.tile(&mut tiled, 0, 0, std::hint::black_box(&linear), pitch, plane).unwrap();
+            }
+            let ti_s = t1.elapsed().as_secs_f64() / runs as f64;
+            println!(
+                "{name:22} detile: {:7.1} MB/s ({:6.3} ms) | tile: {:7.1} MB/s ({:6.3} ms)",
+                active as f64 / d_s / 1e6,
+                d_s * 1e3,
+                active as f64 / ti_s / 1e6,
+                ti_s * 1e3,
+            );
+            if active >= 12 << 20 {
+                let tp0 = std::time::Instant::now();
+                for _ in 0..runs {
+                    l.detile_parallel(std::hint::black_box(&tiled), 0, 0, &mut linear, pitch, plane, 8).unwrap();
+                }
+                let pd_s = tp0.elapsed().as_secs_f64() / runs as f64;
+                let tp1 = std::time::Instant::now();
+                for _ in 0..runs {
+                    l.tile_parallel(&mut tiled, 0, 0, std::hint::black_box(&linear), pitch, plane, 8).unwrap();
+                }
+                let pt_s = tp1.elapsed().as_secs_f64() / runs as f64;
+                println!(
+                    "{name:22} par(8): {:7.1} MB/s ({:6.3} ms) | tile: {:7.1} MB/s ({:6.3} ms)",
+                    active as f64 / pd_s / 1e6,
+                    pd_s * 1e3,
+                    active as f64 / pt_s / 1e6,
+                    pt_s * 1e3,
+                );
+            }
+        }
+        // Tiny 3D Thick mip-tail benchmark (4x4x4 -> 1x1x1).
+        {
+            let l = Layout::new(&Desc {
+                dimension: Dimension::Tex3d,
+                width: 64,
+                height: 64,
+                depth: 64,
+                mips: 7,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .unwrap();
+            let tiled: Vec<u8> = (0..l.size as usize).map(|i| (i.wrapping_mul(17) ^ (i >> 3)) as u8).collect();
+            let mut bufs: Vec<(usize, usize, Vec<u8>)> = l
+                .mips
+                .iter()
+                .map(|m| {
+                    let pitch = (m.width as usize * 4).next_multiple_of(256);
+                    let plane = pitch * m.height as usize;
+                    (pitch, plane, vec![0u8; plane * m.depth as usize])
+                })
+                .collect();
+            let runs = 5000usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..runs {
+                for mip in 4..7u32 {
+                    let (pitch, plane, ref mut lin) = bufs[mip as usize];
+                    l.detile(std::hint::black_box(&tiled), mip, 0, lin, pitch, plane).unwrap();
+                }
+            }
+            let ns = t0.elapsed().as_secs_f64() * 1e9 / runs as f64;
+            println!("3D Thick tiny mips 4..7: {ns:.1} ns/chain");
+        }
     }
 
     /// Bit-exact regression test covering all 7 micro-tile kernels (Thin S/D x
@@ -4600,6 +5931,355 @@ mod tests {
                         assert_eq!(t_got, t_exp, "thin tile {swizzle:?} bpe={bpe} {w}x{h} mip={mip}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Exhaustive Wave 3 bit-exact regression test covering:
+    /// 1. `Swizzle::LINEAR` 2D (aligned, odd/padded pitch, tightly-sized final row) and 3D
+    ///    (contiguous + padded) `detile`/`tile`/`detile_parallel`/`tile_parallel` (>= 12 MiB!)
+    ///    against element-by-element `Layout::offset`;
+    /// 2. `Dimension::Tex1d` across all 6 Thin swizzles x all 5 element sizes x widths 1..=4096
+    ///    (`walk_thin_strip`) against `walk_rows_range_z`;
+    /// 3. Explicit AVX-512 vs AVX2 vs scalar 3D Thick micro-tile kernels (`walk_thick_micro_band_*`)
+    ///    across all 5 element sizes + tiny 3D Thick volumes (`walk_thick_tiny`);
+    /// 4. Explicit AVX-512 vs AVX2 vs scalar Thin micro-tile kernels (`K = 0..=6`, specifically
+    ///    covering new AVX-512 `K = 3` D4 and `K = 4` S4_SD2) for both detile and tile + chunk tile.
+    #[test]
+    fn wave3_linear_1d_strip_thick_avx512_and_thin_avx512_match_offsets() {
+        // 1. LINEAR 2D & 3D (small exact/padded/unpadded-tail + large >= 12 MiB parallel).
+        for (dim, w, h, d, bpe, pad_row, pad_plane) in [
+            (Dimension::Tex2d, 137u32, 73, 1, 4u32, 0usize, 0usize),
+            (Dimension::Tex2d, 137, 73, 1, 4, 29, 0),
+            (Dimension::Tex2d, 64, 32, 1, 16, 0, 0),
+            (Dimension::Tex3d, 35, 19, 11, 4, 0, 0),
+            (Dimension::Tex3d, 35, 19, 11, 4, 17, 23),
+            (Dimension::Tex3d, 32, 16, 8, 2, 0, 0),
+        ] {
+            let l = Layout::new(&Desc {
+                dimension: dim,
+                width: w,
+                height: h,
+                depth: d,
+                mips: 1,
+                element_bytes: bpe,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .unwrap();
+            let m = l.mips[0];
+            let n = bpe as usize;
+            let bytes = m.width as usize * n;
+            let pitch = bytes + pad_row;
+            let plane = pitch * m.height as usize + pad_plane;
+            // Tightly sized linear buffer: final slice's final row has only `bytes` bytes.
+            let total = (m.depth as usize - 1) * plane + (m.height as usize - 1) * pitch + bytes;
+            let tiled: Vec<u8> = (0..l.size as usize)
+                .map(|i| ((i as u64).wrapping_mul(0x9e37_79b9) >> 24) as u8)
+                .collect();
+            let mut got = vec![0xaa; total];
+            let mut expected = vec![0xaa; total];
+            l.detile(&tiled, 0, 0, &mut got, pitch, plane).unwrap();
+            for z in 0..m.depth {
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let t_off = l.offset(0, x, y, z).unwrap() as usize;
+                        let l_off = z as usize * plane + y as usize * pitch + x as usize * n;
+                        expected[l_off..l_off + n].copy_from_slice(&tiled[t_off..t_off + n]);
+                    }
+                }
+            }
+            assert_eq!(got, expected, "LINEAR detile {dim:?} {w}x{h}x{d} bpe={bpe} pad=({pad_row},{pad_plane})");
+
+            let mut retiled = vec![0x55; tiled.len()];
+            let mut retiled_exp = vec![0x55; tiled.len()];
+            l.tile(&mut retiled, 0, 0, &got, pitch, plane).unwrap();
+            for z in 0..m.depth {
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let t_off = l.offset(0, x, y, z).unwrap() as usize;
+                        let l_off = z as usize * plane + y as usize * pitch + x as usize * n;
+                        retiled_exp[t_off..t_off + n].copy_from_slice(&got[l_off..l_off + n]);
+                    }
+                }
+            }
+            assert_eq!(retiled, retiled_exp, "LINEAR tile {dim:?} {w}x{h}x{d} bpe={bpe}");
+        }
+
+        // Large LINEAR (>= 12 MiB) 2D & 3D parallel vs single-threaded (aligned & padded).
+        for (dim, w, h, d, pad_row) in [
+            (Dimension::Tex2d, 4096u32, 1024, 1, 0usize),
+            (Dimension::Tex2d, 4096, 1024, 1, 64),
+            (Dimension::Tex3d, 256, 256, 64, 0),
+            (Dimension::Tex3d, 256, 256, 64, 32),
+        ] {
+            let l = Layout::new(&Desc {
+                dimension: dim,
+                width: w,
+                height: h,
+                depth: d,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .unwrap();
+            let m = l.mips[0];
+            let bytes = m.width as usize * 4;
+            let pitch = bytes + pad_row;
+            let plane = pitch * m.height as usize;
+            let total = (m.depth as usize - 1) * plane + (m.height as usize - 1) * pitch + bytes;
+            let tiled: Vec<u8> = (0..l.size as usize)
+                .map(|i| (i.wrapping_mul(43) ^ (i >> 8)) as u8)
+                .collect();
+            let mut lin_st = vec![0xbb; total];
+            let mut lin_mt = vec![0xbb; total];
+            l.detile(&tiled, 0, 0, &mut lin_st, pitch, plane).unwrap();
+            l.detile_parallel(&tiled, 0, 0, &mut lin_mt, pitch, plane, 8)
+                .unwrap();
+            assert_eq!(lin_mt, lin_st, "LINEAR detile_parallel {dim:?} pad={pad_row}");
+
+            let mut tiled_st = vec![0x44; tiled.len()];
+            let mut tiled_mt = vec![0x44; tiled.len()];
+            l.tile(&mut tiled_st, 0, 0, &lin_st, pitch, plane).unwrap();
+            l.tile_parallel(&mut tiled_mt, 0, 0, &lin_st, pitch, plane, 8)
+                .unwrap();
+            assert_eq!(tiled_mt, tiled_st, "LINEAR tile_parallel {dim:?} pad={pad_row}");
+        }
+
+        // 2. `Tex1d` (`walk_thin_strip`) across all 6 Thin swizzles x 5 element sizes x widths 1..=4096.
+        for swizzle in [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ] {
+            for bpe in [1u32, 2, 4, 8, 16] {
+                for w in [1u32, 7, 16, 64, 129, 1024, 4096] {
+                    let l = Layout::new(&Desc {
+                        dimension: Dimension::Tex1d,
+                        width: w,
+                        height: 1,
+                        depth: 1,
+                        mips: 1,
+                        element_bytes: bpe,
+                        block: 1,
+                        samples: 1,
+                        swizzle,
+                    })
+                    .unwrap();
+                    let m = l.mips[0];
+                    let bytes = m.width as usize * bpe as usize;
+                    let tiled: Vec<u8> = (0..l.size as usize)
+                        .map(|i| (i.wrapping_mul(37) ^ (i >> 6)) as u8)
+                        .collect();
+                    let mut fast = vec![0xee; bytes];
+                    let mut expected = vec![0xee; bytes];
+                    l.detile(&tiled, 0, 0, &mut fast, bytes, bytes).unwrap();
+                    l.walk_rows_range_z::<true>(&tiled, &mut expected, &m, 0, 0..1, bytes, bytes, 0..1);
+                    assert_eq!(fast, expected, "1D detile {swizzle:?} bpe={bpe} w={w}");
+
+                    let mut t_fast = vec![0x33; tiled.len()];
+                    let mut t_exp = vec![0x33; tiled.len()];
+                    l.tile(&mut t_fast, 0, 0, &fast, bytes, bytes).unwrap();
+                    l.walk_rows_range_z::<false>(&fast, &mut t_exp, &m, 0, 0..1, bytes, bytes, 0..1);
+                    assert_eq!(t_fast, t_exp, "1D tile {swizzle:?} bpe={bpe} w={w}");
+                }
+            }
+        }
+
+        // 3. Explicit AVX-512 vs AVX2 vs scalar 3D Thick micro-tile kernels + `walk_thick_tiny`.
+        for bpe in [1u32, 2, 4, 8, 16] {
+            let l = Layout::new(&Desc {
+                dimension: Dimension::Tex3d,
+                width: 32,
+                height: 16,
+                depth: 16,
+                mips: 1,
+                element_bytes: bpe,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .unwrap();
+            let m = l.mips[0];
+            let bytes = m.width as usize * bpe as usize;
+            let pitch = bytes + 13;
+            let plane = pitch * m.height as usize + 19;
+            let total = (m.depth as usize - 1) * plane + (m.height as usize - 1) * pitch + bytes;
+            let tiled: Vec<u8> = (0..l.size as usize)
+                .map(|i| (i.wrapping_mul(59) ^ (i >> 4)) as u8)
+                .collect();
+            let mut lin_ref = vec![0xaa; total];
+            l.walk_rows_range_z::<true>(&tiled, &mut lin_ref, &m, 0, 0..m.depth, pitch, plane, 0..m.height);
+            let mut lin_sc = vec![0xaa; total];
+            l.walk_thick_micro_band_scalar::<true>(
+                &tiled, &mut lin_sc, &m, pitch, plane, m.width, m.height, 0, m.depth, 0, 0,
+            );
+            assert_eq!(lin_sc, lin_ref, "thick scalar detile bpe={bpe}");
+
+            let mut tiled_ref = vec![0x55; tiled.len()];
+            l.walk_rows_range_z::<false>(&lin_ref, &mut tiled_ref, &m, 0, 0..m.depth, pitch, plane, 0..m.height);
+            let mut tiled_sc = vec![0x55; tiled.len()];
+            l.walk_thick_micro_band_scalar::<false>(
+                &lin_ref, &mut tiled_sc, &m, pitch, plane, m.width, m.height, 0, m.depth, 0, 0,
+            );
+            assert_eq!(tiled_sc, tiled_ref, "thick scalar tile bpe={bpe}");
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut lin_av = vec![0xaa; total];
+                // SAFETY: runtime check confirmed AVX2.
+                unsafe {
+                    l.walk_thick_micro_band_avx2::<true>(
+                        &tiled, &mut lin_av, &m, pitch, plane, m.width, m.height, 0, m.depth, 0, 0,
+                    );
+                }
+                assert_eq!(lin_av, lin_ref, "thick avx2 detile bpe={bpe}");
+
+                let mut tiled_av = vec![0x55; tiled.len()];
+                // SAFETY: runtime check confirmed AVX2.
+                unsafe {
+                    l.walk_thick_micro_band_avx2::<false>(
+                        &lin_ref, &mut tiled_av, &m, pitch, plane, m.width, m.height, 0, m.depth, 0, 0,
+                    );
+                }
+                assert_eq!(tiled_av, tiled_ref, "thick avx2 tile bpe={bpe}");
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                let mut lin_z = vec![0xaa; total];
+                // SAFETY: runtime check confirmed AVX-512F + AVX2.
+                unsafe {
+                    l.walk_thick_micro_band_avx512::<true>(
+                        &tiled, &mut lin_z, &m, pitch, plane, m.width, m.height, 0, m.depth, 0, 0,
+                    );
+                }
+                assert_eq!(lin_z, lin_ref, "thick avx512 detile bpe={bpe}");
+
+                let mut tiled_z = vec![0x55; tiled.len()];
+                // SAFETY: runtime check confirmed AVX-512F + AVX2.
+                unsafe {
+                    l.walk_thick_micro_band_avx512::<false>(
+                        &lin_ref, &mut tiled_z, &m, pitch, plane, m.width, m.height, 0, m.depth, 0, 0,
+                    );
+                }
+                assert_eq!(tiled_z, tiled_ref, "thick avx512 tile bpe={bpe}");
+            }
+
+            // Tiny 3D Thick volumes exercising `walk_thick_tiny` directly.
+            for (tw, th, td) in [(1u32, 1, 1), (2, 2, 2), (3, 2, 3), (4, 4, 4), (8, 4, 8)] {
+                let lt = Layout::new(&Desc {
+                    dimension: Dimension::Tex3d,
+                    width: tw,
+                    height: th,
+                    depth: td,
+                    mips: 1,
+                    element_bytes: bpe,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                })
+                .unwrap();
+                let mt = lt.mips[0];
+                let tb = mt.width as usize * bpe as usize;
+                let tp = tb + 5;
+                let tpl = tp * mt.height as usize + 7;
+                let ttot = (mt.depth as usize - 1) * tpl + (mt.height as usize - 1) * tp + tb;
+                let tbuf: Vec<u8> = (0..lt.size as usize).map(|i| (i.wrapping_mul(71)) as u8).collect();
+                let mut g = vec![0x99; ttot];
+                let mut e = vec![0x99; ttot];
+                lt.detile(&tbuf, 0, 0, &mut g, tp, tpl).unwrap();
+                lt.walk_rows_range_z::<true>(&tbuf, &mut e, &mt, 0, 0..mt.depth, tp, tpl, 0..mt.height);
+                assert_eq!(g, e, "walk_thick_tiny detile bpe={bpe} {tw}x{th}x{td}");
+
+                let mut tg = vec![0x66; tbuf.len()];
+                let mut te = vec![0x66; tbuf.len()];
+                lt.tile(&mut tg, 0, 0, &g, tp, tpl).unwrap();
+                lt.walk_rows_range_z::<false>(&g, &mut te, &mt, 0, 0..mt.depth, tp, tpl, 0..mt.height);
+                assert_eq!(tg, te, "walk_thick_tiny tile bpe={bpe} {tw}x{th}x{td}");
+            }
+        }
+
+        // 4. Explicit AVX-512 vs AVX2 vs scalar Thin kernels across ALL 7 kernel IDs (`K = 0..=6`,
+        //    including new AVX-512 `K = 3` D4 and `K = 4` S4_SD2) for detile, tile, and chunk tile.
+        for (swizzle, bpe, expected_k) in [
+            (Swizzle::SW_64KB_D, 16u32, 0u8),
+            (Swizzle::SW_64KB_S, 16, 1),
+            (Swizzle::SW_64KB_D, 8, 2),
+            (Swizzle::SW_64KB_D, 4, 3),
+            (Swizzle::SW_64KB_S, 4, 4),
+            (Swizzle::SW_64KB_S, 2, 4),
+            (Swizzle::SW_64KB_S, 1, 5),
+            (Swizzle::SW_64KB_D, 1, 6),
+        ] {
+            let l = Layout::new(&desc(256, 256, 1, bpe, swizzle)).unwrap();
+            assert_eq!(thin_kernel_id(l.micro_kind, l.element_log2), expected_k);
+            let m = l.mips[0];
+            let bytes = m.width as usize * bpe as usize;
+            let pitch = bytes + 31;
+            let len = (m.height as usize - 1) * pitch + bytes;
+            let tiled: Vec<u8> = (0..l.size as usize)
+                .map(|i| (i.wrapping_mul(101) ^ (i >> 5)) as u8)
+                .collect();
+            let mut lin_sc = vec![0xcc; len];
+            l.walk_thin_micro_band_scalar::<true>(&tiled, &mut lin_sc, &m, 0, 0, pitch, m.width, 0, m.height, 0);
+            let mut tiled_sc = vec![0x22; tiled.len()];
+            l.walk_thin_micro_band_scalar::<false>(&lin_sc, &mut tiled_sc, &m, 0, 0, pitch, m.width, 0, m.height, 0);
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut lin_av = vec![0xcc; len];
+                // SAFETY: runtime check confirmed AVX2.
+                unsafe {
+                    l.walk_thin_micro_band_avx2::<true>(&tiled, &mut lin_av, &m, 0, 0, pitch, m.width, 0, m.height, 0);
+                }
+                assert_eq!(lin_av, lin_sc, "thin avx2 detile K={expected_k} bpe={bpe}");
+
+                let mut tiled_av = vec![0x22; tiled.len()];
+                // SAFETY: runtime check confirmed AVX2.
+                unsafe {
+                    l.walk_thin_micro_band_avx2::<false>(&lin_sc, &mut tiled_av, &m, 0, 0, pitch, m.width, 0, m.height, 0);
+                }
+                assert_eq!(tiled_av, tiled_sc, "thin avx2 tile K={expected_k} bpe={bpe}");
+
+                let mut chunk_av = vec![0x22; tiled.len()];
+                // SAFETY: runtime check confirmed AVX2.
+                unsafe {
+                    l.walk_thin_micro_band_tile_chunk_avx2(&lin_sc, &mut chunk_av, &m, pitch, m.width, 0, m.height);
+                }
+                assert_eq!(chunk_av, tiled_sc, "thin avx2 chunk tile K={expected_k} bpe={bpe}");
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                let mut lin_z = vec![0xcc; len];
+                // SAFETY: runtime check confirmed AVX-512F + AVX2.
+                unsafe {
+                    l.walk_thin_micro_band_avx512::<true>(&tiled, &mut lin_z, &m, 0, 0, pitch, m.width, 0, m.height, 0);
+                }
+                assert_eq!(lin_z, lin_sc, "thin avx512 detile K={expected_k} bpe={bpe}");
+
+                let mut tiled_z = vec![0x22; tiled.len()];
+                // SAFETY: runtime check confirmed AVX-512F + AVX2.
+                unsafe {
+                    l.walk_thin_micro_band_avx512::<false>(&lin_sc, &mut tiled_z, &m, 0, 0, pitch, m.width, 0, m.height, 0);
+                }
+                assert_eq!(tiled_z, tiled_sc, "thin avx512 tile K={expected_k} bpe={bpe}");
+
+                let mut chunk_z = vec![0x22; tiled.len()];
+                // SAFETY: runtime check confirmed AVX-512F + AVX2.
+                unsafe {
+                    l.walk_thin_micro_band_tile_chunk_avx512(&lin_sc, &mut chunk_z, &m, pitch, m.width, 0, m.height);
+                }
+                assert_eq!(chunk_z, tiled_sc, "thin avx512 chunk tile K={expected_k} bpe={bpe}");
             }
         }
     }

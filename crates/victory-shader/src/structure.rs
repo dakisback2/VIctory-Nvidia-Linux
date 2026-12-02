@@ -145,14 +145,16 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let mut seen: Map<Bool, ()> = Map::default();
+        let mut var_seen: Map<u32, ()> = Map::default();
+        let mut vars = Vec::new();
+        let mut stack = vec![b];
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || seen.insert(b, ()).is_some() {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if var_seen.insert(v, ()).is_none() {
                 vars.push(v);
             }
             stack.extend([lo, hi]);

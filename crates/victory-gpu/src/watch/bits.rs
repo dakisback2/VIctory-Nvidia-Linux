@@ -125,6 +125,58 @@ impl Bits {
         }
     }
 
+    /// Sets every bit in `mask` of 64-block `word` with a single `SeqCst` RMW.
+    pub(super) fn or_word(&self, word: usize, mask: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        if mask == 0 {
+            return;
+        }
+        let Some(place) = self.0.get(word / Bits::WORDS) else {
+            return;
+        };
+        if place.load(Acquire).is_null() {
+            let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
+            let piece = Box::into_raw(piece);
+            if place.compare_exchange(std::ptr::null_mut(), piece, AcqRel, Acquire).is_err() {
+                // SAFETY: made just now, and another thread's is there.
+                drop(unsafe { Box::from_raw(piece) });
+            }
+        }
+        if let Some(piece) = self.piece(word) {
+            piece[word % Bits::WORDS].fetch_or(mask, SeqCst);
+        }
+    }
+
+    /// Clears every bit in `mask` of 64-block `word` with a single `SeqCst` RMW.
+    pub(super) fn clear_word(&self, word: usize, mask: u64) {
+        if mask == 0 {
+            return;
+        }
+        if let Some(piece) = self.piece(word) {
+            piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Clears `block` atomically (`SeqCst`), returning `true` iff this call
+    /// transitioned the bit from `1` to `0`.
+    pub(super) fn fetch_clear(&self, block: usize) -> bool {
+        let word = block / 64;
+        let bit = 1u64 << (block % 64);
+        self.piece(word)
+            .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
+    }
+
+    /// Clears every bit in `mask` of 64-block `word` (`SeqCst`), returning the
+    /// mask of bits that transitioned from `1` to `0`.
+    pub(super) fn fetch_clear_word(&self, word: usize, mask: u64) -> u64 {
+        if mask == 0 {
+            return 0;
+        }
+        self.piece(word).map_or(0, |piece| {
+            piece[word % Bits::WORDS].fetch_and(!mask, std::sync::atomic::Ordering::SeqCst) & mask
+        })
+    }
+
     /// Loads the 64-block word at `word` (`Acquire`), returning 0 if unallocated.
     #[inline]
     pub(crate) fn word_load(&self, word: usize) -> u64 {
@@ -269,17 +321,24 @@ pub(super) fn crosses_reservation(bounds: &[(usize, usize)], a_first: usize, b_l
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
+/// Batches updates per 64-block stripe word to cut `PUBLISHED` `SeqCst` RMWs
+/// and `BTreeMap` lookups up to 64×.
 pub(super) fn publish(pages: &[usize]) {
     let mut i = 0;
     while i < pages.len() {
         let s = guard_shard(pages[i]);
         let g = guard_lock(s);
         while i < pages.len() && guard_shard(pages[i]) == s {
-            let page = pages[i];
-            if g.clean.contains(page) || g.held.contains(page) {
-                PUBLISHED.set(page);
+            let w = pages[i] >> STRIPE_SHIFT;
+            let mut want = 0u64;
+            while i < pages.len() && (pages[i] >> STRIPE_SHIFT) == w {
+                want |= 1u64 << (pages[i] & 63);
+                i += 1;
             }
-            i += 1;
+            let ok = (g.clean.word(w) | g.held.word(w)) & want;
+            if ok != 0 {
+                PUBLISHED.or_word(w, ok);
+            }
         }
     }
 }
@@ -303,6 +362,12 @@ pub(super) fn known_holes() -> bool {
 pub(super) fn placeholder_checked(block: usize, known_uncommitted: bool) -> bool {
     if PLACEHOLDERS.any(block, block + 1) && (known_uncommitted || uncommitted_end(block) > block) {
         return true;
+    }
+    // Wine/Proton returns STATUS_INVALID_INFO_CLASS / STATUS_NOT_IMPLEMENTED for
+    // `MemoryRegionInformationEx`; cache that once to avoid repeated failing syscalls.
+    static NT_REGION_EX_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    if NT_REGION_EX_STATE.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+        return false;
     }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
@@ -330,6 +395,8 @@ pub(super) fn placeholder_checked(block: usize, known_uncommitted: bool) -> bool
     // (Class 3 answers with the kind of memory in that word, not the flags.)
     const MEMORY_REGION_INFORMATION_EX: u32 = 7;
     const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
+    const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002_u32 as i32;
+    const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
     let mut region = Region::default();
     // SAFETY: the answer's room and its size.
     let status = unsafe {
@@ -342,7 +409,15 @@ pub(super) fn placeholder_checked(block: usize, known_uncommitted: bool) -> bool
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    if status >= 0 {
+        NT_REGION_EX_STATE.store(1, std::sync::atomic::Ordering::Relaxed);
+        region.region_type & PLACEHOLDER_RESERVATION != 0
+    } else {
+        if matches!(status, STATUS_NOT_IMPLEMENTED | STATUS_INVALID_INFO_CLASS) {
+            NT_REGION_EX_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -373,12 +448,14 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut set = GuardSet::lock(shards_in(first, last));
+    let _ = disarm_demand_range_on_unmap(first, last, false);
     set.for_stripes_mut(first, last, |a, b, g| {
-        g.placeholders.remove_all(a..b);
-        let blocks: Vec<usize> = g.held.range(a..b).collect();
-        for block in blocks {
-            g.held.remove(block);
-            PUBLISHED.clear(block);
+        let w = a >> STRIPE_SHIFT;
+        let m = in_word(w << STRIPE_SHIFT, a, b);
+        let _ = g.placeholders.clear_word_mask(w, m);
+        let had_held = g.held.clear_word_mask(w, m);
+        if had_held != 0 {
+            PUBLISHED.clear_word(w, had_held);
         }
     });
     PLACEHOLDERS.clear_range(first, last);
@@ -588,6 +665,28 @@ impl Blocks {
         true
     }
 
+    /// Clears all bits matching `mask` in 64-block stripe `word`, reclaiming
+    /// the 4 GiB piece if empty, and returns the previously set bits (`was & mask`).
+    pub(super) fn clear_word_mask(&mut self, word: usize, mask: u64) -> u64 {
+        if mask == 0 || (word & (GUARD_SHARDS - 1)) != self.shard {
+            return 0;
+        }
+        let piece_idx = word >> 10;
+        let Some(piece) = self.pieces.get_mut(&piece_idx) else {
+            return 0;
+        };
+        let slot = &mut piece[(word >> 6) & 15];
+        let had = *slot & mask;
+        if had == 0 {
+            return 0;
+        }
+        *slot &= !mask;
+        if *piece == [0; Blocks::SHARD_WORDS] {
+            self.pieces.remove(&piece_idx);
+        }
+        had
+    }
+
     pub(super) fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
         let (first, last) = (blocks.start, blocks.end);
         if first >= last {
@@ -621,6 +720,7 @@ impl Blocks {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn remove_all(&mut self, blocks: std::ops::Range<usize>) {
         let (first, last) = (blocks.start, blocks.end);
         if first >= last || self.pieces.is_empty() {

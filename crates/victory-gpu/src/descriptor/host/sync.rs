@@ -766,6 +766,302 @@ impl HostHeap {
         let _ = self.mirror_record_core(index, handle, record, for_draw, None, false, Some(retired));
     }
 
+    /// Multi-slot batched mirror for `sync_heaps` (`for_draw = false`): locks
+    /// each 32-slot sub-batch's unique `Made` stripes in strictly ascending
+    /// order (deadlock-free), stages/resolves all descriptors (cached nulls,
+    /// frame-pinned `SyncSrvCache` hits, and `staged_cbv_batch` views), flushes
+    /// them in a single `CopyDescriptors` COM call before publishing `quick`
+    /// keys, drops stripe locks, and unmakes any stale placed slots.
+    pub(crate) fn mirror_records_batch(
+        &self,
+        items: &[(u32, u64, [u32; 3])],
+        frame: u64,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let (Some(host), Some(null_view_handle)) = (host(), cached_null_view()) else {
+            for &(index, handle, rec) in items {
+                self.mirror_record_batched(index, handle, rec, false, retired);
+            }
+            return;
+        };
+        if self.sampler || self.has_raw_twins() {
+            for &(index, handle, rec) in items {
+                self.mirror_record_batched(index, handle, rec, false, retired);
+            }
+            return;
+        }
+        const BATCH: usize = 32;
+        static ONES: [u32; BATCH] = [1u32; BATCH];
+        let quick_on = quick_mirror();
+        let stage_batch = staged_cbv_batch();
+
+        for chunk in items.chunks(BATCH) {
+            let mut active = [(0u32, 0u64, [0u32; 3]); BATCH];
+            let mut active_n = 0usize;
+            for &(index, handle, rec) in chunk {
+                if index >= self.count {
+                    continue;
+                }
+                if rec[0] != VIEW_TAG {
+                    if self.shows_none(index) {
+                        if let Some(pos) = active[..active_n].iter().position(|a| a.0 == index) {
+                            active[pos] = (index, handle, rec);
+                        }
+                        continue;
+                    }
+                } else {
+                    let key = u64::from(rec[2]) << 32 | u64::from(rec[1]);
+                    if quick_on && self.quick_key_raw(index) == key && view_alive(rec[1], rec[2]) {
+                        if let Some(pos) = active[..active_n].iter().position(|a| a.0 == index) {
+                            active[pos] = (index, handle, rec);
+                        }
+                        continue;
+                    }
+                }
+                if let Some(pos) = active[..active_n].iter().position(|a| a.0 == index) {
+                    active[pos] = (index, handle, rec);
+                } else {
+                    active[active_n] = (index, handle, rec);
+                    active_n += 1;
+                }
+            }
+            if active_n == 0 {
+                continue;
+            }
+
+            // Acquire all needed `Made` stripe locks in strictly ascending stripe order.
+            let mut stripes = [0u16; BATCH];
+            for k in 0..active_n {
+                stripes[k] = Made::stripe(active[k].0) as u16;
+            }
+            stripes[..active_n].sort_unstable();
+            let mut unique_n = 0usize;
+            for k in 0..active_n {
+                if unique_n == 0 || stripes[k] != stripes[unique_n - 1] {
+                    stripes[unique_n] = stripes[k];
+                    unique_n += 1;
+                }
+            }
+            let mut guards: [Option<std::sync::MutexGuard<'_, ()>>; BATCH] =
+                std::array::from_fn(|_| None);
+            for k in 0..unique_n {
+                guards[k] = Some(self.made.lock_stripe(stripes[k] as usize));
+            }
+
+            let mut dsts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); BATCH];
+            let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); BATCH];
+            let mut copy_n = 0usize;
+            let mut pub_quick = [(0u32, 0u64); BATCH];
+            let mut pub_n = 0usize;
+            let mut stage_used = 0usize;
+            let mut pending_stale: Vec<(u32, Vec<(u32, u64)>)> = Vec::new();
+
+            let mut push_copy = |dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE| {
+                // D3D12 forbids duplicate destination handles in one `CopyDescriptors` call.
+                if let Some(pos) = dsts[..copy_n].iter().position(|d| d.ptr == dst.ptr) {
+                    srcs[pos] = src;
+                } else {
+                    dsts[copy_n] = dst;
+                    srcs[copy_n] = src;
+                    copy_n += 1;
+                }
+            };
+            let mut push_pub = |index: u32, key: u64| {
+                if let Some(pos) = pub_quick[..pub_n].iter().position(|&(i, _)| i == index) {
+                    pub_quick[pos].1 = key;
+                } else {
+                    pub_quick[pub_n] = (index, key);
+                    pub_n += 1;
+                }
+            };
+
+            for &(index, handle, [tag, i, generation]) in &active[..active_n] {
+                let shown = self.made.get(index).unwrap_or(0);
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if tag == VIEW_TAG && shown == key && view_alive(i, generation) {
+                    continue;
+                }
+                let owned_view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+                let Some(view) = owned_view.as_ref() else {
+                    if shown != 0 {
+                        self.quick_is(index, 0);
+                        self.made.set(index, 0);
+                        push_copy(self.cpu(index), null_view_handle);
+                        self.keep_batched(index, None, retired);
+                        self.note_tlas_slot(index, None);
+                        self.note_buffer_null(index);
+                        push_pub(index, 0);
+                    }
+                    continue;
+                };
+                if shown == key {
+                    continue;
+                }
+                // Fast path for already-realized texture-object SRVs: probe `made_copy`
+                // (`make = false`) so lazy textures still fall through to `waiting_texture()`,
+                // while already-created copies skip `buffer_bytes`, `host_waits`, and `placed`.
+                if key != 0
+                    && let View::Shader(resource, desc) = view
+                    && desc.is_none_or(|d| d[1] != 1)
+                    && let Some(copy) = crate::resource::made_copy(*resource as crate::object::This)
+                {
+                    let res = *resource as crate::object::This;
+                    self.note_buffer_object_texture(index, res, desc, false, frame);
+                    self.quick_is(index, 0);
+                    self.made.set(index, key);
+                    let created = match cached_object_srv(key, res, &copy, desc, frame) {
+                        CachedSrv::Handle(src_handle) => {
+                            push_copy(self.cpu(index), src_handle);
+                            true
+                        }
+                        CachedSrv::Refused => {
+                            push_copy(self.cpu(index), cached_null_for(view).unwrap_or(null_view_handle));
+                            false
+                        }
+                        CachedSrv::Bypass => {
+                            if let Some((stage_base, stage_step, batch_cap)) = stage_batch
+                                && stage_used < batch_cap
+                            {
+                                let s_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                                    ptr: stage_base.ptr + stage_used * stage_step,
+                                };
+                                let ok = make_object_texture_srv(&host.device, res, &copy, desc, s_handle);
+                                if ok {
+                                    stage_used += 1;
+                                    push_copy(self.cpu(index), s_handle);
+                                } else {
+                                    push_copy(self.cpu(index), cached_null_for(view).unwrap_or(null_view_handle));
+                                }
+                                ok
+                            } else {
+                                let ok = make_object_texture_srv(&host.device, res, &copy, desc, self.at(index));
+                                if ok {
+                                    self.put(index);
+                                } else {
+                                    push_copy(self.cpu(index), cached_null_for(view).unwrap_or(null_view_handle));
+                                }
+                                ok
+                            }
+                        }
+                    };
+                    self.keep_ref_with(index, created.then_some(&copy.texture), Some(retired));
+                    self.note_tlas_slot(index, None);
+                    push_pub(index, key);
+                    continue;
+                }
+
+                let stale = self.note_buffer(index, Some(view), false);
+                let waiting = view.waiting_texture();
+                if let Some(texture) = waiting {
+                    crate::descriptor::wait_for(texture, handle);
+                }
+                let later = view.is_buffer() || waiting.is_some();
+                if later
+                    && keep_views()
+                    && shown != 0
+                    && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                {
+                    let kin = kin(&old, view);
+                    if kin == Kin::Same {
+                        KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if !stale.is_empty() {
+                            pending_stale.push((index, stale));
+                        }
+                        continue;
+                    }
+                    if is_texture_view(&old) {
+                        let kept = kin.kept(keep_shown());
+                        rewritten(kin, kept);
+                        if kept {
+                            if !stale.is_empty() {
+                                pending_stale.push((index, stale));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                self.quick_is(index, 0);
+                self.made.set(index, if later { 0 } else { key });
+                if later {
+                    push_copy(self.cpu(index), cached_null_for(view).unwrap_or(null_view_handle));
+                    self.keep_batched(index, None, retired);
+                    self.note_tlas_slot(index, None);
+                    push_pub(index, 0);
+                } else {
+                    let kept = if let Some((stage_base, stage_step, batch_cap)) = stage_batch
+                        && stage_used < batch_cap
+                    {
+                        let s_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: stage_base.ptr + stage_used * stage_step,
+                        };
+                        let k = make_twinned(view, s_handle, None);
+                        if k.is_some() {
+                            stage_used += 1;
+                            push_copy(self.cpu(index), s_handle);
+                        } else {
+                            push_copy(self.cpu(index), cached_null_for(view).unwrap_or(null_view_handle));
+                        }
+                        k
+                    } else {
+                        let k = make_twinned(view, self.at(index), None);
+                        if k.is_none() {
+                            push_copy(self.cpu(index), cached_null_for(view).unwrap_or(null_view_handle));
+                        } else {
+                            self.put(index);
+                        }
+                        k
+                    };
+                    self.keep_batched(index, kept.flatten(), retired);
+                    self.note_tlas_slot(index, tlas_view_va(view));
+                    push_pub(index, key);
+                }
+                if !stale.is_empty() {
+                    pending_stale.push((index, stale));
+                }
+            }
+
+            if copy_n == 1 {
+                // SAFETY: live CPU source handle and locked in-bounds shader-visible destination slot.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        dsts[0],
+                        srcs[0],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else if copy_n > 1 {
+                // SAFETY: `copy_n <= BATCH`; all `dsts[..copy_n]` are distinct in-bounds
+                // shader-visible heap slots protected by `guards`, and all `srcs[..copy_n]`
+                // are live CPU descriptors pinned for this batch's fixed `frame`.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        copy_n as u32,
+                        dsts.as_ptr(),
+                        Some(ONES.as_ptr()),
+                        copy_n as u32,
+                        srcs.as_ptr(),
+                        Some(ONES.as_ptr()),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+
+            for &(index, key) in &pub_quick[..pub_n] {
+                if key != 0 {
+                    self.quick_is(index, key);
+                }
+            }
+            drop(guards);
+            for (index, stale) in pending_stale {
+                self.unmake_stale(index, stale);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mirror_record_core(
         &self,
@@ -818,14 +1114,59 @@ impl HostHeap {
                 self.made.set(index, 0);
                 self.make_null_with(index, retired);
                 self.note_tlas_slot(index, None);
-                let _ = self.note_buffer(index, None, false);
+                self.note_buffer_null(index);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
+                self.note_buffer_null(index);
             }
             return None;
         };
         if shown != key {
+            // Fast path for already-realized texture-object SRVs: probe `made_copy`
+            // (`make = false`) so lazy textures still fall through to `waiting_texture()`
+            // (or on-draw creation in `make_twinned`), while already-created copies skip
+            // redundant `buffer_bytes`, `host_waits`, and `placed` lookups.
+            if !self.sampler
+                && key != 0
+                && let View::Shader(resource, desc) = view
+                && desc.is_none_or(|d| d[1] != 1)
+                && let Some(copy) = crate::resource::made_copy(*resource as crate::object::This)
+            {
+                let res = *resource as crate::object::This;
+                let frame = crate::frame::current();
+                self.note_buffer_object_texture(index, res, desc, for_draw, frame);
+                self.quick_is(index, 0);
+                self.made.set(index, key);
+                let created = match cached_object_srv(key, res, &copy, desc, frame) {
+                    CachedSrv::Handle(src_handle) => {
+                        self.copy_from(index, src_handle);
+                        true
+                    }
+                    CachedSrv::Refused => {
+                        self.write_null_for(index, view);
+                        false
+                    }
+                    CachedSrv::Bypass => {
+                        let ok = host().is_some_and(|h| {
+                            make_object_texture_srv(&h.device, res, &copy, desc, self.at(index))
+                        });
+                        if ok {
+                            self.put(index);
+                        } else {
+                            self.write_null_for(index, view);
+                        }
+                        ok
+                    }
+                };
+                if self.has_raw_twins() {
+                    self.clear_twin(index);
+                }
+                self.keep_ref_with(index, created.then_some(&copy.texture), retired);
+                self.note_tlas_slot(index, None);
+                self.quick_is(index, key);
+                drop(held);
+                return if need_view { owned_view.or_else(|| known_view.cloned()) } else { None };
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -874,66 +1215,25 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            if !later
-                && !self.sampler
-                && key != 0
-                && let View::Shader(resource, desc) = view
-                && let Some(copy) = crate::resource::host_copy(*resource as crate::object::This)
-            {
-                let created = match cached_object_srv(key, *resource as crate::object::This, &copy, desc) {
-                    CachedSrv::Handle(src_handle) => {
-                        self.copy_from(index, src_handle);
-                        true
-                    }
-                    CachedSrv::Refused => {
-                        self.write_null_for(index, view);
-                        false
-                    }
-                    CachedSrv::Bypass => {
-                        let ok = host().is_some_and(|h| {
-                            make_object_texture_srv(
-                                &h.device,
-                                *resource as crate::object::This,
-                                &copy,
-                                desc,
-                                self.at(index),
-                            )
-                        });
-                        if ok {
-                            self.put(index);
-                        } else {
-                            self.write_null_for(index, view);
-                        }
-                        ok
-                    }
-                };
-                if self.has_raw_twins() {
-                    self.clear_twin(index);
-                }
-                self.keep_ref_with(index, created.then_some(&copy.texture), retired);
-                self.note_tlas_slot(index, None);
-                self.quick_is(index, key);
+            let kept = if later {
+                None
             } else {
-                let kept = if later {
-                    None
-                } else {
-                    make_twinned(view, self.at(index), self.twin(index))
-                };
-                if kept.is_none() {
-                    self.write_null_for(index, view);
-                } else {
-                    self.put(index);
-                }
-                if self.has_raw_twins() {
-                    self.twin_made(index, kept.is_some() && twinned(view));
-                }
-                match retired {
-                    Some(buf) => self.keep_batched(index, kept.flatten(), buf),
-                    None => self.keep(index, kept.flatten()),
-                }
-                self.note_tlas_slot(index, if later { None } else { tlas_view_va(view) });
-                self.quick_is(index, if later { 0 } else { key });
+                make_twinned(view, self.at(index), self.twin(index))
+            };
+            if kept.is_none() {
+                self.write_null_for(index, view);
+            } else {
+                self.put(index);
             }
+            if self.has_raw_twins() {
+                self.twin_made(index, kept.is_some() && twinned(view));
+            }
+            match retired {
+                Some(buf) => self.keep_batched(index, kept.flatten(), buf),
+                None => self.keep(index, kept.flatten()),
+            }
+            self.note_tlas_slot(index, if later { None } else { tlas_view_va(view) });
+            self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }

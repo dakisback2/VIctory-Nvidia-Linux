@@ -1752,6 +1752,77 @@ impl HostHeap {
         self.changed.take()
     }
 
+    /// Fast path of [`HostHeap::note_buffer`] when clearing slot `index` to null
+    /// (skips `View` matching and updates `SLOT_STRIDES` once).
+    pub(super) fn note_buffer_null(&self, index: u32) {
+        if self.sampler {
+            return;
+        }
+        if self.in_textures.contains(index) {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_textures.remove(index) {
+                textures.remove(index);
+            }
+        }
+        if self.in_placed.contains(index) {
+            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_placed.remove(index) {
+                placed.forget(index);
+            }
+        }
+        if self.in_tabled_placed.contains(index) {
+            let mut tp = self.tabled_placed.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_tabled_placed.remove(index) {
+                tp.forget(index);
+            }
+        }
+        self.write_stride(index, 0);
+        if self.buffers.remove(index) {
+            self.changed.put(index);
+        }
+    }
+
+    /// Fast path of [`HostHeap::note_buffer`] for a `View::Shader(resource, desc)`
+    /// whose `HostTexture` copy is already resolved (skips redundant `buffer_bytes`,
+    /// `placed_view`, and `view_elements` checks and never produces placed stale slots).
+    pub(super) fn note_buffer_object_texture(
+        &self,
+        index: u32,
+        resource: crate::object::This,
+        desc: &Option<[u32; 10]>,
+        seen: bool,
+        frame: u64,
+    ) {
+        if self.sampler {
+            return;
+        }
+        OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let texture = crate::resource::title_fills(resource);
+        self.queue_texture(index, texture, seen, if texture { frame } else { 0 });
+        if self.in_placed.contains(index) {
+            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_placed.remove(index) {
+                placed.forget(index);
+            }
+        }
+        if self.in_tabled_placed.contains(index) {
+            let mut tp = self.tabled_placed.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_tabled_placed.remove(index) {
+                tp.forget(index);
+            }
+        }
+        let kind = match desc {
+            Some(d) if d[0] != 0 => integer_format_kind(crate::resource::pc_format(d[0])),
+            _ => crate::resource::texture_format(resource)
+                .filter(|&f| f != 0)
+                .map_or(0, integer_format_kind),
+        };
+        self.write_stride(index, kind);
+        if self.buffers.remove(index) {
+            self.changed.put(index);
+        }
+    }
+
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.

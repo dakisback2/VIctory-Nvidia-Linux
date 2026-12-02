@@ -400,10 +400,15 @@ impl HostList {
                 sync_all_buf,
             );
         }
-        self.note_uav_dirty();
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        // `sync_buffers(..., COPY -> sync_all_buf)` already synchronized `to.buffer`
+        // for all subsequent shading/copy/indirect stages; preserve the list's
+        // UAV-dirty tracking while registering the CPU copy-back range.
+        {
+            let _preserve = self.preserve_uav_sync();
+            to.gpu_writes(self, dst as u64, len as u64);
+        }
         let to_id = to.id();
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
@@ -502,7 +507,7 @@ impl HostList {
         }
         let prev = slot.as_ref().map_or(0, |(_, _, cap, _)| *cap);
         let alloc = prev.saturating_mul(2).max(cbv_size).max(64 << 10).next_multiple_of(1 << 16);
-        let buf = host.uav_buffer_local(alloc)?;
+        let (buf, alloc) = take_local_uav(host, alloc)?;
         name(&buf, || format!("placed constant copies {alloc:#x}"));
         // SAFETY: live D3D12 buffer.
         let gpu = unsafe { buf.GetGPUVirtualAddress() };
@@ -571,7 +576,7 @@ impl HostList {
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
         let alloc = prev.saturating_mul(2).max(needed).next_multiple_of(1 << 16);
-        let buffer = host.uav_buffer_local(alloc)?;
+        let (buffer, alloc) = take_local_uav(host, alloc)?;
         name(&buffer, || format!("bytes between copies {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);

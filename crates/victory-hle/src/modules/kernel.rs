@@ -248,7 +248,7 @@ fn host_module_file(module: *mut c_void) -> Option<Arc<str>> {
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() || runtime::image_path(module as usize).is_some() {
+    if module.is_null() {
         return None;
     }
     let symbol: Cow<'_, str> = if (name as usize) < 0x1_0000 {
@@ -256,6 +256,14 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     } else {
         narrow_cow(name)
     };
+    // Lock-free early reject: almost every `GetProcAddress` asks for a host
+    // symbol we do not override, skipping `IMAGE_PATHS` and `HOST_MODULE_NAMES`.
+    if !crate::registry::has_export(&symbol) {
+        return None;
+    }
+    if runtime::has_image(module as usize) {
+        return None;
+    }
     let file = host_module_file(module)?;
     crate::registry::lookup(&file, &symbol).map(|address| address as *mut c_void)
 }
@@ -263,9 +271,7 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
 /// took no reference on them, so the host's count must not drop.
 pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
-    if registry().iter().any(|m| handle(m) == module)
-        || runtime::image_path(module as usize).is_some()
-    {
+    if registry().iter().any(|m| handle(m) == module) || runtime::has_image(module as usize) {
         return 1;
     }
     let ok = host::free_library(module);
@@ -606,6 +612,63 @@ fn nth_set_bit(mut mask: usize, index: u32) -> Option<u32> {
     None
 }
 
+/// Intersects a guest CCD mask with the process affinity mask, falling back to
+/// `process_mask` (or `guest_mask` if `process_mask == 0`) when disjoint.
+fn resolve_guest_mask(guest_mask: usize, process_mask: usize) -> usize {
+    let allowed = if process_mask != 0 {
+        guest_mask & process_mask
+    } else {
+        guest_mask
+    };
+    if allowed != 0 {
+        allowed
+    } else {
+        process_mask
+    }
+}
+
+/// Host CPUs outside the guest CCD mask for VIctory background worker threads.
+/// Returns `None` unless `mode` is `AffinityMode::Mask` and at least one host
+/// CPU lies outside the guest mask.
+fn background_worker_mask(process_mask: usize, mode: AffinityMode) -> Option<usize> {
+    let AffinityMode::Mask(guest_mask) = mode else {
+        return None;
+    };
+    let bg = process_mask & !guest_mask;
+    (bg != 0).then_some(bg)
+}
+
+/// Pins the calling VIctory background worker thread onto host CPUs outside
+/// the guest CCD mask when `VICTORY_TITLE_AFFINITY=mask:<hex>` is active, so
+/// HLE helper threads (`victory-xma-*`, `victory-gameinput`, `victory-xasync-timer`)
+/// do not preempt title threads or pollute L3 cache on the guest CCD.
+pub(crate) fn pin_host_worker_off_title_ccd() {
+    let mode = affinity_mode();
+    let Some(bg_mask) = host::process_affinity_mask()
+        .and_then(|proc_mask| background_worker_mask(proc_mask, mode))
+    else {
+        return;
+    };
+    let _ = host::set_thread_affinity_mask(host::current_thread(), bg_mask);
+}
+
+/// Remaps an explicit ideal processor hint into the guest CCD mask when
+/// `VICTORY_TITLE_AFFINITY=mask:<hex>` is active and the requested CPU falls
+/// outside it (passing `MAXIMUM_PROCESSORS` queries `>= usize::BITS` unchanged).
+fn resolve_ideal_processor(cpu: u32, process_mask: usize, mode: AffinityMode) -> u32 {
+    if cpu >= usize::BITS {
+        return cpu;
+    }
+    let AffinityMode::Mask(guest_mask) = mode else {
+        return cpu;
+    };
+    let target = resolve_guest_mask(guest_mask, process_mask);
+    if target == 0 || (target & (1usize << cpu)) != 0 {
+        return cpu;
+    }
+    nth_set_bit(target, cpu).unwrap_or(cpu)
+}
+
 /// Computes `(effective_mask, optional_ideal_cpu)` for a requested affinity mask.
 fn resolve_affinity_mask(
     requested: usize,
@@ -628,18 +691,8 @@ fn resolve_affinity_mask(
             Some((target, ideal))
         }
         AffinityMode::Mask(guest_mask) => {
-            let allowed = if process_mask != 0 {
-                guest_mask & process_mask
-            } else {
-                guest_mask
-            };
-            let target = if allowed != 0 {
-                allowed
-            } else if process_mask != 0 {
-                process_mask
-            } else {
-                requested
-            };
+            let resolved = resolve_guest_mask(guest_mask, process_mask);
+            let target = if resolved != 0 { resolved } else { requested };
             let ideal = if requested.count_ones() == 1 {
                 let cpu = requested.trailing_zeros();
                 if (requested & target) != 0 {
@@ -745,6 +798,18 @@ pub extern "system" fn SetThreadGroupAffinity(
     ok
 }
 
+/// [`AffinityMode`] for titles setting ideal processors directly (keeps
+/// console core hints inside the guest CCD mask when active).
+pub extern "system" fn SetThreadIdealProcessor(thread: *mut c_void, processor: u32) -> u32 {
+    let mode = affinity_mode();
+    let mapped = if matches!(mode, AffinityMode::Mask(_)) && processor < usize::BITS {
+        resolve_ideal_processor(processor, host::process_affinity_mask().unwrap_or(0), mode)
+    } else {
+        processor
+    };
+    host::set_thread_ideal_processor(thread, mapped)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -783,6 +848,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadPriority),
             hle_export!(SetThreadAffinityMask),
             hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadIdealProcessor),
         ],
     }
 }
@@ -804,8 +870,8 @@ mod host {
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessAffinityMask, SetThreadAffinityMask, SetThreadIdealProcessor,
-        TerminateProcess,
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
+        SetThreadIdealProcessor, TerminateProcess,
     };
 
     unsafe extern "C" {
@@ -841,6 +907,11 @@ mod host {
     pub(super) fn set_last_error(code: u32) {
         // SAFETY: see above.
         unsafe { SetLastError(code) }
+    }
+
+    pub(super) fn current_thread() -> *mut c_void {
+        // SAFETY: returns the pseudo-handle for the calling thread.
+        unsafe { GetCurrentThread() }
     }
 
     pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {
@@ -904,11 +975,9 @@ mod host {
         unsafe { SetThreadAffinityMask(thread, mask) }
     }
 
-    pub(super) fn set_thread_ideal_processor(thread: *mut c_void, processor: u32) {
+    pub(super) fn set_thread_ideal_processor(thread: *mut c_void, processor: u32) -> u32 {
         // SAFETY: see above.
-        unsafe {
-            SetThreadIdealProcessor(thread, processor);
-        }
+        unsafe { SetThreadIdealProcessor(thread, processor) }
     }
 
     pub(super) fn set_thread_group_affinity(
@@ -999,6 +1068,10 @@ mod host {
 
     pub(super) fn set_last_error(_: u32) {}
 
+    pub(super) fn current_thread() -> *mut c_void {
+        std::ptr::null_mut()
+    }
+
     pub(super) fn load_library_ex_w(_: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
         std::ptr::null_mut()
     }
@@ -1035,7 +1108,9 @@ mod host {
         mask
     }
 
-    pub(super) fn set_thread_ideal_processor(_: *mut c_void, _: u32) {}
+    pub(super) fn set_thread_ideal_processor(_: *mut c_void, processor: u32) -> u32 {
+        processor
+    }
 
     pub(super) fn set_thread_group_affinity(
         _: *mut c_void,
@@ -1343,6 +1418,32 @@ mod tests {
         if prev.mask != 0 {
             let _ = host::set_thread_group_affinity(thread, &prev, std::ptr::null_mut());
         }
+
+        // Background worker mask pins host helpers off the guest CCD when
+        // `AffinityMode::Mask` is active and leaves them alone otherwise.
+        assert_eq!(background_worker_mask(all48, AffinityMode::Soft), None);
+        assert_eq!(background_worker_mask(all48, AffinityMode::Host), None);
+        assert_eq!(
+            background_worker_mask(all48, AffinityMode::Mask(ccd0)),
+            Some(all48 & !ccd0)
+        );
+        assert_eq!(background_worker_mask(ccd0, AffinityMode::Mask(ccd0)), None);
+
+        // Ideal processor hints outside the guest CCD remap cleanly onto CCD bits;
+        // `MAXIMUM_PROCESSORS` (64) query passes through unchanged.
+        assert_eq!(resolve_ideal_processor(2, all48, AffinityMode::Mask(ccd0)), 2);
+        assert_eq!(resolve_ideal_processor(6, all48, AffinityMode::Mask(ccd0)), 24);
+        assert_eq!(resolve_ideal_processor(7, all48, AffinityMode::Mask(ccd0)), 25);
+        assert_eq!(resolve_ideal_processor(64, all48, AffinityMode::Mask(ccd0)), 64);
+        assert_eq!(resolve_ideal_processor(6, all48, AffinityMode::Soft), 6);
+        assert_eq!(
+            crate::registry::lookup("kernel32.dll", "SetThreadIdealProcessor"),
+            Some(SetThreadIdealProcessor as *const () as usize)
+        );
+        assert!(crate::registry::has_export("SetThreadIdealProcessor"));
+        assert!(!crate::registry::has_export("NonExistentWin32Export"));
+        // Querying the current ideal processor (`MAXIMUM_PROCESSORS = 64`) works.
+        assert_ne!(SetThreadIdealProcessor(thread, 64), u32::MAX);
 
         // Zero-alloc `with_wide` handles ASCII stack path and non-ASCII fallback.
         let ascii = w("kernel32.dll");

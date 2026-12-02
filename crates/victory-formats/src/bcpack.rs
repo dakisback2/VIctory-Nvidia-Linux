@@ -196,6 +196,16 @@ pub struct Tables {
     rank3c_quad: [[u8; 4]; 256],
     rank4_pair: [[u8; 2]; 64],
     rank5_pair: [[u8; 2]; 64],
+    #[cfg(target_arch = "x86_64")]
+    rank1_quad_u32: [u32; 256],
+    #[cfg(target_arch = "x86_64")]
+    rank3c_quad_u32: [u32; 256],
+    #[cfg(target_arch = "x86_64")]
+    rank3a_pair_u16: [u16; 64],
+    #[cfg(target_arch = "x86_64")]
+    rank4_pair_u16: [u16; 64],
+    #[cfg(target_arch = "x86_64")]
+    rank5_pair_u16: [u16; 64],
     ctrl7_info: Box<[Bc7Ctrl; 512]>,
     bc1: Box<[Bc1State; DICTIONARY]>,
     bc3: Box<[Bc3State; DICTIONARY]>,
@@ -523,6 +533,16 @@ impl Tables {
         let rank3c_quad = expand_quads(r.bytes());
         let rank4_pair = expand_pairs(r.bytes());
         let rank5_pair = expand_pairs(r.bytes());
+        #[cfg(target_arch = "x86_64")]
+        let rank1_quad_u32 = rank1_quad.map(u32::from_ne_bytes);
+        #[cfg(target_arch = "x86_64")]
+        let rank3c_quad_u32 = rank3c_quad.map(u32::from_ne_bytes);
+        #[cfg(target_arch = "x86_64")]
+        let rank3a_pair_u16 = rank3a_pair.map(u16::from_ne_bytes);
+        #[cfg(target_arch = "x86_64")]
+        let rank4_pair_u16 = rank4_pair.map(u16::from_ne_bytes);
+        #[cfg(target_arch = "x86_64")]
+        let rank5_pair_u16 = rank5_pair.map(u16::from_ne_bytes);
         let mut ctrl7_info = Box::new([Bc7Ctrl::default(); 512]);
         for info in ctrl7_info.iter_mut() {
             *info = build_bc7_ctrl(r.u16());
@@ -606,6 +626,16 @@ impl Tables {
             rank3c_quad,
             rank4_pair,
             rank5_pair,
+            #[cfg(target_arch = "x86_64")]
+            rank1_quad_u32,
+            #[cfg(target_arch = "x86_64")]
+            rank3c_quad_u32,
+            #[cfg(target_arch = "x86_64")]
+            rank3a_pair_u16,
+            #[cfg(target_arch = "x86_64")]
+            rank4_pair_u16,
+            #[cfg(target_arch = "x86_64")]
+            rank5_pair_u16,
             ctrl7_info,
             bc1,
             bc3,
@@ -617,9 +647,13 @@ impl Tables {
     }
 }
 
-/// Reusable thread-local scratch for BC6/BC7 256-block histories so `decode()`
-/// performs zero heap allocations per call while keeping thread stack usage small.
+/// Reusable thread-local scratch for all 256-block format histories so `decode()`
+/// performs zero heap allocations and zero per-call 8–12 KiB stack zeroing.
 struct Scratch {
+    bc1: Box<[Bc1State; HISTORY]>,
+    bc3: Box<[Bc3State; HISTORY]>,
+    bc4: Box<[Bc4State; HISTORY]>,
+    bc5: Box<[Bc5State; HISTORY]>,
     bc6: Box<[(Bc6Ep, Bc6Ix); HISTORY]>,
     bc7: Box<[(Bc7Ep, Bc7Ix); HISTORY]>,
 }
@@ -627,6 +661,10 @@ struct Scratch {
 impl Scratch {
     fn new() -> Self {
         Self {
+            bc1: Box::new([Bc1State::default(); HISTORY]),
+            bc3: Box::new([Bc3State::default(); HISTORY]),
+            bc4: Box::new([Bc4State::default(); HISTORY]),
+            bc5: Box::new([Bc5State::default(); HISTORY]),
             bc6: Box::new([(Bc6Ep::default(), Bc6Ix::default()); HISTORY]),
             bc7: Box::new([(Bc7Ep::default(), Bc7Ix::default()); HISTORY]),
         }
@@ -1407,16 +1445,15 @@ impl<const N: usize, const PER: usize> LaneEngine<N, PER> {
                     }
                     let active = (!stalled) & Self::FULL;
 
-                    // 1. Branchless 16-lane rANS byte refill.
+                    // 1. Branchless 16-lane rANS byte refill (shifted value computes in
+                    // parallel with `need_refill` mask compare).
                     let need_refill =
                         _mm512_mask_cmplt_epu32_mask(active & has_latch, x_v, low_v);
-                    if need_refill != 0 {
-                        let latch32 = _mm512_cvtepu8_epi32(latch_v);
-                        let shifted = _mm512_or_si512(_mm512_slli_epi32(x_v, 8), latch32);
-                        x_v = _mm512_mask_mov_epi32(x_v, need_refill, shifted);
-                        left_v = _mm512_mask_sub_epi32(left_v, need_refill, left_v, ones_v);
-                        has_latch ^= need_refill;
-                    }
+                    let latch32 = _mm512_cvtepu8_epi32(latch_v);
+                    let shifted = _mm512_or_si512(_mm512_slli_epi32(x_v, 8), latch32);
+                    x_v = _mm512_mask_mov_epi32(x_v, need_refill, shifted);
+                    left_v = _mm512_mask_sub_epi32(left_v, need_refill, left_v, ones_v);
+                    has_latch ^= need_refill;
                     // Every active lane has `left >= 1`, so `need` is simply `!has_latch`.
                     need = (need & !active) | (active & !has_latch);
 
@@ -1425,7 +1462,7 @@ impl<const N: usize, const PER: usize> LaneEngine<N, PER> {
                     if decode_k != 0 {
                         let slot16 = _mm512_cvtepi32_epi16(x_v);
                         // SAFETY: SoA arrays are fixed-size 32B/64B fields inside `self`;
-                        // direct loads fuse cleanly into Zen 5 AVX-512 compare/blend ops.
+                        // direct 256-bit loads halve L1D traffic and fuse into Zen 5 AVX-512 ops.
                         let (m1, m2, m3, m4, m5, m6, m7, m8, e_start16, e_freq16, e_recip) = unsafe {
                             let m1 = _mm256_cmpgt_epu16_mask(
                                 slot16,
@@ -1919,24 +1956,83 @@ fn bc1_color_scalar(ep: &[u8; 6], ix: &[u8; 16], out: &mut [u8]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn unpack_quads_xmm(rank_u32: &[u32; 256], s: &[u8]) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    // SAFETY: `s.len() >= 4` and every byte indexes `0..256`.
+    unsafe {
+        let q0 = *rank_u32.get_unchecked(usize::from(*s.get_unchecked(0))) as i32;
+        let q1 = *rank_u32.get_unchecked(usize::from(*s.get_unchecked(1))) as i32;
+        let q2 = *rank_u32.get_unchecked(usize::from(*s.get_unchecked(2))) as i32;
+        let q3 = *rank_u32.get_unchecked(usize::from(*s.get_unchecked(3))) as i32;
+        let shuf = _mm_setr_epi8(0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15);
+        _mm_shuffle_epi8(_mm_setr_epi32(q0, q1, q2, q3), shuf)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn unpack_pairs16_xmm(rank_u16: &[u16; 64], s: &[u8]) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    // SAFETY: `s.len() >= 8` and `s[k] & 63 < 64`.
+    unsafe {
+        let p0 = u64::from(*rank_u16.get_unchecked(usize::from(*s.get_unchecked(0) & 63)));
+        let p1 = u64::from(*rank_u16.get_unchecked(usize::from(*s.get_unchecked(1) & 63)));
+        let p2 = u64::from(*rank_u16.get_unchecked(usize::from(*s.get_unchecked(2) & 63)));
+        let p3 = u64::from(*rank_u16.get_unchecked(usize::from(*s.get_unchecked(3) & 63)));
+        let lo = p0 | (p1 << 16) | (p2 << 32) | (p3 << 48);
+        let p4 = u64::from(*rank_u16.get_unchecked(usize::from(*s.get_unchecked(4) & 63)));
+        let p5 = u64::from(*rank_u16.get_unchecked(usize::from(*s.get_unchecked(5) & 63)));
+        let p6 = u64::from(*rank_u16.get_unchecked(usize::from(*s.get_unchecked(6) & 63)));
+        let p7 = u64::from(*rank_u16.get_unchecked(usize::from(*s.get_unchecked(7) & 63)));
+        let hi = p4 | (p5 << 16) | (p6 << 32) | (p7 << 48);
+        _mm_set_epi64x(hi as i64, lo as i64)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
 #[inline]
-unsafe fn bc1_color_avx2(ep: &[u8; 6], ix: &[u8; 16], out: &mut [u8]) {
+unsafe fn bc1_color_reg_bmi2(
+    ep: &[u8; 6],
+    ix_v: std::arch::x86_64::__m128i,
+    bc1_lut: std::arch::x86_64::__m128i,
+    out_ptr: *mut u8,
+) {
     use std::arch::x86_64::*;
     let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
     let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
-    // SAFETY: `ix` is a 16-byte array with elements in `0..=3`.
-    // BC1_CODE[v] has bit0 = (v >> 1) & 1 and bit1 = (v ^ (v >> 1)) & 1.
-    let bits = unsafe {
-        let v = _mm_loadu_si128(ix.as_ptr().cast());
-        let s6 = _mm_slli_epi16(v, 6);
-        let s7 = _mm_slli_epi16(v, 7);
-        let m0 = _mm_movemask_epi8(s6) as u32;
-        let m1 = _mm_movemask_epi8(_mm_xor_si128(s7, s6)) as u32;
-        _pdep_u32(m0, 0x5555_5555) | _pdep_u32(m1, 0xaaaa_aaaa)
-    };
-    let word = u64::from(c0) | (u64::from(c1) << 16) | (u64::from(bits) << 32);
-    out[..8].copy_from_slice(&word.to_le_bytes());
+    let c = _mm_shuffle_epi8(bc1_lut, ix_v);
+    let lo64 = _mm_cvtsi128_si64(c) as u64;
+    let hi64 = _mm_extract_epi64::<1>(c) as u64;
+    let bits_lo = _pext_u64(lo64, 0x0303_0303_0303_0303);
+    let bits_hi = _pext_u64(hi64, 0x0303_0303_0303_0303);
+    let word = u64::from(c0) | (u64::from(c1) << 16) | (bits_lo << 32) | (bits_hi << 48);
+    // SAFETY: caller guarantees `out_ptr` has at least 8 writable bytes.
+    unsafe { (out_ptr as *mut u64).write_unaligned(word.to_le()) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+#[inline]
+unsafe fn bc4_alpha_reg_bmi2(
+    e0: u8,
+    e1: u8,
+    ix_v: std::arch::x86_64::__m128i,
+    bc4_lut: std::arch::x86_64::__m128i,
+    out_ptr: *mut u8,
+) {
+    use std::arch::x86_64::*;
+    let c = _mm_shuffle_epi8(bc4_lut, ix_v);
+    let lo64 = _mm_cvtsi128_si64(c) as u64;
+    let hi64 = _mm_extract_epi64::<1>(c) as u64;
+    let lo24 = _pext_u64(lo64, 0x0707_0707_0707_0707);
+    let hi24 = _pext_u64(hi64, 0x0707_0707_0707_0707);
+    let word = u64::from(e0 ^ 0x80) | (u64::from(e1 ^ 0x80) << 8) | (lo24 << 16) | (hi24 << 40);
+    // SAFETY: caller guarantees `out_ptr` has at least 8 writable bytes.
+    unsafe { (out_ptr as *mut u64).write_unaligned(word.to_le()) };
 }
 
 #[inline(always)]
@@ -1946,27 +2042,6 @@ fn bc4_alpha_scalar(e0: u8, e1: u8, ix: &[u8; 16], out: &mut [u8]) {
         bits |= BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p);
     }
     let v = u64::from(e0 ^ 0x80) | u64::from(e1 ^ 0x80) << 8 | bits;
-    out[..8].copy_from_slice(&v.to_le_bytes());
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi2")]
-#[inline]
-unsafe fn bc4_alpha_avx2(e0: u8, e1: u8, ix: &[u8; 16], out: &mut [u8]) {
-    use std::arch::x86_64::*;
-    // SAFETY: `ix` is a 16-byte array with elements in `0..=7`.
-    let bits = unsafe {
-        let lut = _mm_setr_epi8(0, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0);
-        let v = _mm_loadu_si128(ix.as_ptr().cast());
-        let c = _mm_shuffle_epi8(lut, v);
-        let m0 = _mm_movemask_epi8(_mm_slli_epi16(c, 7)) as u64;
-        let m1 = _mm_movemask_epi8(_mm_slli_epi16(c, 6)) as u64;
-        let m2 = _mm_movemask_epi8(_mm_slli_epi16(c, 5)) as u64;
-        _pdep_u64(m0, 0x2492_4924_9249_0000)
-            | _pdep_u64(m1, 0x4924_9249_2492_0000)
-            | _pdep_u64(m2, 0x9249_2492_4924_0000)
-    };
-    let v = u64::from(e0 ^ 0x80) | (u64::from(e1 ^ 0x80) << 8) | bits;
     out[..8].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -1989,35 +2064,40 @@ fn add_mod8_16(res: [u8; 16], r: &[u8; 16]) -> [u8; 16] {
 }
 
 fn decode_bc1_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 1>::new(t, BC1_WIDTHS);
-    let mut history = [Bc1State::default(); HISTORY];
-    let zero = Bc1State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 12];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
-        let count = out_chunk.len() / 8;
-        engine.decode_chunk_scalar(t, src, count, &mut records)?;
-        for c in 0..count {
-            let i = base + c;
-            let s = &records[c * 12..c * 12 + 12];
-            let (ep_ref, ix_ref) = references(s, false);
-            let er = &pick(i, ep_ref, &history, &t.bc1, &zero).ep;
-            let ir = &pick(i, ix_ref, &history, &t.bc1, &zero).ix;
-            let ep = [
-                zz_const::<5>(s[2]).wrapping_add(er[0]) & 31,
-                zz_const::<6>(s[3]).wrapping_add(er[1]) & 63,
-                zz_const::<5>(s[4]).wrapping_add(er[2]) & 31,
-                zz_const::<5>(s[5]).wrapping_add(er[3]) & 31,
-                zz_const::<6>(s[6]).wrapping_add(er[4]) & 63,
-                zz_const::<5>(s[7]).wrapping_add(er[5]) & 31,
-            ];
-            let ix = add_mod4_16(unpack_quads(&t.rank1_quad, &s[8..12]), ir);
-            history[i & (HISTORY - 1)] = Bc1State { ep, ix, _pad: [0; 10] };
-            bc1_color_scalar(&ep, &ix, &mut out_chunk[c * 8..c * 8 + 8]);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc1;
+        let mut engine = LaneEngine::<12, 1>::new(t, BC1_WIDTHS);
+        let zero = Bc1State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 12];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
+            let count = out_chunk.len() / 8;
+            engine.decode_chunk_scalar(t, src, count, &mut records)?;
+            for c in 0..count {
+                let i = base + c;
+                let s = &records[c * 12..c * 12 + 12];
+                let (ep_ref, ix_ref) = references(s, false);
+                let er = &pick(i, ep_ref, history, &t.bc1, &zero).ep;
+                let ir = &pick(i, ix_ref, history, &t.bc1, &zero).ix;
+                let ep = [
+                    zz_const::<5>(s[2]).wrapping_add(er[0]) & 31,
+                    zz_const::<6>(s[3]).wrapping_add(er[1]) & 63,
+                    zz_const::<5>(s[4]).wrapping_add(er[2]) & 31,
+                    zz_const::<5>(s[5]).wrapping_add(er[3]) & 31,
+                    zz_const::<6>(s[6]).wrapping_add(er[4]) & 63,
+                    zz_const::<5>(s[7]).wrapping_add(er[5]) & 31,
+                ];
+                let ix = add_mod4_16(unpack_quads(&t.rank1_quad, &s[8..12]), ir);
+                let slot = &mut history[i & (HISTORY - 1)];
+                slot.ep = ep;
+                slot.ix = ix;
+                bc1_color_scalar(&ep, &ix, &mut out_chunk[c * 8..c * 8 + 8]);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2032,6 +2112,10 @@ unsafe fn unpack_bc1_chunk_avx2(
     t: &Tables,
     out_chunk: &mut [u8],
 ) {
+    use std::arch::x86_64::*;
+    let mask3 = _mm_set1_epi8(3);
+    let bc1_lut = _mm_setr_epi8(0, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let out_base = out_chunk.as_mut_ptr();
     for c in 0..count {
         let i = base + c;
         let s = &records[c * 12..c * 12 + 12];
@@ -2046,93 +2130,106 @@ unsafe fn unpack_bc1_chunk_avx2(
             zz_const::<6>(s[6]).wrapping_add(er[4]) & 63,
             zz_const::<5>(s[7]).wrapping_add(er[5]) & 31,
         ];
-        let ix = add_mod4_16(unpack_quads(&t.rank1_quad, &s[8..12]), ir);
-        history[i & (HISTORY - 1)] = Bc1State { ep, ix, _pad: [0; 10] };
-        // SAFETY: caller verified AVX2 + BMI2.
-        unsafe { bc1_color_avx2(&ep, &ix, &mut out_chunk[c * 8..c * 8 + 8]) };
+        // SAFETY: `s.len() == 12`, `ir` & `slot.ix` are 16-byte aligned arrays,
+        // `out_chunk.len() >= count * 8`, and caller verified AVX2 + BMI2.
+        unsafe {
+            let res = unpack_quads_xmm(&t.rank1_quad_u32, &s[8..12]);
+            let ix_v = _mm_and_si128(_mm_add_epi8(res, _mm_load_si128(ir.as_ptr().cast())), mask3);
+            let slot = &mut history[i & (HISTORY - 1)];
+            slot.ep = ep;
+            _mm_store_si128(slot.ix.as_mut_ptr().cast(), ix_v);
+            bc1_color_reg_bmi2(&ep, ix_v, bc1_lut, out_base.add(c * 8));
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc1_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 1>::new(t, BC1_WIDTHS);
-    let mut history = [Bc1State::default(); HISTORY];
-    let zero = Bc1State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 12];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
-        let count = out_chunk.len() / 8;
-        // SAFETY: caller verified AVX2 + BMI2.
-        unsafe {
-            engine.decode_chunk_avx2(t, src, count, &mut records)?;
-            unpack_bc1_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc1;
+        let mut engine = LaneEngine::<12, 1>::new(t, BC1_WIDTHS);
+        let zero = Bc1State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 12];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
+            let count = out_chunk.len() / 8;
+            // SAFETY: caller verified AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx2(t, src, count, &mut records)?;
+                unpack_bc1_chunk_avx2(&records, count, base, history, &zero, t, out_chunk);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
 unsafe fn decode_bc1_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 1>::new(t, BC1_WIDTHS);
-    let mut history = [Bc1State::default(); HISTORY];
-    let zero = Bc1State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 12];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
-        let count = out_chunk.len() / 8;
-        // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
-        unsafe {
-            engine.decode_chunk_avx512(t, src, count, &mut records)?;
-            unpack_bc1_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc1;
+        let mut engine = LaneEngine::<12, 1>::new(t, BC1_WIDTHS);
+        let zero = Bc1State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 12];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
+            let count = out_chunk.len() / 8;
+            // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx512(t, src, count, &mut records)?;
+                unpack_bc1_chunk_avx2(&records, count, base, history, &zero, t, out_chunk);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn decode_bc3_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 2>::new(t, BC3_WIDTHS);
-    let mut history = [Bc3State::default(); HISTORY];
-    let zero = Bc3State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 24];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
-        let count = out_chunk.len() / 16;
-        engine.decode_chunk_scalar(t, src, count, &mut records)?;
-        for c in 0..count {
-            let i = base + c;
-            let s = &records[c * 24..c * 24 + 24];
-            let (ep_ref, ix_ref) = references(s, true);
-            let er = &pick(i, ep_ref, &history, &t.bc3, &zero).ep;
-            let ir = pick(i, ix_ref, &history, &t.bc3, &zero);
-            let ep = [
-                zz_const::<5>(s[14]).wrapping_add(er[0]) & 31,
-                zz_const::<6>(s[16]).wrapping_add(er[1]) & 63,
-                zz_const::<5>(s[18]).wrapping_add(er[2]) & 31,
-                zz_const::<5>(s[15]).wrapping_add(er[3]) & 31,
-                zz_const::<6>(s[17]).wrapping_add(er[4]) & 63,
-                zz_const::<5>(s[19]).wrapping_add(er[5]) & 31,
-                zz_const::<8>(s[4]).wrapping_add(er[6]),
-                zz_const::<8>(s[5]).wrapping_add(er[7]),
-            ];
-            let ix_a = add_mod8_16(unpack_pairs16(&t.rank3a_pair, &s[6..14]), &ir.ix_a);
-            let ix_c = add_mod4_16(unpack_quads(&t.rank3c_quad, &s[20..24]), &ir.ix_c);
-            history[i & (HISTORY - 1)] = Bc3State {
-                ep,
-                ix_a,
-                ix_c,
-                _pad: [0; 8],
-            };
-            let out = &mut out_chunk[c * 16..c * 16 + 16];
-            bc4_alpha_scalar(ep[6], ep[7], &ix_a, &mut out[..8]);
-            bc1_color_scalar(&[ep[0], ep[1], ep[2], ep[3], ep[4], ep[5]], &ix_c, &mut out[8..]);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc3;
+        let mut engine = LaneEngine::<12, 2>::new(t, BC3_WIDTHS);
+        let zero = Bc3State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 24];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+            let count = out_chunk.len() / 16;
+            engine.decode_chunk_scalar(t, src, count, &mut records)?;
+            for c in 0..count {
+                let i = base + c;
+                let s = &records[c * 24..c * 24 + 24];
+                let (ep_ref, ix_ref) = references(s, true);
+                let er = &pick(i, ep_ref, history, &t.bc3, &zero).ep;
+                let ir = pick(i, ix_ref, history, &t.bc3, &zero);
+                let ep = [
+                    zz_const::<5>(s[14]).wrapping_add(er[0]) & 31,
+                    zz_const::<6>(s[16]).wrapping_add(er[1]) & 63,
+                    zz_const::<5>(s[18]).wrapping_add(er[2]) & 31,
+                    zz_const::<5>(s[15]).wrapping_add(er[3]) & 31,
+                    zz_const::<6>(s[17]).wrapping_add(er[4]) & 63,
+                    zz_const::<5>(s[19]).wrapping_add(er[5]) & 31,
+                    zz_const::<8>(s[4]).wrapping_add(er[6]),
+                    zz_const::<8>(s[5]).wrapping_add(er[7]),
+                ];
+                let ix_a = add_mod8_16(unpack_pairs16(&t.rank3a_pair, &s[6..14]), &ir.ix_a);
+                let ix_c = add_mod4_16(unpack_quads(&t.rank3c_quad, &s[20..24]), &ir.ix_c);
+                let slot = &mut history[i & (HISTORY - 1)];
+                slot.ep = ep;
+                slot.ix_a = ix_a;
+                slot.ix_c = ix_c;
+                let out = &mut out_chunk[c * 16..c * 16 + 16];
+                bc4_alpha_scalar(ep[6], ep[7], &ix_a, &mut out[..8]);
+                bc1_color_scalar(&[ep[0], ep[1], ep[2], ep[3], ep[4], ep[5]], &ix_c, &mut out[8..]);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2147,6 +2244,12 @@ unsafe fn unpack_bc3_chunk_avx2(
     t: &Tables,
     out_chunk: &mut [u8],
 ) {
+    use std::arch::x86_64::*;
+    let mask7 = _mm_set1_epi8(7);
+    let mask3 = _mm_set1_epi8(3);
+    let bc4_lut = _mm_setr_epi8(0, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    let bc1_lut = _mm_setr_epi8(0, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let out_base = out_chunk.as_mut_ptr();
     for c in 0..count {
         let i = base + c;
         let s = &records[c * 24..c * 24 + 24];
@@ -2163,23 +2266,22 @@ unsafe fn unpack_bc3_chunk_avx2(
             zz_const::<8>(s[4]).wrapping_add(er[6]),
             zz_const::<8>(s[5]).wrapping_add(er[7]),
         ];
-        let ix_a = add_mod8_16(unpack_pairs16(&t.rank3a_pair, &s[6..14]), &ir.ix_a);
-        let ix_c = add_mod4_16(unpack_quads(&t.rank3c_quad, &s[20..24]), &ir.ix_c);
-        history[i & (HISTORY - 1)] = Bc3State {
-            ep,
-            ix_a,
-            ix_c,
-            _pad: [0; 8],
-        };
-        let out = &mut out_chunk[c * 16..c * 16 + 16];
-        // SAFETY: caller verified AVX2 + BMI2.
+        // SAFETY: `s.len() == 24`, `ir.ix_a`/`ir.ix_c` and `slot.ix_a`/`slot.ix_c` are 16-byte
+        // aligned, `out_chunk.len() >= count * 16`, and caller verified AVX2 + BMI2.
         unsafe {
-            bc4_alpha_avx2(ep[6], ep[7], &ix_a, &mut out[..8]);
-            bc1_color_avx2(
-                &[ep[0], ep[1], ep[2], ep[3], ep[4], ep[5]],
-                &ix_c,
-                &mut out[8..],
-            );
+            let res_a = unpack_pairs16_xmm(&t.rank3a_pair_u16, &s[6..14]);
+            let ix_a =
+                _mm_and_si128(_mm_add_epi8(res_a, _mm_load_si128(ir.ix_a.as_ptr().cast())), mask7);
+            let res_c = unpack_quads_xmm(&t.rank3c_quad_u32, &s[20..24]);
+            let ix_c =
+                _mm_and_si128(_mm_add_epi8(res_c, _mm_load_si128(ir.ix_c.as_ptr().cast())), mask3);
+            let slot = &mut history[i & (HISTORY - 1)];
+            slot.ep = ep;
+            _mm_store_si128(slot.ix_a.as_mut_ptr().cast(), ix_a);
+            _mm_store_si128(slot.ix_c.as_mut_ptr().cast(), ix_c);
+            let out = out_base.add(c * 16);
+            bc4_alpha_reg_bmi2(ep[6], ep[7], ix_a, bc4_lut, out);
+            bc1_color_reg_bmi2(&[ep[0], ep[1], ep[2], ep[3], ep[4], ep[5]], ix_c, bc1_lut, out.add(8));
         }
     }
 }
@@ -2187,69 +2289,80 @@ unsafe fn unpack_bc3_chunk_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc3_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 2>::new(t, BC3_WIDTHS);
-    let mut history = [Bc3State::default(); HISTORY];
-    let zero = Bc3State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 24];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
-        let count = out_chunk.len() / 16;
-        // SAFETY: caller verified AVX2 + BMI2.
-        unsafe {
-            engine.decode_chunk_avx2(t, src, count, &mut records)?;
-            unpack_bc3_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc3;
+        let mut engine = LaneEngine::<12, 2>::new(t, BC3_WIDTHS);
+        let zero = Bc3State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 24];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+            let count = out_chunk.len() / 16;
+            // SAFETY: caller verified AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx2(t, src, count, &mut records)?;
+                unpack_bc3_chunk_avx2(&records, count, base, history, &zero, t, out_chunk);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
 unsafe fn decode_bc3_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 2>::new(t, BC3_WIDTHS);
-    let mut history = [Bc3State::default(); HISTORY];
-    let zero = Bc3State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 24];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
-        let count = out_chunk.len() / 16;
-        // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
-        unsafe {
-            engine.decode_chunk_avx512(t, src, count, &mut records)?;
-            unpack_bc3_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc3;
+        let mut engine = LaneEngine::<12, 2>::new(t, BC3_WIDTHS);
+        let zero = Bc3State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 24];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+            let count = out_chunk.len() / 16;
+            // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx512(t, src, count, &mut records)?;
+                unpack_bc3_chunk_avx2(&records, count, base, history, &zero, t, out_chunk);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn decode_bc4_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 1>::new(t, BC4_WIDTHS);
-    let mut history = [Bc4State::default(); HISTORY];
-    let zero = Bc4State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 12];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
-        let count = out_chunk.len() / 8;
-        engine.decode_chunk_scalar(t, src, count, &mut records)?;
-        for c in 0..count {
-            let i = base + c;
-            let s = &records[c * 12..c * 12 + 12];
-            let (ep_ref, ix_ref) = references(s, false);
-            let er = &pick(i, ep_ref, &history, &t.bc4, &zero).ep;
-            let ir = &pick(i, ix_ref, &history, &t.bc4, &zero).ix;
-            let ep = [
-                zz_const::<8>(s[2]).wrapping_add(er[0]),
-                zz_const::<8>(s[3]).wrapping_add(er[1]),
-            ];
-            let ix = add_mod8_16(unpack_pairs16(&t.rank4_pair, &s[4..12]), ir);
-            history[i & (HISTORY - 1)] = Bc4State { ep, ix, _pad: [0; 14] };
-            bc4_alpha_scalar(ep[0], ep[1], &ix, &mut out_chunk[c * 8..c * 8 + 8]);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc4;
+        let mut engine = LaneEngine::<12, 1>::new(t, BC4_WIDTHS);
+        let zero = Bc4State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 12];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
+            let count = out_chunk.len() / 8;
+            engine.decode_chunk_scalar(t, src, count, &mut records)?;
+            for c in 0..count {
+                let i = base + c;
+                let s = &records[c * 12..c * 12 + 12];
+                let (ep_ref, ix_ref) = references(s, false);
+                let er = &pick(i, ep_ref, history, &t.bc4, &zero).ep;
+                let ir = &pick(i, ix_ref, history, &t.bc4, &zero).ix;
+                let ep = [
+                    zz_const::<8>(s[2]).wrapping_add(er[0]),
+                    zz_const::<8>(s[3]).wrapping_add(er[1]),
+                ];
+                let ix = add_mod8_16(unpack_pairs16(&t.rank4_pair, &s[4..12]), ir);
+                let slot = &mut history[i & (HISTORY - 1)];
+                slot.ep = ep;
+                slot.ix = ix;
+                bc4_alpha_scalar(ep[0], ep[1], &ix, &mut out_chunk[c * 8..c * 8 + 8]);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2264,6 +2377,10 @@ unsafe fn unpack_bc4_chunk_avx2(
     t: &Tables,
     out_chunk: &mut [u8],
 ) {
+    use std::arch::x86_64::*;
+    let mask7 = _mm_set1_epi8(7);
+    let bc4_lut = _mm_setr_epi8(0, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    let out_base = out_chunk.as_mut_ptr();
     for c in 0..count {
         let i = base + c;
         let s = &records[c * 12..c * 12 + 12];
@@ -2274,89 +2391,102 @@ unsafe fn unpack_bc4_chunk_avx2(
             zz_const::<8>(s[2]).wrapping_add(er[0]),
             zz_const::<8>(s[3]).wrapping_add(er[1]),
         ];
-        let ix = add_mod8_16(unpack_pairs16(&t.rank4_pair, &s[4..12]), ir);
-        history[i & (HISTORY - 1)] = Bc4State { ep, ix, _pad: [0; 14] };
-        // SAFETY: caller verified AVX2 + BMI2.
-        unsafe { bc4_alpha_avx2(ep[0], ep[1], &ix, &mut out_chunk[c * 8..c * 8 + 8]) };
+        // SAFETY: `s.len() == 12`, `ir` & `slot.ix` are 16-byte aligned arrays,
+        // `out_chunk.len() >= count * 8`, and caller verified AVX2 + BMI2.
+        unsafe {
+            let res = unpack_pairs16_xmm(&t.rank4_pair_u16, &s[4..12]);
+            let ix_v = _mm_and_si128(_mm_add_epi8(res, _mm_load_si128(ir.as_ptr().cast())), mask7);
+            let slot = &mut history[i & (HISTORY - 1)];
+            slot.ep = ep;
+            _mm_store_si128(slot.ix.as_mut_ptr().cast(), ix_v);
+            bc4_alpha_reg_bmi2(ep[0], ep[1], ix_v, bc4_lut, out_base.add(c * 8));
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc4_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 1>::new(t, BC4_WIDTHS);
-    let mut history = [Bc4State::default(); HISTORY];
-    let zero = Bc4State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 12];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
-        let count = out_chunk.len() / 8;
-        // SAFETY: caller verified AVX2 + BMI2.
-        unsafe {
-            engine.decode_chunk_avx2(t, src, count, &mut records)?;
-            unpack_bc4_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc4;
+        let mut engine = LaneEngine::<12, 1>::new(t, BC4_WIDTHS);
+        let zero = Bc4State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 12];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
+            let count = out_chunk.len() / 8;
+            // SAFETY: caller verified AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx2(t, src, count, &mut records)?;
+                unpack_bc4_chunk_avx2(&records, count, base, history, &zero, t, out_chunk);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
 unsafe fn decode_bc4_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 1>::new(t, BC4_WIDTHS);
-    let mut history = [Bc4State::default(); HISTORY];
-    let zero = Bc4State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 12];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
-        let count = out_chunk.len() / 8;
-        // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
-        unsafe {
-            engine.decode_chunk_avx512(t, src, count, &mut records)?;
-            unpack_bc4_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc4;
+        let mut engine = LaneEngine::<12, 1>::new(t, BC4_WIDTHS);
+        let zero = Bc4State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 12];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
+            let count = out_chunk.len() / 8;
+            // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx512(t, src, count, &mut records)?;
+                unpack_bc4_chunk_avx2(&records, count, base, history, &zero, t, out_chunk);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn decode_bc5_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 2>::new(t, BC5_WIDTHS);
-    let mut history = [Bc5State::default(); HISTORY];
-    let zero = Bc5State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 24];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
-        let count = out_chunk.len() / 16;
-        engine.decode_chunk_scalar(t, src, count, &mut records)?;
-        for c in 0..count {
-            let i = base + c;
-            let s = &records[c * 24..c * 24 + 24];
-            let (ep_ref, ix_ref) = references(s, true);
-            let er = &pick(i, ep_ref, &history, &t.bc5, &zero).ep;
-            let ir = pick(i, ix_ref, &history, &t.bc5, &zero);
-            let ep = [
-                zz_const::<8>(s[4]).wrapping_add(er[0]),
-                zz_const::<8>(s[5]).wrapping_add(er[1]),
-                zz_const::<8>(s[6]).wrapping_add(er[2]),
-                zz_const::<8>(s[7]).wrapping_add(er[3]),
-            ];
-            let ix_0 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[8..16]), &ir.ix_0);
-            let ix_1 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[16..24]), &ir.ix_1);
-            history[i & (HISTORY - 1)] = Bc5State {
-                ep,
-                ix_0,
-                ix_1,
-                _pad: [0; 12],
-            };
-            let out = &mut out_chunk[c * 16..c * 16 + 16];
-            bc4_alpha_scalar(ep[0], ep[1], &ix_0, &mut out[..8]);
-            bc4_alpha_scalar(ep[2], ep[3], &ix_1, &mut out[8..]);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc5;
+        let mut engine = LaneEngine::<12, 2>::new(t, BC5_WIDTHS);
+        let zero = Bc5State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 24];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+            let count = out_chunk.len() / 16;
+            engine.decode_chunk_scalar(t, src, count, &mut records)?;
+            for c in 0..count {
+                let i = base + c;
+                let s = &records[c * 24..c * 24 + 24];
+                let (ep_ref, ix_ref) = references(s, true);
+                let er = &pick(i, ep_ref, history, &t.bc5, &zero).ep;
+                let ir = pick(i, ix_ref, history, &t.bc5, &zero);
+                let ep = [
+                    zz_const::<8>(s[4]).wrapping_add(er[0]),
+                    zz_const::<8>(s[5]).wrapping_add(er[1]),
+                    zz_const::<8>(s[6]).wrapping_add(er[2]),
+                    zz_const::<8>(s[7]).wrapping_add(er[3]),
+                ];
+                let ix_0 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[8..16]), &ir.ix_0);
+                let ix_1 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[16..24]), &ir.ix_1);
+                let slot = &mut history[i & (HISTORY - 1)];
+                slot.ep = ep;
+                slot.ix_0 = ix_0;
+                slot.ix_1 = ix_1;
+                let out = &mut out_chunk[c * 16..c * 16 + 16];
+                bc4_alpha_scalar(ep[0], ep[1], &ix_0, &mut out[..8]);
+                bc4_alpha_scalar(ep[2], ep[3], &ix_1, &mut out[8..]);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2371,6 +2501,13 @@ unsafe fn unpack_bc5_chunk_avx2(
     t: &Tables,
     out_chunk: &mut [u8],
 ) {
+    use std::arch::x86_64::*;
+    let mask7_y = _mm256_set1_epi8(7);
+    let bc4_lut_y = _mm256_setr_epi8(
+        0, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    );
+    let out_base = out_chunk.as_mut_ptr();
     for c in 0..count {
         let i = base + c;
         let s = &records[c * 24..c * 24 + 24];
@@ -2383,19 +2520,36 @@ unsafe fn unpack_bc5_chunk_avx2(
             zz_const::<8>(s[6]).wrapping_add(er[2]),
             zz_const::<8>(s[7]).wrapping_add(er[3]),
         ];
-        let ix_0 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[8..16]), &ir.ix_0);
-        let ix_1 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[16..24]), &ir.ix_1);
-        history[i & (HISTORY - 1)] = Bc5State {
-            ep,
-            ix_0,
-            ix_1,
-            _pad: [0; 12],
-        };
-        let out = &mut out_chunk[c * 16..c * 16 + 16];
-        // SAFETY: caller verified AVX2 + BMI2.
+        // SAFETY: `Bc5State` is `#[repr(C)]` with contiguous 32-byte `ix_0` + `ix_1`,
+        // `out_chunk.len() >= count * 16`, and caller verified AVX2 + BMI2.
         unsafe {
-            bc4_alpha_avx2(ep[0], ep[1], &ix_0, &mut out[..8]);
-            bc4_alpha_avx2(ep[2], ep[3], &ix_1, &mut out[8..]);
+            let res0 = unpack_pairs16_xmm(&t.rank5_pair_u16, &s[8..16]);
+            let res1 = unpack_pairs16_xmm(&t.rank5_pair_u16, &s[16..24]);
+            let res_y = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(res0), res1);
+            let ir_y = _mm256_loadu_si256(ir.ix_0.as_ptr().cast());
+            let ix_y = _mm256_and_si256(_mm256_add_epi8(res_y, ir_y), mask7_y);
+            let slot = &mut history[i & (HISTORY - 1)];
+            slot.ep = ep;
+            _mm256_storeu_si256(slot.ix_0.as_mut_ptr().cast(), ix_y);
+
+            let c_y = _mm256_shuffle_epi8(bc4_lut_y, ix_y);
+            let c0 = _mm256_castsi256_si128(c_y);
+            let c1 = _mm256_extracti128_si256::<1>(c_y);
+            let lo0 = _pext_u64(_mm_cvtsi128_si64(c0) as u64, 0x0707_0707_0707_0707);
+            let hi0 = _pext_u64(_mm_extract_epi64::<1>(c0) as u64, 0x0707_0707_0707_0707);
+            let lo1 = _pext_u64(_mm_cvtsi128_si64(c1) as u64, 0x0707_0707_0707_0707);
+            let hi1 = _pext_u64(_mm_extract_epi64::<1>(c1) as u64, 0x0707_0707_0707_0707);
+            let w0 = u64::from(ep[0] ^ 0x80)
+                | (u64::from(ep[1] ^ 0x80) << 8)
+                | (lo0 << 16)
+                | (hi0 << 40);
+            let w1 = u64::from(ep[2] ^ 0x80)
+                | (u64::from(ep[3] ^ 0x80) << 8)
+                | (lo1 << 16)
+                | (hi1 << 40);
+            let out = out_base.add(c * 16);
+            (out as *mut u64).write_unaligned(w0.to_le());
+            (out.add(8) as *mut u64).write_unaligned(w1.to_le());
         }
     }
 }
@@ -2403,41 +2557,47 @@ unsafe fn unpack_bc5_chunk_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc5_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 2>::new(t, BC5_WIDTHS);
-    let mut history = [Bc5State::default(); HISTORY];
-    let zero = Bc5State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 24];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
-        let count = out_chunk.len() / 16;
-        // SAFETY: caller verified AVX2 + BMI2.
-        unsafe {
-            engine.decode_chunk_avx2(t, src, count, &mut records)?;
-            unpack_bc5_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc5;
+        let mut engine = LaneEngine::<12, 2>::new(t, BC5_WIDTHS);
+        let zero = Bc5State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 24];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+            let count = out_chunk.len() / 16;
+            // SAFETY: caller verified AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx2(t, src, count, &mut records)?;
+                unpack_bc5_chunk_avx2(&records, count, base, history, &zero, t, out_chunk);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
 unsafe fn decode_bc5_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-    let mut engine = LaneEngine::<12, 2>::new(t, BC5_WIDTHS);
-    let mut history = [Bc5State::default(); HISTORY];
-    let zero = Bc5State::default();
-    let mut records = [0u8; CHUNK_BLOCKS * 24];
-    let mut base = 0usize;
-    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
-        let count = out_chunk.len() / 16;
-        // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
-        unsafe {
-            engine.decode_chunk_avx512(t, src, count, &mut records)?;
-            unpack_bc5_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc5;
+        let mut engine = LaneEngine::<12, 2>::new(t, BC5_WIDTHS);
+        let zero = Bc5State::default();
+        let mut records = [0u8; CHUNK_BLOCKS * 24];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+            let count = out_chunk.len() / 16;
+            // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx512(t, src, count, &mut records)?;
+                unpack_bc5_chunk_avx2(&records, count, base, history, &zero, t, out_chunk);
+            }
+            base += count;
         }
-        base += count;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[inline(always)]
@@ -3331,12 +3491,13 @@ fn unpack_bc6_nibbles(s: &[u8]) -> [i16; 16] {
     cur
 }
 
-/// Compiled BC6H header run with its precomputed output bit offset `at`.
+/// Compiled BC6H header run with its precomputed output bit offset `at` and width `len`.
 #[derive(Clone, Copy)]
 struct CompiledRun {
     slot: u8,
     first: u8,
     at: u8,
+    len: u8,
     mask: u16,
 }
 
@@ -3353,6 +3514,7 @@ const BC6_COMPILED: [Bc6ModeLayout; 15] = {
         slot: 0,
         first: 0,
         at: 0,
+        len: 0,
         mask: 0,
     };
     let mut out = [Bc6ModeLayout {
@@ -3373,6 +3535,7 @@ const BC6_COMPILED: [Bc6ModeLayout; 15] = {
                 slot: run.slot,
                 first: run.first,
                 at: at as u8,
+                len: run.len,
                 mask: run.mask,
             };
             at += run.len as u32;
@@ -3537,28 +3700,26 @@ const BC6_PEXT_2SUB: [u64; 32] = {
 #[cfg(target_arch = "x86_64")]
 const BC6_PEXT_1SUB: u64 = make_pext_mask(4, 1u16);
 
+/// Compile-time-specialized pure-`u64` BC6H block packer for mode `MODE` (`1..=14`):
+/// every run offset, shift, and mask folds to immediate instructions with zero `u128` shifts.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn bc6_pack_fast(
-    ep: &Bc6Ep,
-    ix_bits: u64,
-    mode: u8,
-    part: u8,
-    shift: [u32; 4],
-    out: &mut [u8],
-) {
+fn bc6_pack_mode<const MODE: usize>(ep: &Bc6Ep, ix_bits: u64, part: u8, out: &mut [u8]) {
+    const {
+        assert!(MODE >= 1 && MODE <= 14);
+    }
+    let s0 = 16 - u32::from(BC6_BITS[MODE][0]);
+    let s1 = 16 - u32::from(BC6_BITS[MODE][1]);
+    let s2 = 16 - u32::from(BC6_BITS[MODE][2]);
+    let s3 = 16 - u32::from(BC6_BITS[MODE][3]);
     let mut fields = [0u16; 16];
-    let s0 = shift[0];
-    let s1 = shift[1];
-    let s2 = shift[2];
-    let s3 = shift[3];
     fields[0] = (ep.e[0][0] ^ 0x8000) >> s0;
     fields[1] = (ep.e[0][1] ^ 0x8000) >> s0;
     fields[2] = (ep.e[0][2] ^ 0x8000) >> s0;
     fields[4] = (ep.e[1][0] ^ 0x8000) >> s1;
     fields[5] = (ep.e[1][1] ^ 0x8000) >> s2;
     fields[6] = (ep.e[1][2] ^ 0x8000) >> s3;
-    if mode < 11 {
+    if MODE < 11 {
         fields[8] = (ep.e[2][0] ^ 0x8000) >> s1;
         fields[9] = (ep.e[2][1] ^ 0x8000) >> s2;
         fields[10] = (ep.e[2][2] ^ 0x8000) >> s3;
@@ -3567,16 +3728,48 @@ fn bc6_pack_fast(
         fields[14] = (ep.e[3][2] ^ 0x8000) >> s3;
         fields[15] = u16::from(part);
     }
-    let layout = &BC6_COMPILED[usize::from(mode)];
-    let mut v = u128::from(layout.code);
-    for run in &layout.runs[..layout.count] {
-        // SAFETY: `run.slot < 16` by construction in `r()`.
-        let f = unsafe { *fields.get_unchecked(usize::from(run.slot)) };
-        let val = u128::from((f >> run.first) & run.mask);
-        v |= val << run.at;
+    let layout = BC6_COMPILED[MODE];
+    let mut lo = layout.code;
+    let mut hi = ix_bits << (layout.header_bits - 64);
+    let mut i = 0usize;
+    while i < layout.count {
+        let run = layout.runs[i];
+        let val = u64::from((fields[usize::from(run.slot)] >> run.first) & run.mask);
+        let at = u32::from(run.at);
+        let end = at + u32::from(run.len);
+        if end <= 64 {
+            lo |= val << at;
+        } else if at >= 64 {
+            hi |= val << (at - 64);
+        } else {
+            lo |= val << at;
+            hi |= val >> (64 - at);
+        }
+        i += 1;
     }
-    v |= u128::from(ix_bits) << layout.header_bits;
-    out[..16].copy_from_slice(&v.to_le_bytes());
+    out[..8].copy_from_slice(&lo.to_le_bytes());
+    out[8..16].copy_from_slice(&hi.to_le_bytes());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn bc6_pack_fast(ep: &Bc6Ep, ix_bits: u64, mode: u8, part: u8, out: &mut [u8]) {
+    match mode {
+        1 => bc6_pack_mode::<1>(ep, ix_bits, part, out),
+        2 => bc6_pack_mode::<2>(ep, ix_bits, part, out),
+        3 => bc6_pack_mode::<3>(ep, ix_bits, part, out),
+        4 => bc6_pack_mode::<4>(ep, ix_bits, part, out),
+        5 => bc6_pack_mode::<5>(ep, ix_bits, part, out),
+        6 => bc6_pack_mode::<6>(ep, ix_bits, part, out),
+        7 => bc6_pack_mode::<7>(ep, ix_bits, part, out),
+        8 => bc6_pack_mode::<8>(ep, ix_bits, part, out),
+        9 => bc6_pack_mode::<9>(ep, ix_bits, part, out),
+        10 => bc6_pack_mode::<10>(ep, ix_bits, part, out),
+        11 => bc6_pack_mode::<11>(ep, ix_bits, part, out),
+        12 => bc6_pack_mode::<12>(ep, ix_bits, part, out),
+        13 => bc6_pack_mode::<13>(ep, ix_bits, part, out),
+        _ => bc6_pack_mode::<14>(ep, ix_bits, part, out),
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3663,7 +3856,7 @@ unsafe fn unpack_bc6_chunk_avx2(
         slot.1.bits = bits;
         // SAFETY: `slot.1.ix` is a 32-byte array.
         unsafe { _mm256_storeu_si256(slot.1.ix.as_mut_ptr().cast(), ix_v) };
-        bc6_pack_fast(&ep, ix_bits, mode, part, shift, &mut out_chunk[c * 16..c * 16 + 16]);
+        bc6_pack_fast(&ep, ix_bits, mode, part, &mut out_chunk[c * 16..c * 16 + 16]);
     }
     Ok(())
 }
@@ -4144,6 +4337,18 @@ mod tests {
                     for rem in (0..blocks).step_by(CHUNK_BLOCKS) {
                         let c = (blocks - rem).min(CHUNK_BLOCKS);
                         #[cfg(target_arch = "x86_64")]
+                        if std::arch::is_x86_feature_detected!("avx512f")
+                            && std::arch::is_x86_feature_detected!("avx512bw")
+                            && std::arch::is_x86_feature_detected!("avx512vl")
+                            && std::arch::is_x86_feature_detected!("avx512vbmi2")
+                            && std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("bmi2")
+                        {
+                            // SAFETY: runtime check confirmed AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+                            unsafe { eng.decode_chunk_avx512(&t, src_bb, c, &mut rec_buf).unwrap() };
+                            continue;
+                        }
+                        #[cfg(target_arch = "x86_64")]
                         if std::arch::is_x86_feature_detected!("avx2")
                             && std::arch::is_x86_feature_detected!("bmi2")
                         {
@@ -4157,6 +4362,18 @@ mod tests {
                     let mut eng = LaneEngine::<12, 2>::new(&t, widths.try_into().unwrap());
                     for rem in (0..blocks).step_by(CHUNK_BLOCKS) {
                         let c = (blocks - rem).min(CHUNK_BLOCKS);
+                        #[cfg(target_arch = "x86_64")]
+                        if std::arch::is_x86_feature_detected!("avx512f")
+                            && std::arch::is_x86_feature_detected!("avx512bw")
+                            && std::arch::is_x86_feature_detected!("avx512vl")
+                            && std::arch::is_x86_feature_detected!("avx512vbmi2")
+                            && std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("bmi2")
+                        {
+                            // SAFETY: runtime check confirmed AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+                            unsafe { eng.decode_chunk_avx512(&t, src_bb, c, &mut rec_buf).unwrap() };
+                            continue;
+                        }
                         #[cfg(target_arch = "x86_64")]
                         if std::arch::is_x86_feature_detected!("avx2")
                             && std::arch::is_x86_feature_detected!("bmi2")
@@ -4172,6 +4389,18 @@ mod tests {
                     for rem in (0..blocks).step_by(CHUNK_BLOCKS) {
                         let c = (blocks - rem).min(CHUNK_BLOCKS);
                         #[cfg(target_arch = "x86_64")]
+                        if std::arch::is_x86_feature_detected!("avx512f")
+                            && std::arch::is_x86_feature_detected!("avx512bw")
+                            && std::arch::is_x86_feature_detected!("avx512vl")
+                            && std::arch::is_x86_feature_detected!("avx512vbmi2")
+                            && std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("bmi2")
+                        {
+                            // SAFETY: runtime check confirmed AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+                            unsafe { eng.decode_chunk_avx512(&t, src_bb, c, &mut rec_buf).unwrap() };
+                            continue;
+                        }
+                        #[cfg(target_arch = "x86_64")]
                         if std::arch::is_x86_feature_detected!("avx2")
                             && std::arch::is_x86_feature_detected!("bmi2")
                         {
@@ -4184,12 +4413,30 @@ mod tests {
                 }
             }
             let lane_secs = t_lanes.elapsed().as_secs_f64() / f64::from(runs);
+            // Also time small-mip (64 blocks = 32x32 BC texture) decode latency.
+            let small_blocks = 64usize;
+            let mut small_recs = random_records(widths, per, small_blocks, bc == 7);
+            if bc == 6 {
+                for r in &mut small_recs {
+                    r[30] %= 14;
+                }
+            }
+            let small_src = stream(&t, widths, per, &small_recs);
+            let mut small_dst = vec![0u8; small_blocks * block];
+            decode(bc, &small_src, &mut small_dst, &t).unwrap();
+            let small_runs = 2000u32;
+            let ts0 = std::time::Instant::now();
+            for _ in 0..small_runs {
+                decode(bc, std::hint::black_box(&small_src), &mut small_dst, &t).unwrap();
+            }
+            let small_ns = ts0.elapsed().as_secs_f64() * 1e9 / f64::from(small_runs) / small_blocks as f64;
             println!(
-                "BC{bc}: {blocks} blocks, {:6.1} MB out/s, {:6.1} ns/block (lanes {:5.1} ns, block {:5.1} ns)",
+                "BC{bc}: {blocks} blocks, {:6.1} MB out/s, {:6.1} ns/block (lanes {:5.1} ns, block {:5.1} ns) | 64-blk: {:5.1} ns/blk",
                 (blocks * block) as f64 / secs / 1e6,
                 secs * 1e9 / blocks as f64,
                 lane_secs * 1e9 / blocks as f64,
                 (secs - lane_secs).max(0.0) * 1e9 / blocks as f64,
+                small_ns,
             );
         }
     }
@@ -4851,6 +5098,129 @@ mod tests {
                 let x_ref = h.wrapping_mul(f_ref).wrapping_add(rem_ref);
                 assert_eq!(x_soa, x_ref, "model {m} slot {slot} state mismatch");
             }
+        }
+    }
+
+    /// Wave 3 regression test verifying:
+    /// 1. Thread-local `SCRATCH` history reuse across back-to-back streams never leaks stale
+    ///    history slots (even when `ep_ref`/`ix_ref` points before block 0) across all 6 formats;
+    /// 2. All 14 BC6H specialized compile-time modes (`0..=13`) match `reference_decode_stream`
+    ///    byte-for-byte across scalar, AVX2+BMI2, and AVX-512 paths.
+    #[test]
+    fn wave3_scratch_reuse_and_all_bc6_modes_match_reference() {
+        let t = Tables::builtin().unwrap();
+        let valid_ctrl7: Vec<u16> = (0..512u16)
+            .filter(|&i| t.ctrl7_info[usize::from(i)].ctrl != 0)
+            .collect();
+        let formats: [(u8, &[u8], usize, usize); 6] = [
+            (1, &BC1_WIDTHS, 1, 8),
+            (3, &BC3_WIDTHS, 2, 16),
+            (4, &BC4_WIDTHS, 1, 8),
+            (5, &BC5_WIDTHS, 2, 16),
+            (6, &BC6_WIDTHS, 2, 16),
+            (7, &BC7_WIDTHS, 2, 16),
+        ];
+
+        for (bc, widths, per, block) in formats {
+            // Step A: Poison every single slot `0..256` of thread-local `SCRATCH` with a 512-block stream.
+            let mut poison_rec = random_records(widths, per, 512, false);
+            if bc == 6 {
+                for (i, r) in poison_rec.iter_mut().enumerate() {
+                    r[30] = (i % 14) as u8;
+                }
+            } else if bc == 7 {
+                for (i, r) in poison_rec.iter_mut().enumerate() {
+                    let code = valid_ctrl7[i % valid_ctrl7.len()];
+                    r[30] = (code & 31) as u8;
+                    r[31] = ((code >> 5) & 15) as u8;
+                }
+            }
+            let poison_src = multi_fragment_stream(&t, widths, per, &poison_rec, 127);
+            let mut poison_dst = vec![0u8; 512 * block];
+            decode(bc, &poison_src, &mut poison_dst, &t).unwrap();
+
+            // Step B: Immediately decode small & medium streams on the SAME thread whose initial blocks
+            // deliberately reference history slots before block 0 (must resolve to `zero`, never stale `SCRATCH`!).
+            for blocks in [1usize, 17, 64, 255, 300] {
+                let mut records = random_records(widths, per, blocks, false);
+                for (i, r) in records.iter_mut().enumerate() {
+                    // Force early blocks to reference history distances > i (must pick `zero`!).
+                    if i < 16 {
+                        if per == 1 {
+                            r[0] = (i as u8) + 3;
+                            r[1] = 200;
+                        } else {
+                            let ep_r = (i + 5) as u8;
+                            let ix_r = 210u8;
+                            r[0] = ep_r & 0xf;
+                            r[1] = ep_r >> 4;
+                            r[2] = ix_r & 0xf;
+                            r[3] = ix_r >> 4;
+                        }
+                    }
+                    if bc == 6 {
+                        r[30] = ((i * 5 + blocks) % 14) as u8;
+                    } else if bc == 7 {
+                        let code = valid_ctrl7[(i * 7 + blocks) % valid_ctrl7.len()];
+                        r[30] = (code & 31) as u8;
+                        r[31] = ((code >> 5) & 15) as u8;
+                    }
+                }
+                let src = multi_fragment_stream(&t, widths, per, &records, 41);
+                let mut expected = vec![0u8; blocks * block];
+                reference_decode_stream(bc, &src, &mut expected, &t).unwrap();
+
+                let mut got_fast = vec![0u8; blocks * block];
+                decode(bc, &src, &mut got_fast, &t).unwrap();
+                assert_eq!(got_fast, expected, "SCRATCH reuse fast mismatch BC{bc} blocks={blocks}");
+
+                let mut got_scalar = vec![0u8; blocks * block];
+                decode_scalar(bc, &src, &mut got_scalar, &t).unwrap();
+                assert_eq!(got_scalar, expected, "SCRATCH reuse scalar mismatch BC{bc} blocks={blocks}");
+
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("bmi2")
+                {
+                    let mut got_avx2 = vec![0u8; blocks * block];
+                    // SAFETY: runtime check confirmed AVX2 + BMI2.
+                    unsafe { decode_avx2_bmi2(bc, &src, &mut got_avx2, &t).unwrap() };
+                    assert_eq!(got_avx2, expected, "SCRATCH reuse avx2 mismatch BC{bc} blocks={blocks}");
+                }
+
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                    && std::arch::is_x86_feature_detected!("avx512vbmi2")
+                    && std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("bmi2")
+                {
+                    let mut got_avx512 = vec![0u8; blocks * block];
+                    // SAFETY: runtime check confirmed AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+                    unsafe { decode_avx512(bc, &src, &mut got_avx512, &t).unwrap() };
+                    assert_eq!(got_avx512, expected, "SCRATCH reuse avx512 mismatch BC{bc} blocks={blocks}");
+                }
+            }
+        }
+
+        // Dedicated per-mode BC6H sweep covering every single compile-time specialized mode `0..=13`.
+        for mode in 0..14u8 {
+            let mut records = random_records(&BC6_WIDTHS, 2, 128, false);
+            for r in &mut records {
+                r[30] = mode;
+            }
+            let src = multi_fragment_stream(&t, &BC6_WIDTHS, 2, &records, 37);
+            let mut expected = vec![0u8; 128 * 16];
+            reference_decode_stream(6, &src, &mut expected, &t).unwrap();
+
+            let mut got_fast = vec![0u8; 128 * 16];
+            decode(6, &src, &mut got_fast, &t).unwrap();
+            assert_eq!(got_fast, expected, "BC6H mode {mode} fast mismatch");
+
+            let mut got_scalar = vec![0u8; 128 * 16];
+            decode_scalar(6, &src, &mut got_scalar, &t).unwrap();
+            assert_eq!(got_scalar, expected, "BC6H mode {mode} scalar mismatch");
         }
     }
 }

@@ -528,6 +528,7 @@ pub(super) fn analyze_bvh32_structure(
 /// for `cand`, ignoring `other_skipped` (non-callback blocks of other active
 /// candidates) and `other_dead_sites` (their dead pre-loop stack-init chains)
 /// while still seeding `other_seeds` (their lifted entry inputs).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_candidate(
     parts: &Parts<'_>,
     ir: &IrIndex<'_>,
@@ -535,6 +536,8 @@ pub(super) fn finalize_candidate(
     other_skipped: &HashSet<usize>,
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
+    all_global_loads: &[Site],
+    meets: &mut crate::structure::Meets,
 ) -> Result<FinalizedCandidate, String> {
     let p = parts.p;
     let st = parts.st;
@@ -553,6 +556,7 @@ pub(super) fn finalize_candidate(
         other_seeds,
         cand.tmax_phi,
         &cand.tri_info,
+        meets,
     )?;
 
     // 9. Identify ALL `global_load_dword*` attribute loads (both candidate loads
@@ -565,37 +569,48 @@ pub(super) fn finalize_candidate(
     // 9a. Candidate attribute loads inside callback (if any).
     if let Some(cb) = &cand.tri_info.callback {
         let cb_sites = callback_sites(p, cb);
+        let cb_blocks: HashSet<usize> = cb_sites.iter().map(|&(b, _)| b).collect();
         let cand_inst_set: HashSet<Value> = cb.cand_insts.iter().copied().collect();
         let cand_tri_set: HashSet<Value> = cb.cand_tris.iter().copied().collect();
         find_attr_loads(
             ir,
             st,
             &cb_sites,
+            &cb_blocks,
             &cand.tlas_info,
             &cand_inst_set,
             &cand_tri_set,
             true,
             &mut attr_loads,
             &mut dead_sites_raw,
+            meets,
         )?;
     }
 
     // 9b. Committed attribute loads outside `loop_blocks` (ignoring other skipped loops).
-    let post_sites: Vec<Site> = (0..p.blocks.len())
-        .filter(|b| !cand.loop_blocks.contains(b) && !other_skipped.contains(b))
-        .flat_map(|b| (0..p.blocks[b].insts.len()).map(move |i| (b, i)))
-        .collect();
-    find_attr_loads(
-        ir,
-        st,
-        &post_sites,
-        &cand.tlas_info,
-        &committed_inst_vals,
-        &committed_tri_vals,
-        false,
-        &mut attr_loads,
-        &mut dead_sites_raw,
-    )?;
+    if !committed_inst_vals.is_empty() {
+        let post_blocks: HashSet<usize> = (0..p.blocks.len())
+            .filter(|b| !cand.loop_blocks.contains(b) && !other_skipped.contains(b))
+            .collect();
+        let post_loads: Vec<Site> = all_global_loads
+            .iter()
+            .copied()
+            .filter(|&(b, _)| post_blocks.contains(&b))
+            .collect();
+        find_attr_loads(
+            ir,
+            st,
+            &post_loads,
+            &post_blocks,
+            &cand.tlas_info,
+            &committed_inst_vals,
+            &committed_tri_vals,
+            false,
+            &mut attr_loads,
+            &mut dead_sites_raw,
+            meets,
+        )?;
+    }
 
     // 10. Find dead pre-loop setup instructions (TLAS+48 root load, LDS stack init `ds_write_b32` + `v_mbcnt`).
     if !cand.is_bvh32 {

@@ -353,12 +353,19 @@ struct State {
     running: Vec<(u64, ThreadId)>,
 }
 
+struct PollSource {
+    source: Box<dyn Source>,
+    /// Snapshot from the previous poll so steady-state polls with unchanged
+    /// input and no pending callbacks skip locking `Hub::state`.
+    last_poll: Option<([Option<PadState>; PADS], Vec<KeyState>)>,
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
-    source: Mutex<Box<dyn Source>>,
+    source: Mutex<PollSource>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
     /// True when the background poll thread owns `source` I/O (production);
@@ -368,6 +375,9 @@ pub struct Hub {
     connected: [AtomicBool; DEVICES],
     /// 4-bit mask of host pad slots present on the latest poll.
     connected_pads: AtomicU8,
+    /// True while `state.pending` holds async enumeration callbacks waiting
+    /// for the next poll.
+    has_pending: AtomicBool,
     /// Last `(mask << 32) | (high << 16) | low` sent per device to skip
     /// redundant per-frame `set_rumble` calls without locking `source`.
     last_rumble: [AtomicU64; DEVICES],
@@ -409,11 +419,15 @@ impl Hub {
                 hub: std::ptr::null(),
             },
             devices: std::array::from_fn(Device::new),
-            source: Mutex::new(source),
+            source: Mutex::new(PollSource {
+                source,
+                last_poll: None,
+            }),
             one_pad,
             has_poller,
             connected: std::array::from_fn(|_| AtomicBool::new(false)),
             connected_pads: AtomicU8::new(0),
+            has_pending: AtomicBool::new(false),
             last_rumble: std::array::from_fn(|_| AtomicU64::new(0)),
             pending_rumble: std::array::from_fn(|_| AtomicU64::new(0)),
             state: Mutex::new(State {
@@ -441,6 +455,7 @@ impl Hub {
         let _ = std::thread::Builder::new()
             .name("victory-gameinput".into())
             .spawn(move || {
+                super::kernel::pin_host_worker_off_title_ccd();
                 loop {
                     std::thread::sleep(POLL);
                     hub.poll();
@@ -455,18 +470,28 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
-            let mut source = lock(&self.source);
+        let (pads, keys, unchanged) = {
+            let mut poll_src = lock(&self.source);
             if self.has_poller {
                 for (slot, pending) in self.pending_rumble.iter().enumerate() {
                     let packed = pending.swap(0, Ordering::AcqRel);
                     if packed & (1u64 << 32) != 0 {
-                        source.rumble(slot, packed as u16, (packed >> 16) as u16);
+                        poll_src
+                            .source
+                            .rumble(slot, packed as u16, (packed >> 16) as u16);
                     }
                 }
             }
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let pads: [_; PADS] = std::array::from_fn(|slot| poll_src.source.pad(slot));
+            let keys = poll_src.source.keys();
+            let unchanged = poll_src
+                .last_poll
+                .as_ref()
+                .is_some_and(|(last_pads, last_keys)| *last_pads == pads && *last_keys == keys);
+            if !unchanged {
+                poll_src.last_poll = Some((pads, keys.clone()));
+            }
+            (pads, keys, unchanged)
         };
         let mut pad_mask = 0u8;
         for (slot, pad) in pads.iter().enumerate() {
@@ -475,9 +500,14 @@ impl Hub {
             }
         }
         self.connected_pads.store(pad_mask, Ordering::Release);
-        let events =
-            self.state()
-                .poll(&self.devices, &self.connected, self.one_pad, pads, keys);
+        if unchanged && !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let events = {
+            let mut state = self.state();
+            self.has_pending.store(false, Ordering::Release);
+            state.poll(&self.devices, &self.connected, self.one_pad, pads, keys)
+        };
         self.deliver(events);
     }
 
@@ -872,8 +902,9 @@ extern "system" fn register_device(
             "input device callback"
         );
         state.callbacks.push(registration);
-        if enumeration == ASYNC_ENUMERATION {
+        if enumeration == ASYNC_ENUMERATION && !found.is_empty() {
             state.pending.append(&mut found);
+            hub.has_pending.store(true, Ordering::Release);
         }
     }
     if !out.is_null() {
@@ -1054,10 +1085,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         }
         return;
     }
-    let mut source = lock(&hub.source);
+    let mut poll_src = lock(&hub.source);
     for slot in 0..PADS {
         if mask & (1u8 << slot) != 0 {
-            source.rumble(slot, low, high);
+            poll_src.source.rumble(slot, low, high);
         }
     }
 }
@@ -1405,12 +1436,22 @@ mod host {
 
     /// The foreground window is one of ours (the title's or our fallback).
     fn focused() -> bool {
-        let mut process = 0;
-        // SAFETY: plain queries; a null window gives process 0.
-        unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+        static PID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        // SAFETY: plain query; null means no foreground window.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return false;
         }
+        let mut process = 0;
+        // SAFETY: valid foreground window handle.
+        unsafe {
+            GetWindowThreadProcessId(fg, &mut process);
+        }
+        let me = *PID.get_or_init(|| {
+            // SAFETY: plain query.
+            unsafe { GetCurrentProcessId() }
+        });
+        process == me
     }
 
     #[test]
@@ -1858,5 +1899,48 @@ mod tests {
         );
         async_hub.poll();
         assert_eq!(async_host.lock().unwrap().rumble, [(0, 65535, 16383)]);
+    }
+
+    #[test]
+    fn steady_polls_skip_redundant_work_and_still_deliver_async_callbacks() {
+        let (hub, host) = fake_with(true);
+        // Repeated unchanged polls keep exact sequence numbers without allocating new readings.
+        let seq_before = hub.state().slots[FALLBACK].sequence;
+        for _ in 0..8 {
+            hub.poll();
+        }
+        assert_eq!(hub.state().slots[FALLBACK].sequence, seq_before);
+
+        // Input transition still updates immediately.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(hub.state().slots[FALLBACK].sequence, seq_before + 1);
+
+        // Async enumeration callback sets `has_pending` and delivers even when input is steady.
+        static FIRED: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn on_device(_: u64, _: *mut c_void, _: *const Device, _: u64, _: u32, _: u32) {
+            FIRED.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut token = 0u64;
+        assert_eq!(
+            register_device(
+                &hub.object,
+                std::ptr::null(),
+                GAMEPAD_KIND,
+                STATUS_CONNECTED,
+                ASYNC_ENUMERATION,
+                std::ptr::null_mut(),
+                Some(on_device),
+                &mut token,
+            ),
+            S_OK
+        );
+        assert_eq!(FIRED.load(Ordering::SeqCst), 0);
+        hub.poll();
+        assert_eq!(FIRED.load(Ordering::SeqCst), 1);
+        stop_callback(&hub.object, token);
     }
 }

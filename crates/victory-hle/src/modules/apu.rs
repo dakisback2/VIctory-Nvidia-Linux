@@ -133,6 +133,8 @@ pub struct Connection {
     streams: Vec<Mutex<StreamSlot>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<AtomicU32>,
+    /// Mirrors `queue.results.len()` for lock-free empty polls.
+    pending_results: AtomicU32,
     queue: Mutex<QueueState>,
 }
 
@@ -224,6 +226,7 @@ pub extern "system" fn XApuConnect(
             })
             .collect(),
         queued: (0..streams).map(|_| AtomicU32::new(0)).collect(),
+        pending_results: AtomicU32::new(0),
         queue: Mutex::new(QueueState {
             results: VecDeque::with_capacity(queue_cap),
             commands: 0,
@@ -333,6 +336,9 @@ pub extern "system" fn XApuEnqueueCommand(
         connection.queued[stream].fetch_add(1, Ordering::Release);
         queue.commands = queue.commands.wrapping_add(1);
         queue.results.push_back(result);
+        connection
+            .pending_results
+            .store(queue.results.len() as u32, Ordering::Release);
         queue.commands
     };
     drop(slot);
@@ -431,6 +437,9 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     }
     // SAFETY: a connection from `XApuConnect`.
     let connection = unsafe { &*handle };
+    if connection.pending_results.load(Ordering::Acquire) == 0 {
+        return PENDING_RESULTS;
+    }
     let result = {
         let mut queue = lock(&connection.queue);
         let Some(result) = queue.results.pop_front() else {
@@ -439,6 +448,9 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         let stream = result.id.stream as usize;
         connection.queued[stream].fetch_sub(1, Ordering::Release);
         queue.dequeued = queue.dequeued.wrapping_add(1);
+        connection
+            .pending_results
+            .store(queue.results.len() as u32, Ordering::Release);
         result
     };
     // SAFETY: the title passes room for one result.
@@ -452,14 +464,15 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
     }
     // SAFETY: a connection from `XApuConnect`.
     let connection = unsafe { &*handle };
+    if total.is_null() {
+        return connection.pending_results.load(Ordering::Acquire);
+    }
     let (dequeued, pending) = {
         let queue = lock(&connection.queue);
         (queue.dequeued, queue.results.len() as u32)
     };
-    if !total.is_null() {
-        // SAFETY: optional out parameter.
-        unsafe { total.write(dequeued) };
-    }
+    // SAFETY: checked non-null.
+    unsafe { total.write(dequeued) };
     pending
 }
 

@@ -31,6 +31,7 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
 mod bits;
+mod demand;
 mod fault;
 mod guards;
 #[cfg(test)]
@@ -41,6 +42,15 @@ pub use bits::{title_memory_allocated, title_memory_placeholder};
 pub(crate) use bits::asks;
 pub(crate) use bits::{Bits, PageHash, light, look_at_holes};
 use bits::*;
+#[allow(unused_imports)]
+pub(crate) use demand::{
+    arm_demand_blocks, demand_stats, disarm_demand_range, has_demand_in, pull_demand_range,
+    register_demand_handler,
+};
+use demand::{
+    DEMAND, demand_active, demand_ever_armed, disarm_demand_range_on_unmap,
+    materialize_demand_block, materialize_demand_range,
+};
 pub use fault::{
     kernel_writing, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapped_views, title_memory_remapping, title_memory_splitting,
@@ -50,6 +60,7 @@ pub(crate) use fault::{
     WRITTEN, again_after_change, change_over, changes, install, lost, page_writes,
     title_memory_reading_now, views_mapped,
 };
+use fault::{readable, writable};
 pub(crate) use guards::{
     MANY_VIEWS, block_published, landed_beside, landed_lately, landing, written_since_taken,
 };
@@ -252,10 +263,16 @@ impl Journal {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now);
         if parts == WHOLE || !parts_on() {
-            self.parts.remove(&page);
+            if !self.parts.is_empty() && self.parts.remove(&page).is_some() && self.parts.is_empty() {
+                HAS_PARTS.store(false, std::sync::atomic::Ordering::Release);
+            }
             return before;
         }
+        let was_empty = self.parts.is_empty();
         let all = self.parts.entry(page).or_insert([before; PARTS]);
+        if was_empty {
+            HAS_PARTS.store(true, std::sync::atomic::Ordering::Release);
+        }
         let mut m = parts;
         while m != 0 {
             let k = m.trailing_zeros() as usize;
@@ -328,7 +345,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 /// `WHOLE`); also drops `written` when `drop_written` is true (on
 /// `title_memory_freed`). Must be called outside `GUARDS` locks.
 pub(super) fn forget_journal(first: usize, last: usize, drop_written: bool) {
-    if first >= last {
+    if first >= last || (!drop_written && !HAS_PARTS.load(std::sync::atomic::Ordering::Acquire)) {
         return;
     }
     let mut j = journal_mut();
@@ -346,6 +363,46 @@ pub(super) fn forget_journal(first: usize, last: usize, drop_written: bool) {
         } else {
             j.parts.retain(|&p, _| !(first..last).contains(&p));
         }
+        if j.parts.is_empty() {
+            HAS_PARTS.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Batched [`forget_journal`] over byte `(at, len)` ranges, acquiring `JOURNAL`
+/// at most once across an entire unmapping wave.
+pub(super) fn forget_journal_batch(ranges: &[(usize, usize)], drop_written: bool) {
+    if ranges.is_empty() || (!drop_written && !HAS_PARTS.load(std::sync::atomic::Ordering::Acquire)) {
+        return;
+    }
+    let mut j = journal_mut();
+    if j.written.is_empty() && j.parts.is_empty() {
+        return;
+    }
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let first = at / PAGE;
+        let last = at.saturating_add(len).div_ceil(PAGE).min(Bits::MAX_BLOCKS);
+        if first >= last {
+            continue;
+        }
+        if drop_written {
+            j.written.remove_range(first, last);
+        }
+        if !j.parts.is_empty() {
+            if last - first <= j.parts.len() {
+                for p in first..last {
+                    j.parts.remove(&p);
+                }
+            } else {
+                j.parts.retain(|&p, _| !(first..last).contains(&p));
+            }
+        }
+    }
+    if j.parts.is_empty() {
+        HAS_PARTS.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -370,6 +427,9 @@ struct Journal {
 /// Lock-free mirror of `!JOURNAL.ahead.is_empty()` so callers skip taking
 /// `JOURNAL.read()` to check `ahead` when no batch asking is active.
 static HAS_AHEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Lock-free mirror of `!JOURNAL.parts.is_empty()` so `forget_journal` /
+/// `forget_journal_batch` skip `JOURNAL.write()` when no partial-page entries exist.
+static HAS_PARTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
@@ -393,34 +453,50 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
     JOURNAL.write().unwrap_or_else(|e| e.into_inner())
 }
 
+struct AskingState {
+    held: Vec<(usize, usize)>,
+    waiters: usize,
+}
+
 /// The page ranges some thread is asking about: asking forgets what it
 /// answers, so until the answer is in the journal no other thread may ask
 /// about any of the same pages (it would be told they were not written).
 /// Taken before the journal's lock, never under it.
-static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+static ASKING: (Mutex<AskingState>, Condvar) = (
+    Mutex::new(AskingState {
+        held: Vec::new(),
+        waiters: 0,
+    }),
+    Condvar::new(),
+);
 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        while held.iter().any(|&(a, b)| a < last && first < b) {
-            held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+        let mut st = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        while st.held.iter().any(|&(a, b)| a < last && first < b) {
+            st.waiters += 1;
+            st = ASKING.1.wait(st).unwrap_or_else(|e| e.into_inner());
+            st.waiters -= 1;
         }
-        held.push((first, last));
+        st.held.push((first, last));
         Asking(first, last)
     }
 }
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
-            held.swap_remove(i);
+        let mut st = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = st.held.iter().position(|&r| r == (self.0, self.1)) {
+            st.held.swap_remove(i);
         }
-        drop(held);
-        ASKING.1.notify_all();
+        let wake = st.waiters > 0;
+        drop(st);
+        if wake {
+            ASKING.1.notify_all();
+        }
     }
 }
 
@@ -434,14 +510,17 @@ impl AskingMany {
         if ranges.is_empty() {
             return AskingMany(ranges);
         }
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        while held
+        let mut st = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        while st
+            .held
             .iter()
             .any(|&(a, b)| ranges.iter().any(|&(first, last)| a < last && first < b))
         {
-            held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+            st.waiters += 1;
+            st = ASKING.1.wait(st).unwrap_or_else(|e| e.into_inner());
+            st.waiters -= 1;
         }
-        held.extend_from_slice(&ranges);
+        st.held.extend_from_slice(&ranges);
         AskingMany(ranges)
     }
 }
@@ -451,14 +530,17 @@ impl Drop for AskingMany {
         if self.0.is_empty() {
             return;
         }
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         for &range in &self.0 {
-            if let Some(i) = held.iter().position(|&r| r == range) {
-                held.swap_remove(i);
+            if let Some(i) = st.held.iter().position(|&r| r == range) {
+                st.held.swap_remove(i);
             }
         }
-        drop(held);
-        ASKING.1.notify_all();
+        let wake = st.waiters > 0;
+        drop(st);
+        if wake {
+            ASKING.1.notify_all();
+        }
     }
 }
 

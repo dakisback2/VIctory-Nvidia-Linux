@@ -365,6 +365,8 @@ struct IrIndex<'a> {
     phi_uses: HashMap<Value, Vec<(usize, usize)>>,
     rpo: Vec<usize>,
     idom: Vec<usize>,
+    dom_tin: Vec<u32>,
+    dom_tout: Vec<u32>,
 }
 
 impl<'a> IrIndex<'a> {
@@ -398,6 +400,35 @@ impl<'a> IrIndex<'a> {
             rpo[b] = idx;
         }
         let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
+        let n = p.blocks.len();
+        let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in &order {
+            let d = idom[b];
+            if d != b && d < n {
+                dom_children[d].push(b);
+            }
+        }
+        let mut dom_tin = vec![u32::MAX; n];
+        let mut dom_tout = vec![0u32; n];
+        if let Some(&root) = order.first() {
+            let mut timer = 0u32;
+            let mut stack = vec![(root, 0usize)];
+            dom_tin[root] = timer;
+            timer += 1;
+            while let Some((u, ci)) = stack.last_mut() {
+                let u = *u;
+                if *ci < dom_children[u].len() {
+                    let c = dom_children[u][*ci];
+                    *ci += 1;
+                    dom_tin[c] = timer;
+                    timer += 1;
+                    stack.push((c, 0));
+                } else {
+                    dom_tout[u] = timer;
+                    stack.pop();
+                }
+            }
+        }
         Self {
             p,
             def_inst,
@@ -407,23 +438,15 @@ impl<'a> IrIndex<'a> {
             phi_uses,
             rpo,
             idom,
+            dom_tin,
+            dom_tout,
         }
     }
 
-    fn dominates(&self, a: usize, mut b: usize) -> bool {
-        if self.rpo.get(a).copied().unwrap_or(usize::MAX) == usize::MAX
-            || self.rpo.get(b).copied().unwrap_or(usize::MAX) == usize::MAX
-        {
-            return false;
-        }
-        while b != a {
-            let next = self.idom[b];
-            if next == b || next == usize::MAX {
-                return false;
-            }
-            b = next;
-        }
-        true
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        let ta = self.dom_tin.get(a).copied().unwrap_or(u32::MAX);
+        let tb = self.dom_tin.get(b).copied().unwrap_or(u32::MAX);
+        ta != u32::MAX && tb != u32::MAX && ta <= tb && self.dom_tout[b] <= self.dom_tout[a]
     }
 
     fn inst(&self, site: Site) -> &'a Inst {
@@ -462,11 +485,12 @@ impl<'a> IrIndex<'a> {
 
     /// Finds the innermost natural loop containing `target_block`.
     fn innermost_loop_containing(&self, target_block: usize) -> Option<(usize, HashSet<usize>)> {
+        if self.rpo.get(target_block).copied().unwrap_or(usize::MAX) == usize::MAX {
+            return None;
+        }
         let mut best: Option<(usize, HashSet<usize>)> = None;
-        for h in 0..self.p.blocks.len() {
-            if !self.dominates(h, target_block) {
-                continue;
-            }
+        let mut h = target_block;
+        loop {
             if let Some(body) = self.natural_loop(h)
                 && body.contains(&target_block)
             {
@@ -477,6 +501,11 @@ impl<'a> IrIndex<'a> {
                     best = Some((h, body));
                 }
             }
+            let next = self.idom[h];
+            if next == h || next == usize::MAX {
+                break;
+            }
+            h = next;
         }
         best
     }
@@ -689,15 +718,19 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let ir = IrIndex::build(parts.p);
     let why = why_enabled();
 
-    // Collect all `image_bvh64_intersect_ray` and `image_bvh_intersect_ray` sites.
+    // Collect all `image_bvh64_intersect_ray`, `image_bvh_intersect_ray`, and `global_load_*` sites.
     let mut bvh64_sites: Vec<Site> = Vec::new();
     let mut bvh32_sites: Vec<Site> = Vec::new();
+    let mut all_global_loads: Vec<Site> = Vec::new();
     for (b, block) in parts.p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
-            match inst.name() {
-                "image_bvh64_intersect_ray" => bvh64_sites.push((b, i)),
-                "image_bvh_intersect_ray" => bvh32_sites.push((b, i)),
-                _ => {}
+            let name = inst.name();
+            if name == "image_bvh64_intersect_ray" {
+                bvh64_sites.push((b, i));
+            } else if name == "image_bvh_intersect_ray" {
+                bvh32_sites.push((b, i));
+            } else if name.starts_with("global_load_") {
+                all_global_loads.push((b, i));
             }
         }
     }
@@ -790,6 +823,118 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
     let mut skip_reasons: Vec<Option<String>> = vec![None; candidates.len()];
 
+    // Precompute per-candidate non-callback loop blocks and lifted entry seeds ONCE
+    // before the fixed-point loop (instead of recomputing them O(Q^2) times!).
+    let cand_meta: Vec<(Vec<usize>, Vec<(Value, usize)>)> = candidates
+        .iter()
+        .map(|other| {
+            let cb_blocks: HashSet<usize> = match &other.tri_info.callback {
+                Some(cb) => match &cb.kind {
+                    CallbackKind::Blocks { blocks, .. } => blocks.iter().copied().collect(),
+                    CallbackKind::Inline { .. } => HashSet::new(),
+                },
+                None => HashSet::new(),
+            };
+            let non_cb_blocks: Vec<usize> = other
+                .loop_blocks
+                .iter()
+                .copied()
+                .filter(|b| !cb_blocks.contains(b))
+                .collect();
+            let mut seeds: Vec<(Value, usize)> = Vec::new();
+            let seed_input = |out: &mut Vec<(Value, usize)>, v: Value| {
+                if ir.def_phi.get(&v).is_some_and(|&(b, _)| b == other.header) {
+                    if let Some(ev) = ir.header_phi_entry_val(v, &other.loop_blocks) {
+                        out.push((ev, other.header));
+                    } else {
+                        for &ep in &other.entry_preds {
+                            if let Some(pos) = parts.p.blocks[other.header]
+                                .preds
+                                .iter()
+                                .position(|&x| x == ep)
+                                && let Some(&(_, pi)) = ir.def_phi.get(&v)
+                            {
+                                out.push((parts.p.blocks[other.header].phis[pi].args[pos], ep));
+                            }
+                        }
+                    }
+                } else {
+                    out.push((v, other.header));
+                }
+            };
+            for c in 0..3 {
+                seed_input(&mut seeds, other.origin_vals[c]);
+                seed_input(&mut seeds, other.dir_vals[c]);
+            }
+            seed_input(&mut seeds, other.tmax_val);
+            if let TMin::Value(v) = other.tri_info.tmin {
+                seeds.push((v, other.header));
+            }
+            match other.inst_block_info.mask {
+                InstanceMask::Const(_) => {}
+                InstanceMask::Value(v) | InstanceMask::ValueShr24(v) => {
+                    seeds.push((v, other.header));
+                }
+            }
+            if let Some(df) = other.inst_block_info.dyn_ray_flags {
+                seeds.push((df, other.header));
+            }
+            if let TlasKind::Heap {
+                dynamic: Some(v), ..
+            } = other.tlas_info.kind
+            {
+                seeds.push((v, other.header));
+            }
+            if let Some(cb) = &other.tri_info.callback {
+                let cb_sites_set: HashSet<Site> = callback_sites(parts.p, cb).into_iter().collect();
+                for phi in &parts.p.blocks[other.header].phis {
+                    if matches!(phi.reg, Reg::V(_))
+                        && other.tri_info.flags_phi != Some(phi.value)
+                    {
+                        let expanded = expand_forward_in_loop(
+                            &ir,
+                            phi.value,
+                            other.header,
+                            &other.loop_blocks,
+                        );
+                        let explicitly_read_in_cb = expanded.iter().any(|&v| {
+                            ir.inst_uses.get(&v).is_some_and(|us| {
+                                us.iter().any(|&u| {
+                                    cb_sites_set.contains(&u)
+                                        && ir.inst(u).reads.iter().any(|&(reg, rv)| {
+                                            rv == v && is_explicit_read(ir.inst(u), reg)
+                                        })
+                                })
+                            })
+                        });
+                        if explicitly_read_in_cb {
+                            seed_input(&mut seeds, phi.value);
+                        }
+                    }
+                }
+                for &(_, src_v) in &cb.forwarded_in_loop_vals {
+                    seed_input(&mut seeds, src_v);
+                }
+            }
+            if other.active_mask.is_some() {
+                for hp in [
+                    other.tri_info.hit_tri_phi,
+                    other.tri_info.hit_inst_phi,
+                    other.tri_info.hit_u_phi,
+                    other.tri_info.hit_v_phi,
+                    other.tri_info.hit_ff_phi,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    seed_input(&mut seeds, hp);
+                }
+            }
+            (non_cb_blocks, seeds)
+        })
+        .collect();
+
+    let mut meets = crate::structure::Meets::default();
     loop {
         let mut dropped_any = false;
         for idx in 0..candidates.len() {
@@ -800,115 +945,15 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             let mut other_skipped: HashSet<usize> = HashSet::new();
             let mut other_dead_sites: HashSet<Site> = HashSet::new();
             let mut other_seeds: Vec<(Value, usize)> = Vec::new();
-            let mut all_active_blocks: HashSet<usize> = HashSet::new();
-            for (j, other) in candidates.iter().enumerate() {
-                if active[j] {
-                    all_active_blocks.extend(other.loop_blocks.iter().copied());
-                }
-            }
             for (j, other) in candidates.iter().enumerate() {
                 if j == idx || !active[j] {
                     continue;
                 }
-                let cb_blocks: HashSet<usize> = match &other.tri_info.callback {
-                    Some(cb) => match &cb.kind {
-                        CallbackKind::Blocks { blocks, .. } => blocks.iter().copied().collect(),
-                        CallbackKind::Inline { .. } => HashSet::new(),
-                    },
-                    None => HashSet::new(),
-                };
-                for &b in &other.loop_blocks {
-                    if !cb_blocks.contains(&b) {
-                        other_skipped.insert(b);
-                    }
-                }
-                // Include other active candidates' dead pre-loop `v_writelane_b32` stack-init sites
-                // (so Q1's `v_writelane_b32 v_stack, 0, 12/13/14` doesn't falsely mark Q0's stack VGPR live!).
-                for &ds in &other.bvh32_preloop_dead {
-                    other_dead_sites.insert(ds);
-                }
-                // Seed every entry input `other` actually reads when lifted!
-                let seed_input = |other_seeds: &mut Vec<(Value, usize)>, v: Value| {
-                    if ir.def_phi.get(&v).is_some_and(|&(b, _)| b == other.header) {
-                        if let Some(ev) = ir.header_phi_entry_val(v, &other.loop_blocks) {
-                            other_seeds.push((ev, other.header));
-                        } else {
-                            for &ep in &other.entry_preds {
-                                if let Some(pos) = parts.p.blocks[other.header].preds.iter().position(|&x| x == ep)
-                                    && let Some(&(_, pi)) = ir.def_phi.get(&v)
-                                {
-                                    other_seeds.push((parts.p.blocks[other.header].phis[pi].args[pos], ep));
-                                }
-                            }
-                        }
-                    } else {
-                        other_seeds.push((v, other.header));
-                    }
-                };
-                for c in 0..3 {
-                    seed_input(&mut other_seeds, other.origin_vals[c]);
-                    seed_input(&mut other_seeds, other.dir_vals[c]);
-                }
-                seed_input(&mut other_seeds, other.tmax_val);
-                if let TMin::Value(v) = other.tri_info.tmin {
-                    other_seeds.push((v, other.header));
-                }
-                match other.inst_block_info.mask {
-                    InstanceMask::Const(_) => {}
-                    InstanceMask::Value(v) | InstanceMask::ValueShr24(v) => {
-                        other_seeds.push((v, other.header));
-                    }
-                }
-                if let Some(df) = other.inst_block_info.dyn_ray_flags {
-                    other_seeds.push((df, other.header));
-                }
-                if let TlasKind::Heap { dynamic: Some(v), .. } = other.tlas_info.kind {
-                    other_seeds.push((v, other.header));
-                }
-                // Also seed all header PHIs explicitly read inside `other`'s callback (user accumulators or invariants)!
-                if let Some(cb) = &other.tri_info.callback {
-                    let cb_sites_set: HashSet<Site> = callback_sites(parts.p, cb).into_iter().collect();
-                    for phi in &parts.p.blocks[other.header].phis {
-                        if matches!(phi.reg, Reg::V(_))
-                            && other.tri_info.flags_phi != Some(phi.value)
-                        {
-                            let expanded = expand_forward_in_loop(&ir, phi.value, other.header, &other.loop_blocks);
-                            let explicitly_read_in_cb = expanded.iter().any(|&v| {
-                                ir.inst_uses.get(&v).is_some_and(|us| {
-                                    us.iter().any(|&u| {
-                                        cb_sites_set.contains(&u)
-                                            && ir.inst(u).reads.iter().any(|&(reg, rv)| {
-                                                rv == v && is_explicit_read(ir.inst(u), reg)
-                                            })
-                                    })
-                                })
-                            });
-                            if explicitly_read_in_cb {
-                                seed_input(&mut other_seeds, phi.value);
-                            }
-                        }
-                    }
-                    for &(_, src_v) in &cb.forwarded_in_loop_vals {
-                        seed_input(&mut other_seeds, src_v);
-                    }
-                }
-                // Also seed pre-loop initial values for active_mask inactive-lane preservation!
-                if other.active_mask.is_some() {
-                    for hp in [
-                        other.tri_info.hit_tri_phi,
-                        other.tri_info.hit_inst_phi,
-                        other.tri_info.hit_u_phi,
-                        other.tri_info.hit_v_phi,
-                        other.tri_info.hit_ff_phi,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        seed_input(&mut other_seeds, hp);
-                    }
-                }
+                let (ref non_cb_blocks, ref seeds) = cand_meta[j];
+                other_skipped.extend(non_cb_blocks.iter().copied());
+                other_dead_sites.extend(other.bvh32_preloop_dead.iter().copied());
+                other_seeds.extend_from_slice(seeds);
             }
-            let _ = &all_active_blocks;
 
             match finalize_candidate(
                 parts,
@@ -917,6 +962,8 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                 &other_skipped,
                 &other_dead_sites,
                 &other_seeds,
+                &all_global_loads,
+                &mut meets,
             ) {
                 Ok(fin) => {
                     final_results[idx] = Some(fin);
@@ -1059,7 +1106,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // Phase 4: Cross-query merged post-loop committed attribute loads
     // (e.g. Near + Far TLAS queries converging at a shared merge block `B_merge`).
     if plan.query_list.len() >= 2 {
-        find_merged_attr_loads(parts, &ir, &surviving_meta, &mut plan, why);
+        find_merged_attr_loads(parts, &ir, &surviving_meta, &mut plan, &mut meets, why);
     }
 
     // Final cross-query pre-loop cleanup for Template B (`s_load_dword [TLAS+48]` -> 1,

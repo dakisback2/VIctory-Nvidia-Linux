@@ -51,13 +51,14 @@ pub(crate) use relay::{
     drain_landed, flying, joinable, joins, late, late_free_present, late_met, late_met_known,
     late_signal, relay, settle_for_fence, settle_for_present, settle_now, will_meet,
 };
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{goes_as_words, trim_vram_stages_to, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) use util::gpu_breadcrumbs_on;
 #[cfg(test)]
 pub(crate) use util::piece_hash;
 pub(crate) use util::{
     CARD_COMPARE, HostList, compile, dred_any, dred_faults, dred_light, dred_on, name,
+    trim_spare_local_uavs_to,
 };
 
 /// Resource states without the console's own bits (compression hints from

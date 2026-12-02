@@ -171,7 +171,6 @@ pub(crate) struct Translated {
     pub(crate) tables: crate::draw::TablePlan,
     /// Per-resource UAV write classification (`victory_shader::written_uavs`),
     /// indexed by `used` entry index (or root slot for root buffer UAVs).
-    #[allow(dead_code)]
     pub(crate) written_uavs: victory_shader::WrittenUavs,
     /// Whether the shader's code can store to buffer memory ([`store_flags`]);
     /// true when its code is not known.
@@ -615,6 +614,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
+#[inline]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }

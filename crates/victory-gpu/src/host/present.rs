@@ -365,6 +365,7 @@ impl Meter {
                 let window_card_mb = crate::shadow::window_card_bytes() >> 20;
                 let retired_len = crate::host::retired_len();
                 let replaced_len = crate::resource::replaced_len();
+                let send_stage_bytes = send::vram_stage_bytes();
                 let lists_alive = ALIVE[0].load(Ordering::Relaxed);
                 let lists_made = LISTS[0].load(Ordering::Relaxed);
                 let made_up_cnt = MADE[0].load(Ordering::Relaxed);
@@ -378,6 +379,7 @@ impl Meter {
                 let accounted = committed_tex_bytes
                     .saturating_add(pool_total)
                     .saturating_add(buf_total)
+                    .saturating_add(send_stage_bytes)
                     .saturating_add(card[8])
                     .saturating_add(card[9])
                     .saturating_add(bvh_bytes)
@@ -387,7 +389,7 @@ impl Meter {
                     "vram breakdown: dxgi {}/{} MB (shared {} MB, unacct {} MB), targets {} MB, \
                      tex_filled {} MB, committed_tex {} MB, \
                      tex_pool {}/{} MB ({} MB free, {}/{} empty [S:{}/{} L:{}/{}], {} resting), \
-                     buf_pool {}/{} MB ({}/{} empty, {} hits), \
+                     buf_pool {}/{} MB ({}/{} empty, {} hits), send_stage {} MB, \
                      card_shadows {} MB (win {} MB, by_addr {} MB), \
                      hwrt_bvh {} MB (pool {} MB, scratch {} MB, {} MB upload IBs), \
                      lists {}/{}, retired {} replaced {}, made_def {}/{} MB made_up {}/{} MB made_sh {}/{} MB",
@@ -413,6 +415,7 @@ impl Meter {
                     buf_empty,
                     buf_blks,
                     buf_hits,
+                    send_stage_bytes >> 20,
                     card[8] >> 20,
                     window_card_mb,
                     by_address_mb,
@@ -1272,6 +1275,51 @@ impl Host {
     /// fence barrier).
     pub(crate) fn uav_buffer_local(&self, size: u64) -> Option<ID3D12Resource> {
         self.uav_buffer_inner(size, false)
+    }
+
+    /// A non-bindless device-local `DEFAULT` buffer (`D3D12_RESOURCE_FLAG_NONE`)
+    /// starting in `COMMON` (legal on Copy, Compute, and Direct queues without
+    /// `CREATE_NOT_RESIDENT` / `mapped()` Copy-queue stalls).
+    pub(crate) fn default_buffer_local(&self, size: u64) -> Option<ID3D12Resource> {
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a non-bindless device-local staging buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(e) => {
+                tracing::warn!(error = %e, size, "no local default buffer");
+                None
+            }
+        }
     }
 
     fn uav_buffer_inner(&self, size: u64, wait_mapped: bool) -> Option<ID3D12Resource> {

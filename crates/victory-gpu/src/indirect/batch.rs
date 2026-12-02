@@ -53,7 +53,7 @@ ByteAddressBuffer src15 : register(t15);
 // record's offset in the source; its place in the scratch buffer; nothing.
 ByteAddressBuffer jobs : register(t16);
 RWByteAddressBuffer dst_args : register(u0);
-RWByteAddressBuffer budget : register(u1);
+globallycoherent RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[1024];
@@ -228,10 +228,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (total == 0u) {
                 all_ok = 1u;
             } else {
-                // `budget[0]` is monotonically non-decreasing from 0, so a plain
-                // load + single CAS succeeds in 1 atomic when uncontended and
-                // returns the exact coherent value in `prev` on contention.
-                before = budget.Load(0);
+                // `budget[0]` is updated solely via L2-coherent atomics across
+                // overlapping clamp batches; read with `InterlockedOr(0, 0)` so
+                // concurrent dispatches need no inter-batch `COMPUTE -> COMPUTE`
+                // barrier on `budget`.
+                budget.InterlockedOr(0, 0, before);
                 for (uint attempt = 0u; attempt < 2u; attempt++) {
                     if (before < BUDGET && total <= BUDGET - before) {
                         uint prev;
@@ -368,7 +369,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (total == 0u) {
             all_ok = 1u;
         } else {
-            uint before = budget.Load(0);
+            uint before;
+            budget.InterlockedOr(0, 0, before);
             // Common fast path: entire batch fits within remaining budget in one atomic.
             for (uint attempt = 0u; attempt < 2u; attempt++) {
                 if (before < BUDGET && total <= BUDGET - before) {
@@ -655,49 +657,49 @@ pub(super) fn record(
     }
 }
 
-/// Enhanced-Barrier variant of [`record`]: keeps `dst`, `budget_buf`, and
-/// `source_bufs` in `COMMON`, replacing legacy global `UAV` + `UAV -> INDIRECT_ARGUMENT`
-/// full-pipeline drains (`ALL_GRAPHICS | COMPUTE | RT`) with stage-scoped
+/// Enhanced-Barrier variant of [`record`]: keeps `dst`, `budget`, and
+/// `unsynced_sources` in `COMMON`, replacing legacy global `UAV` +
+/// `UAV -> INDIRECT_ARGUMENT` full-pipeline drains with stage-scoped
 /// `D3D12_BUFFER_BARRIER` calls (`COMPUTE_SHADING/UAV -> EXECUTE_INDIRECT/INDIRECT_ARGUMENT`
-/// on `dst`, `COMPUTE_SHADING/UAV -> COMPUTE_SHADING/UAV` on `budget_buf` when reused,
-/// and `ALL_SHADING|COPY -> COMPUTE_SHADING/SRV` on distinct `source_bufs` when dirty).
+/// on `dst`, and `ALL_SHADING|COPY -> COMPUTE_SHADING/SRV` only on source
+/// buffers not yet synchronized at the list's current UAV-dirty generation).
+/// Because `budget` is `globallycoherent` and accessed exclusively through
+/// L2-coherent atomics between `zero_card_budget` (`COPY -> COMPUTE`) and
+/// `card_budget_out` (`COMPUTE -> COPY`), consecutive batches need no
+/// inter-batch `COMPUTE -> COMPUTE` drain on `budget`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_enhanced(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     list7: &ID3D12GraphicsCommandList7,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    (budget_buf, budget_gpu, budget_used): (&ID3D12Resource, u64, bool),
+    (budget_raw, budget_gpu): (*mut std::ffi::c_void, u64),
     sources: [u64; SOURCES],
-    source_bufs: &[&ID3D12Resource],
+    unsynced_sources: &[&ID3D12Resource],
     jobs: u64,
-    need_uav_barrier: bool,
 ) {
-    let mut pre: [D3D12_BUFFER_BARRIER; SOURCES + 2] =
+    let mut pre: [D3D12_BUFFER_BARRIER; SOURCES + 1] =
         std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
     let mut pre_n = 0usize;
     let dst_raw = dst.as_raw();
-    let budget_raw = budget_buf.as_raw();
-    if need_uav_barrier {
-        for &src_buf in source_bufs {
-            let raw = src_buf.as_raw();
-            if raw == dst_raw || raw == budget_raw {
-                continue;
-            }
-            // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
-            let p_res = unsafe { std::mem::transmute_copy(src_buf) };
-            pre[pre_n] = D3D12_BUFFER_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
-                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                    | D3D12_BARRIER_ACCESS_COPY_DEST,
-                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                pResource: p_res,
-                Offset: 0,
-                Size: u64::MAX,
-            };
-            pre_n += 1;
+    for &src_buf in unsynced_sources {
+        let raw = src_buf.as_raw();
+        if raw == dst_raw || raw == budget_raw {
+            continue;
         }
+        // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
+        let p_res = unsafe { std::mem::transmute_copy(src_buf) };
+        pre[pre_n] = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            pResource: p_res,
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        pre_n += 1;
     }
     if before != D3D12_RESOURCE_STATE_COMMON {
         // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
@@ -706,20 +708,6 @@ pub(super) fn record_enhanced(
             SyncBefore: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
             SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             AccessBefore: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            pResource: p_res,
-            Offset: 0,
-            Size: u64::MAX,
-        };
-        pre_n += 1;
-    }
-    if budget_used {
-        // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
-        let p_res = unsafe { std::mem::transmute_copy(budget_buf) };
-        pre[pre_n] = D3D12_BUFFER_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             pResource: p_res,
             Offset: 0,

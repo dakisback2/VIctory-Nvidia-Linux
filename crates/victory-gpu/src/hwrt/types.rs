@@ -642,16 +642,17 @@ pub(super) fn decode_rockstar_quant24_vb(
 /// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
 /// so hardware traversal cleanly skips them without page faulting.
 pub(super) const REMAP_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0), UAV(u1)"
 
 cbuffer Params : register(b0) {
     uint num_instances;
-    uint table_mask;
+    uint _reserved;
     uint src_bias;
     uint record_stats;
 };
 ByteAddressBuffer g_src : register(t0);
 ByteAddressBuffer g_table : register(t1);
+ByteAddressBuffer g_meta : register(t2);
 RWByteAddressBuffer g_dst : register(u0);
 RWByteAddressBuffer g_stats : register(u1);
 
@@ -671,6 +672,9 @@ void remap(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
     bool found = false;
     if (idx < num_instances) {
+        uint2 meta = g_meta.Load2(0);
+        uint table_base = meta.x;
+        uint table_mask = meta.y;
         uint src_off = src_bias + idx * 64;
         uint dst_off = idx * 64;
 
@@ -691,7 +695,7 @@ void remap(uint3 tid : SV_DispatchThreadID) {
             [loop]
             for (uint step = 0; step < 64; ++step) {
                 uint probe = (slot + step) & table_mask;
-                uint4 entry = g_table.Load4(probe * 16);
+                uint4 entry = g_table.Load4(table_base + probe * 16);
                 if ((entry.x | entry.y) == 0) {
                     break;
                 }

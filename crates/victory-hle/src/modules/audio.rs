@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
@@ -45,8 +45,8 @@ struct Block {
 struct Heap {
     /// By host address.
     blocks: BTreeMap<usize, Block>,
-    /// Host address by device address.
-    by_apu: BTreeMap<u32, usize>,
+    /// `(host_addr, size)` by device address (single BTreeMap lookup on hot unmap/ptr).
+    by_apu: BTreeMap<u32, (usize, usize)>,
     /// Free device address ranges, start to end, merged with neighbours.
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
@@ -127,7 +127,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     };
     heap.blocks
         .insert(ptr as usize, Block { size, apu, layout });
-    heap.by_apu.insert(apu, ptr as usize);
+    heap.by_apu.insert(apu, (ptr as usize, size));
     drop(heap);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -187,9 +187,8 @@ fn heap_map(ptr: usize) -> u32 {
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
     let heap = heap_read();
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let block = &heap.blocks[&host];
-    (apu < start.saturating_add(block.size.max(1) as u32))
+    let (&start, &(host, size)) = heap.by_apu.range(..=apu).next_back()?;
+    (apu < start.saturating_add(size.max(1) as u32))
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
@@ -198,9 +197,9 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 /// whole-range `&mut [u8]`, avoiding aliasing blocks the title reads).
 fn heap_ptr(apu: u32, len: usize) -> Option<*mut u8> {
     let heap = heap_read();
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let (&start, &(host, size)) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size).then_some((host + offset) as *mut u8)
+    (offset + len <= size).then_some((host + offset) as *mut u8)
 }
 
 /// `len` bytes of title memory at a device address, if one heap block holds
@@ -454,9 +453,9 @@ impl Xma {
         }
     }
 
-    fn enable(&self, index: u32) {
+    fn enable_quiet(&self, index: u32) -> bool {
         let Some(context) = self.context(index) else {
-            return;
+            return false;
         };
         let mut slot = lock(&self.voices[index as usize]);
         context.set_field(2, 26, 6, 0);
@@ -487,8 +486,13 @@ impl Xma {
             },
         });
         self.set_enabled(index as usize, true);
-        drop(slot);
-        wake_decoder();
+        true
+    }
+
+    fn enable(&self, index: u32) {
+        if self.enable_quiet(index) {
+            wake_decoder();
+        }
     }
 
     fn disable(&self, index: u32) {
@@ -553,12 +557,19 @@ impl Xma {
         }
     }
 
-    /// Fills every enabled context's output as far as it has room.
-    fn pump(&self) {
-        let start = Instant::now();
-        let mut ready = Vec::new();
+    /// Fills every enabled context's output as far as it has room, reusing
+    /// `ready` to avoid per-pass heap allocation. Returns whether any voice is
+    /// currently enabled.
+    fn pump_into(&self, ready: &mut Vec<u32>) -> bool {
+        let start = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
+        ready.clear();
+        let mut any_enabled = false;
         for (word_idx, word) in self.enabled.iter().enumerate() {
             let mut bits = word.load(Ordering::Acquire);
+            if bits == 0 {
+                continue;
+            }
+            any_enabled = true;
             while bits != 0 {
                 let tz = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -571,17 +582,26 @@ impl Xma {
             }
         }
         let active = ready.len();
-        if active >= 4 && xma_pool().run(self, &ready) {
+        if active >= 4 && xma_pool().run(self, ready) {
             // Decoded across persistent XMA workers + caller.
         } else {
-            for index in ready {
+            for &index in ready.iter() {
                 self.pump_voice(index);
             }
         }
-        let took = start.elapsed();
-        if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+        if let Some(start) = start {
+            let took = start.elapsed();
+            if took.as_millis() >= 4 {
+                tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            }
         }
+        any_enabled
+    }
+
+    #[cfg(test)]
+    fn pump(&self) {
+        let mut ready = Vec::new();
+        self.pump_into(&mut ready);
     }
 }
 
@@ -640,6 +660,8 @@ impl XmaPool {
 
     fn work(&self) {
         use std::cell::Cell;
+
+        super::kernel::pin_host_worker_off_title_ccd();
 
         struct WorkerExit<'a> {
             pool: &'a XmaPool,
@@ -999,14 +1021,22 @@ fn wake_decoder() {
         std::thread::Builder::new()
             .name("victory XMA decoder".into())
             .spawn(|| {
+                super::kernel::pin_host_worker_off_title_ccd();
+                let mut ready = Vec::with_capacity(64);
                 loop {
                     DECODER_WORK.store(false, Ordering::SeqCst);
-                    xma().pump();
+                    let any_enabled = xma().pump_into(&mut ready);
                     if !DECODER_WORK.load(Ordering::SeqCst) {
                         DECODER_SLEEPING.store(true, Ordering::SeqCst);
                         if !DECODER_WORK.load(Ordering::SeqCst) {
-                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono;
+                            // sleep longer when idle (any `enable` unparks immediately).
+                            let wait = if any_enabled {
+                                std::time::Duration::from_millis(2)
+                            } else {
+                                std::time::Duration::from_millis(50)
+                            };
+                            std::thread::park_timeout(wait);
                         }
                         DECODER_SLEEPING.store(false, Ordering::Relaxed);
                     }
@@ -1022,21 +1052,35 @@ fn wake_decoder() {
 
 /// Runs an XMA command; false for one this does not know.
 fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
-    let xma = xma();
     match command {
-        ENABLE_XMA => xma.enable(word(0).unwrap_or(u32::MAX)),
-        DISABLE_XMA => xma.disable(word(0).unwrap_or(u32::MAX)),
+        ENABLE_XMA => xma().enable(word(0).unwrap_or(u32::MAX)),
+        DISABLE_XMA => xma().disable(word(0).unwrap_or(u32::MAX)),
         ENABLE_XMAS | DISABLE_XMAS => {
-            for i in 0..xma.voices.len() as u32 {
-                if word(i as usize / 32).unwrap_or(0) & (1 << (i % 32)) != 0 {
+            let xma = xma();
+            let total = xma.voices.len();
+            let words = total.div_ceil(32);
+            let mut woke = false;
+            for word_idx in 0..words {
+                let mut bits = word(word_idx).unwrap_or(0);
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let i = word_idx * 32 + tz;
+                    if i >= total {
+                        break;
+                    }
                     match command {
-                        ENABLE_XMAS => xma.enable(i),
-                        _ => xma.disable(i),
+                        ENABLE_XMAS => woke |= xma.enable_quiet(i as u32),
+                        _ => xma.disable(i as u32),
                     }
                 }
             }
+            drop(xma);
+            if woke {
+                wake_decoder();
+            }
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => xma().advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
         _ => return false,
     }
     true
@@ -1111,6 +1155,9 @@ impl State {
 #[repr(C)]
 pub struct Acp {
     vtable: &'static AcpMethods,
+    /// Mirrors `state.messages.len()` for lock-free `message_count` and empty
+    /// `pop_message` polls from the title's audio mixer thread.
+    queued_messages: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -1133,28 +1180,31 @@ static ACP_METHODS: AcpMethods = AcpMethods {
     release,
 };
 
-fn state(this: *mut Acp) -> MutexGuard<'static, State> {
+fn acp<'a>(this: *mut Acp) -> &'a Acp {
     // SAFETY: title code calls methods on the object `AcpHalCreate` made,
     // which lives until `release`.
-    lock(unsafe { &(*this).state })
+    unsafe { &*this }
 }
 
 extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRESULT {
     if commands == 0 {
         return E_INVALIDARG;
     }
-    let mut state = state(this);
+    let mut state = lock(&acp(this).state);
     state.connected = true;
     state.capacity = messages as usize;
     S_OK
 }
 
 extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
-    let mut state = state(this);
+    let this = acp(this);
+    let mut state = lock(&this.state);
     if !state.connected {
         return E_FAIL;
     }
     state.post(DISCONNECTED, &[]);
+    this.queued_messages
+        .store(state.messages.len() as u32, Ordering::Release);
     state.connected = false;
     S_OK
 }
@@ -1179,30 +1229,44 @@ extern "system" fn submit(
             tracing::info!(command, "first coprocessor command of this kind");
         }
     }
-    let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
-    match command {
-        REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
-        UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
-        LOAD_FLOWGRAPH => {
-            let flowgraph = word(1).unwrap_or(0);
-            state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
-        }
-        _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
-        _ => {}
+    let needs_state = matches!(
+        command,
+        REGISTER_MESSAGES | UNREGISTER_MESSAGES | LOAD_FLOWGRAPH
+    );
+    if !needs_state {
+        // Dispatch XMA commands outside `Acp::state` so `ADVANCE_XMA_READ` and
+        // `ENABLE_XMA` never contend with message queue operations or lock `state`
+        // at all when `id == 0`.
+        let _ = xma_command(command, word);
     }
-    if id != 0 {
-        let mut done = [0u8; 16];
-        done[..4].copy_from_slice(&command.to_le_bytes());
-        done[4..12].copy_from_slice(&id.to_le_bytes());
-        done[12..].copy_from_slice(&state.frame().to_le_bytes());
-        state.post(COMMAND_COMPLETED, &done);
+    if needs_state || id != 0 {
+        let this = acp(this);
+        let mut state = lock(&this.state);
+        match command {
+            REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
+            UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+            LOAD_FLOWGRAPH => {
+                let flowgraph = word(1).unwrap_or(0);
+                state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            }
+            // shortcut: context updates and the other SHAPE units' commands are
+            // acknowledged but not carried out; add them when a title sends
+            // them (each kind is logged once above).
+            _ => {}
+        }
+        if id != 0 {
+            let mut done = [0u8; 16];
+            done[..4].copy_from_slice(&command.to_le_bytes());
+            done[4..12].copy_from_slice(&id.to_le_bytes());
+            done[12..].copy_from_slice(&state.frame().to_le_bytes());
+            state.post(COMMAND_COMPLETED, &done);
+        }
+        this.queued_messages
+            .store(state.messages.len() as u32, Ordering::Release);
     }
     if notification != 0
         && let Some(word) = heap_unmap(notification)
@@ -1214,8 +1278,18 @@ extern "system" fn submit(
 }
 
 extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
-    let Some(message) = state(this).messages.pop_front() else {
+    let this = acp(this);
+    if this.queued_messages.load(Ordering::Acquire) == 0 {
         return false;
+    }
+    let message = {
+        let mut state = lock(&this.state);
+        let Some(message) = state.messages.pop_front() else {
+            return false;
+        };
+        this.queued_messages
+            .store(state.messages.len() as u32, Ordering::Release);
+        message
     };
     if !out.is_null() {
         // SAFETY: the title passes room for one message.
@@ -1225,7 +1299,7 @@ extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
 }
 
 extern "system" fn message_count(this: *mut Acp) -> u32 {
-    state(this).messages.len() as u32
+    acp(this).queued_messages.load(Ordering::Acquire)
 }
 
 extern "system" fn release(this: *mut Acp) {
@@ -1239,6 +1313,7 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     }
     let acp = Box::new(Acp {
         vtable: &ACP_METHODS,
+        queued_messages: AtomicU32::new(0),
         state: Mutex::new(State {
             connected: false,
             mask: 0,

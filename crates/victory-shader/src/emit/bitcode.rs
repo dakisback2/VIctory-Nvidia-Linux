@@ -430,7 +430,10 @@ impl Module {
                     leader = cur;
                     continue;
                 };
-                if c_read_pos <= l_read_pos {
+                // Keep batching local (<= 48 insts) so we never hoist exchange
+                // loads across large ALU spans and inflate VGPR live ranges.
+                const MAX_EXCHANGE_BATCH_SPAN: usize = 48;
+                if c_read_pos <= l_read_pos || c_read_pos - l_read_pos > MAX_EXCHANGE_BATCH_SPAN {
                     leader = cur;
                     continue;
                 }
@@ -2408,11 +2411,23 @@ mod tests {
         // Site 3 depends on `lo1` (load from Site 1) -> MUST NOT merge into Site 1!
         let v3 = m.bin(bb, Bin::Xor, lo1, k1);
         let (s3, _lo3) = emit_site(&mut m, 4, v3);
+        // Site 4 is independent of Site 3, but separated by >48 ALU insts
+        // (`MAX_EXCHANGE_BATCH_SPAN = 48`) -> MUST NOT hoist across the large ALU span!
+        let mut pad = k11;
+        for step in 1..=50u32 {
+            let ks = m.i32(step);
+            pad = m.bin(bb, Bin::Add, pad, ks);
+        }
+        let (s4, _lo4) = emit_site(&mut m, 6, pad);
         m.terminate(bb, Term::Ret);
 
-        let dropped = m.batch_exchange_barriers(&[s1.clone(), s2.clone(), s3.clone()]);
+        let dropped = m.batch_exchange_barriers(&[s1.clone(), s2.clone(), s3.clone(), s4.clone()]);
         assert!(dropped.contains(&s2.trail_barrier), "independent site 2 must merge into site 1");
         assert!(!dropped.contains(&s3.trail_barrier), "dependent site 3 must keep its own barriers");
+        assert!(
+            !dropped.contains(&s4.trail_barrier),
+            "site 4 past MAX_EXCHANGE_BATCH_SPAN must not hoist across large ALU span"
+        );
 
         let V::Func(bar_id) = bar_fn else { unreachable!() };
         let bar_count = m.blocks[bb]
@@ -2420,8 +2435,8 @@ mod tests {
             .iter()
             .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if *f == bar_id))
             .count();
-        // 6 original barriers - 2 dropped from site 2 = 4 barriers remaining.
-        assert_eq!(bar_count, 4);
+        // 8 original barriers - 2 dropped from site 2 = 6 barriers remaining.
+        assert_eq!(bar_count, 6);
         let _ = m.write();
     }
 

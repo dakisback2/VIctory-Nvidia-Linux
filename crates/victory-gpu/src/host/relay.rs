@@ -227,18 +227,30 @@ pub(super) static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// copies' pieces, microseconds of landing in all.
 pub(super) static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// Whether post-submission `CARD_COMPARE` dispatches run on a dedicated async
-/// compute queue when [`relay`] is on (`VICTORY_ASYNC_COMPARE=1`, default `0`;
-/// opt-in until Wave 3 resolves RTX 5080 `Xid 109` CTX SWITCH TIMEOUT seen in
-/// run `20261202-012527`).
+/// Whether post-submission `CARD_COMPARE` dispatches (`>= 64` pieces / 4 MiB)
+/// run on a dedicated `NORMAL`-priority async compute queue when [`relay`] is
+/// on (`VICTORY_ASYNC_COMPARE=1`, default `0`; opt-in after RTX 5080 A/B runs
+/// `20261202-033323` vs `033803`).
 pub(super) fn async_compare_on() -> bool {
     crate::config::get().async_compare
+}
+
+/// Whether `send::Own` H2D uploads (`>= 64 KiB`) stage from SysRAM `UPLOAD`
+/// heap to a pooled private `DEFAULT` VRAM buffer on a dedicated
+/// `NORMAL`-priority Copy queue when [`relay`] is on (`VICTORY_ASYNC_UPLOAD=1`,
+/// default `0`; opt-in after RTX 5080 A/B runs `20261202-032810` vs `033323`,
+/// and disabled automatically when `VICTORY_SEND_BAR=1`).
+pub(super) fn async_upload_on() -> bool {
+    static BAR: OnceLock<bool> = OnceLock::new();
+    let bar = *BAR.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"));
+    crate::config::get().async_upload && !bar
 }
 
 /// Of the line's things in order (a flight: `(direct_fence, compare_fence)`;
 /// a write or a signal behind a flight: `None`): how many, from the front, can
 /// be landed when the direct queue has reached `completed` and the async
 /// compare queue has reached `completed_compare`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn landable_pair(line: &[Option<(u64, u64)>], completed: u64, completed_compare: u64) -> usize {
     line.iter()
         .position(|f| f.is_some_and(|(d, c)| d > completed || c > completed_compare))
@@ -315,6 +327,9 @@ pub(super) struct Sent {
     /// Compute-queue allocator/list used by this flight's async compare,
     /// returned to the async compare pool on landing.
     pub(super) compare_list: Option<Prelude>,
+    /// Private VRAM staging buffer and Copy-queue allocator/list held until
+    /// this flight completes on the direct queue (`VICTORY_ASYNC_UPLOAD=1`).
+    pub(super) upload_held: Option<submit::AsyncUploadHeld>,
     pub(super) back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     pub(super) own: Option<card_steps::Taken>,
@@ -337,6 +352,8 @@ pub(super) struct Flight {
     pub(super) compare_fence: u64,
     /// Compute-queue allocator/list to return to the async compare pool once landed.
     pub(super) compare_list: Option<Prelude>,
+    /// Private VRAM staging buffer and Copy-queue allocator/list to return once landed.
+    pub(super) upload_held: Option<submit::AsyncUploadHeld>,
     pub(super) lists: Vec<crate::list::Detached>,
     pub(super) order: Vec<usize>,
     pub(super) card: Option<CardPlan>,
@@ -1204,22 +1221,26 @@ pub(super) fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(u64, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.fence, flight.compare_fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
                 let completed_compare = submit::async_compare_completed();
-                let n = landable_pair(&fences, completed, completed_compare);
+                let n = line
+                    .line
+                    .iter()
+                    .position(|l| {
+                        matches!(
+                            l,
+                            Late::Run(flight) if flight.fence > completed || flight.compare_fence > completed_compare
+                        )
+                    })
+                    .unwrap_or(line.line.len());
                 if n == 0 {
                     // The first thing is a flight whose direct-queue work or
                     // async compute compare has not finished yet.
-                    let (direct_target, compare_target) = fences[0].unwrap_or((0, 0));
+                    let (direct_target, compare_target) = match &line.line[0] {
+                        Late::Run(flight) => (flight.fence, flight.compare_fence),
+                        _ => (0, 0),
+                    };
                     if direct_target > completed {
                         break Err((false, direct_target));
                     }

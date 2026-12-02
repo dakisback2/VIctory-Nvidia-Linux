@@ -410,8 +410,10 @@ pub(crate) fn bound(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget_target()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    let (c, (budget_buf, budget_gpu, budget_used), dst) =
+        (clamp()?, list.budget_target()?, list.indirect_scratch(bytes)?);
+    clamp_into(list, c, &dst, (&budget_buf, budget_gpu, budget_used), src, count, spec, false)
+        .then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -430,8 +432,10 @@ pub(crate) fn bound_ahead(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget_target()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
+    let (c, (budget_buf, budget_gpu, budget_used), dst) =
+        (clamp()?, list.budget_target()?, list.indirect_scratch(bytes)?);
+    clamp_into(list, c, &dst, (&budget_buf, budget_gpu, budget_used), src, None, spec, true)
+        .then_some(dst)
 }
 
 /// [`record_clamp_as_inner`] into `list`'s scratch buffer `dst`, from the state
@@ -449,11 +453,26 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let need_uav = list.is_uav_dirty();
     let list7 = list.enhanced_list7();
+    let mut unsynced: [&ID3D12Resource; 2] = [src.0; 2];
+    let (need_uav, unsynced_n) = if list7.is_some() {
+        // Only record buffers as synced when the clamp actually emits barriers (`records > 0`).
+        let n = if spec.2 > 0 {
+            let candidates: [&ID3D12Resource; 2] = [src.0, count.map_or(src.0, |(b, _)| b)];
+            let len = if count.is_some() { 2 } else { 1 };
+            list.filter_unsynced_uav_bufs(&candidates[..len], &mut unsynced)
+        } else {
+            0
+        };
+        (n > 0, n)
+    } else {
+        (list.is_uav_dirty(), 0)
+    };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "indirect clamp".into());
-    let enhanced = list7.as_ref().map(|l7| (l7, budget_buf, budget_used));
+    let enhanced = list7
+        .as_ref()
+        .map(|l7| (l7, budget_buf, budget_used, &unsynced[..unsynced_n]));
     let recorded = record_clamp_as_inner(
         c,
         &list.list,
@@ -467,7 +486,7 @@ fn clamp_into(
         enhanced,
     );
     if recorded {
-        // Buffer-scoped Enhanced Barriers only synchronize `src`/`count`, so
+        // Buffer-scoped Enhanced Barriers only synchronize `unsynced`, so
         // only clear the global `uav_dirty` flag on the legacy fallback path.
         if list7.is_none() && need_uav {
             list.note_uav_clean();
@@ -508,7 +527,7 @@ fn record_clamp_as_inner(
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
     need_uav_barrier: bool,
-    enhanced: Option<(&ID3D12GraphicsCommandList7, &ID3D12Resource, bool)>,
+    enhanced: Option<(&ID3D12GraphicsCommandList7, &ID3D12Resource, bool, &[&ID3D12Resource])>,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -554,7 +573,7 @@ fn record_clamp_as_inner(
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
-    if let Some((list7, budget_buf, budget_used)) = enhanced {
+    if let Some((list7, budget_buf, budget_used, unsynced_sources)) = enhanced {
         if records == 0 {
             return true;
         }
@@ -563,41 +582,24 @@ fn record_clamp_as_inner(
         let mut pre_n = 0usize;
         let dst_raw = dst.as_raw();
         let budget_raw = budget_buf.as_raw();
-        let src_raw = src.as_raw();
-        if need_uav_barrier {
-            if src_raw != dst_raw && src_raw != budget_raw {
-                // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
-                let p_res = unsafe { std::mem::transmute_copy(src) };
-                pre[pre_n] = D3D12_BUFFER_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        | D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                    pResource: p_res,
-                    Offset: 0,
-                    Size: u64::MAX,
-                };
-                pre_n += 1;
+        for &src_buf in unsynced_sources {
+            let raw = src_buf.as_raw();
+            if raw == dst_raw || raw == budget_raw {
+                continue;
             }
-            if let Some((count_buf, _)) = count {
-                let count_raw = count_buf.as_raw();
-                if count_raw != src_raw && count_raw != dst_raw && count_raw != budget_raw {
-                    // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
-                    let p_res = unsafe { std::mem::transmute_copy(count_buf) };
-                    pre[pre_n] = D3D12_BUFFER_BARRIER {
-                        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
-                        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                            | D3D12_BARRIER_ACCESS_COPY_DEST,
-                        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                        pResource: p_res,
-                        Offset: 0,
-                        Size: u64::MAX,
-                    };
-                    pre_n += 1;
-                }
-            }
+            // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
+            let p_res = unsafe { std::mem::transmute_copy(src_buf) };
+            pre[pre_n] = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                pResource: p_res,
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            pre_n += 1;
         }
         if before != D3D12_RESOURCE_STATE_COMMON {
             // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
@@ -740,7 +742,7 @@ pub(crate) fn open_batch(
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
-    let (budget_buf, budget_gpu, budget_used) = list.budget_target()?;
+    let (budget_buf, budget_gpu, _budget_used) = list.budget_target()?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
@@ -781,16 +783,17 @@ pub(crate) fn open_batch(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "indirect clamp batch".into());
     if let Some(list7) = list.enhanced_list7() {
+        let mut unsynced: [&ID3D12Resource; batch::SOURCES] = [source.1; batch::SOURCES];
+        let unsynced_n = list.filter_unsynced_uav_bufs(&source_bufs[..source_buf_n], &mut unsynced);
         batch::record_enhanced(
             c,
             &list.list,
             &list7,
             (&dst, before),
-            (budget_buf, budget_gpu, budget_used),
+            (budget_buf.as_raw(), budget_gpu),
             sources,
-            &source_bufs[..source_buf_n],
+            &unsynced[..unsynced_n],
             jobs,
-            list.is_uav_dirty(),
         );
     } else {
         batch::record(c, &list.list, (&dst, before), budget_gpu, sources, jobs, list.take_uav_dirty());
@@ -3785,21 +3788,95 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
 
         // Round 2: verify `HostList::reset()` resets `batch_args` slot counter
         // even if `batches_common()` did not run (e.g. raw D3D12 close + reset).
-        let (first_buf, first_offset, first_state) = list.batch_place().unwrap();
+        let (_first_buf, first_offset, first_state) = list.batch_place().unwrap();
         assert_eq!(first_offset, 0);
         assert_eq!(first_state, D3D12_RESOURCE_STATE_COMMON);
         // SAFETY: closing the raw command list directly skips `batches_common()`
-        // so `list.reset()` is what resets `batch_args.1`.
+        // so `list.reset()` is what resets `batch_args` and returns buffers to the pool.
         unsafe { list.list.Close().unwrap() };
         list.reset();
-        let (again_buf, again_offset, again_state) = list.batch_place().unwrap();
-        assert_eq!(again_buf.as_raw(), first_buf.as_raw());
+        let (_again_buf, again_offset, again_state) = list.batch_place().unwrap();
         assert_eq!(again_offset, 0);
         assert_eq!(again_state, D3D12_RESOURCE_STATE_COMMON);
         // SAFETY: nothing was recorded into `again_buf`; close raw list then reset.
         unsafe { list.list.Close().unwrap() };
         assert_eq!(host.log_messages(), None, "debug layer must stay clean after reset");
         list.reset();
+    }
+
+    #[test]
+    fn host_list_uav_sync_dedup_and_overlapping_batch_budget_atomics() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _ = host.log_messages();
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        let signature = one_argument(&host.device, 2, 12);
+        let Some((src_a, ptr_a)) = host.shared_buffer(4096) else {
+            return;
+        };
+        let Some((src_b, ptr_b)) = host.shared_buffer(4096) else {
+            return;
+        };
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        // SAFETY: mapped host buffers; nothing executing yet.
+        unsafe {
+            std::ptr::write_bytes(ptr_a, 0, 4096);
+            std::ptr::write_bytes(ptr_b, 0, 4096);
+            for (w, val) in [2u32, 1, 1].into_iter().enumerate() {
+                ptr_a.cast::<u32>().add(w).write_volatile(val);
+            }
+            for (w, val) in [3u32, 1, 1].into_iter().enumerate() {
+                ptr_b.cast::<u32>().add(w).write_volatile(val);
+            }
+            std::ptr::write_bytes(hits_ptr, 0, 256);
+        }
+
+        // Verify per-list `filter_unsynced_uav_bufs` deduplication across dirty/clean cycles.
+        let mut out: [&ID3D12Resource; 2] = [&src_a; 2];
+        assert_eq!(list.filter_unsynced_uav_bufs(&[&src_a], &mut out), 1);
+        assert_eq!(out[0].as_raw(), src_a.as_raw());
+        assert_eq!(list.filter_unsynced_uav_bufs(&[&src_a], &mut out), 0, "already synced at same uav_gen");
+        assert_eq!(list.filter_unsynced_uav_bufs(&[&src_a, &src_b], &mut out), 1, "only new source needs barrier");
+        assert_eq!(out[0].as_raw(), src_b.as_raw());
+        list.note_uav_dirty();
+        assert_eq!(list.filter_unsynced_uav_bufs(&[&src_a, &src_b], &mut out), 2, "note_uav_dirty invalidates synced set");
+        list.note_uav_clean();
+        assert_eq!(list.filter_unsynced_uav_bufs(&[&src_a, &src_b], &mut out), 0, "clean list needs zero source barriers");
+
+        // Execute 4 consecutive batches touching the shared `globallycoherent` budget
+        // atomically without inter-batch `COMPUTE -> COMPUTE` budget drains.
+        // SAFETY: live buffer.
+        let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        list.note_uav_dirty();
+        let mut pairs = Vec::new();
+        for round in 0..4u32 {
+            let (id, buf) = if round % 2 == 0 { (10u64, &src_a) } else { (11u64, &src_b) };
+            let (mut table, scratch) = open_batch(&list, (id, buf), &[]).unwrap();
+            let at = table.place(id, 0, 2).unwrap();
+            pairs.push((scratch, at));
+        }
+        // SAFETY: open list; live worker pipeline and buffers.
+        unsafe {
+            list.list.SetComputeRootSignature(&worker.root);
+            list.list.SetPipelineState(&worker.pso);
+            list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+            for (scratch, at) in &pairs {
+                list.list.ExecuteIndirect(&signature, 1, scratch, *at, None, 0);
+            }
+        }
+        list.close();
+        assert_eq!(host.log_messages(), None, "debug layer must report zero barrier errors across consecutive batches");
+        host.execute(&[&list]);
+        list.reset();
+        // 2 batches × 2 groups + 2 batches × 3 groups = 10 worker hits.
+        // SAFETY: GPU completed.
+        assert_eq!(unsafe { hits_ptr.cast::<u32>().read_volatile() }, 10);
     }
 
     /// What clamps of a frame cost on the card one by one and in batches

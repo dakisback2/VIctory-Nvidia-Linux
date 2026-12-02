@@ -360,12 +360,56 @@ const USED_BITSET_OFFSET: u64 = 16;
 const USED_BITSET_BYTES: u64 = 16 << 10;
 const STATS_TOTAL_BYTES: u64 = (USED_BITSET_OFFSET + USED_BITSET_BYTES).next_multiple_of(256);
 
+/// Number of versioned BLAS remap hash-table slots inside one persistent
+/// `TableRing` upload buffer (`64` comfortably exceeds max in-flight relay
+/// submissions so concurrent GPU flights never alias table memory).
+const TABLE_RING_SLOTS: usize = 64;
+/// Minimum entries per ring slot (`16,384 × 16 B = 256 KiB/slot`, `16 MiB` total
+/// in host RAM, covering up to 12,288 live BLASes with zero ring resizes).
+const TABLE_RING_MIN_CAP: u32 = 16_384;
+
+struct RingState {
+    last_version: u64,
+    last_cap: u32,
+    last_slot: usize,
+    slot_done_sub: [u64; TABLE_RING_SLOTS],
+}
+
+impl Default for RingState {
+    fn default() -> Self {
+        Self {
+            last_version: 0,
+            last_cap: 0,
+            last_slot: TABLE_RING_SLOTS - 1,
+            slot_done_sub: [0; TABLE_RING_SLOTS],
+        }
+    }
+}
+
+/// Persistent versioned GPU upload ring holding up to [`TABLE_RING_SLOTS`]
+/// `console_va -> host_va` BLAS remap hash tables. Unchanged `as_map_version`
+/// TLAS builds reuse the already-resident ring slot with zero `plane_upload`
+/// allocation and zero 128–256 KiB WC `memcpy`.
+pub(super) struct TableRing {
+    pub(super) buffer: ID3D12Resource,
+    pub(super) gpu_va: u64,
+    ptr: *mut [u64; 2],
+    pub(super) slot_cap: u32,
+    state: Mutex<RingState>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded, `ptr` is persistently mapped for
+// the lifetime of `buffer`, and CPU writes to ring slots are serialized under
+// `HwRtManager::blas_table` -> `TableRing::state` and gated on GPU completion.
+unsafe impl Send for TableRing {}
+// SAFETY: as above.
+unsafe impl Sync for TableRing {}
+
 struct UsedSample {
-    /// Set by `plane_upload`'s submit-time closure to `STARTED + 2` once the
-    /// command list is actually prepared for GPU execution (`0` while still
-    /// unsubmitted).
+    /// Set by the TLAS submit-time closure to `STARTED` once the command list
+    /// is actually prepared for GPU execution (`0` while still unsubmitted).
     ready_at_sub: Arc<AtomicU64>,
-    /// Exact `slot -> console_va` table written by `fill_blas_table` at submit time.
+    /// Exact `slot -> console_va` table active during that TLAS remap pass.
     vas: Arc<Mutex<Vec<u64>>>,
     words: usize,
     recorded_at_ms: u64,
@@ -374,12 +418,16 @@ struct UsedSample {
 struct ScratchPool {
     scratch: Option<(ID3D12Resource, u64)>,
     instances: Option<(ID3D12Resource, u64)>,
+    table_ring: Option<Arc<TableRing>>,
     postbuild: ID3D12Resource,
     stats: ID3D12Resource,
     stats_rb: Option<(ID3D12Resource, *const u32)>,
     zero_buf: Option<ID3D12Resource>,
     pending_sample: Option<UsedSample>,
-    active_blas_last: usize,
+    /// Rolling window of recent GPU liveness active-BLAS counts so a 1-instance
+    /// secondary TLAS doesn't hide the main scene's active BLAS count in logs.
+    active_blas_recent: [usize; 8],
+    active_blas_idx: usize,
 }
 
 // SAFETY: D3D12 resources and persistently mapped readback pointer are
@@ -387,8 +435,8 @@ struct ScratchPool {
 unsafe impl Send for ScratchPool {}
 
 /// CPU-cached linear-probing BLAS remap hash table (`console_va -> host_va`).
-/// Rebuilt in cached RAM only when `as_map_version` changes, then copied
-/// sequentially (write-only) into each TLAS upload buffer with zero WC reads.
+/// Rebuilt in cached RAM only when `as_map_version` changes, then published
+/// once per version into [`TableRing`] with zero redundant WC copies.
 #[derive(Default)]
 struct CachedBlasTable {
     version: u64,
@@ -419,6 +467,11 @@ impl Drop for DecodedIb {
 struct HwRtManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
+    /// Whether Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`) are
+    /// supported on `device`. When `true`, internal HWRT scratch/instance/stats
+    /// buffers start in `COMMON` and never mix legacy state transitions with
+    /// Enhanced `D3D12_BUFFER_BARRIER`s (`postbuild` stays legacy `UAV`).
+    enhanced_barriers: bool,
     remap_root: ID3D12RootSignature,
     remap_pso: ID3D12PipelineState,
     empty_tlas: Arc<HostAs>,
@@ -448,11 +501,11 @@ static DECODED_IB_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVENESS_SAMPLES: AtomicU64 = AtomicU64::new(0);
 /// Eviction breakdown: `[0: console_overlap, 1: unmapped_sweep, 2: idle_lru]`.
 static EVICT_KINDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
-// 12: blas_prep_us, 13: tlas_prep_us
+// 12: blas_prep_us, 13: tlas_prep_us, 14: table_ring_hits, 15: table_ring_uploads
 
 fn create_default_buffer(
     device: &ID3D12Device,
@@ -508,9 +561,29 @@ impl HwRtManager {
             (root, pso)
         };
 
+        let mut opts12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: plain CheckFeatureSupport query for OPTIONS12.
+        let enhanced_barriers = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut opts12).cast(),
+                size_of_val(&opts12) as u32,
+            )
+        }
+        .is_ok()
+            && opts12.EnhancedBarriersSupported.as_bool();
+        let buf_init_state = if enhanced_barriers {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        };
+
         // Build one valid 0-instance empty TLAS so unbound/missing TLAS slots
         // cleanly miss every ray without page faulting.
         let empty_tlas = Self::build_empty_tlas(device, &device5)?;
+        // Keep `postbuild` in legacy `UNORDERED_ACCESS` (never mixed with
+        // Enhanced Barriers): `vkd3d-proton` lowers `EmitPostbuildInfo`
+        // (`CURRENT_SIZE`) via internal header read + query-pool copy.
         let postbuild = create_default_buffer(
             device,
             65536,
@@ -521,7 +594,7 @@ impl HwRtManager {
             device,
             STATS_TOTAL_BYTES,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            buf_init_state,
         )?;
         SCRATCH_BYTES.fetch_add(65536 + STATS_TOTAL_BYTES, Ordering::Relaxed);
         let stats_rb = {
@@ -615,6 +688,7 @@ impl HwRtManager {
         Ok(HwRtManager {
             device: device.clone(),
             device5,
+            enhanced_barriers,
             remap_root,
             remap_pso,
             empty_tlas,
@@ -626,12 +700,14 @@ impl HwRtManager {
             pool: Mutex::new(ScratchPool {
                 scratch: None,
                 instances: None,
+                table_ring: None,
                 postbuild,
                 stats,
                 stats_rb,
                 zero_buf,
                 pending_sample: None,
-                active_blas_last: 0,
+                active_blas_recent: [0; 8],
+                active_blas_idx: 0,
             }),
         })
     }
@@ -711,6 +787,24 @@ impl HwRtManager {
         }))
     }
 
+    #[inline]
+    fn scratch_init_state(&self) -> D3D12_RESOURCE_STATES {
+        if self.enhanced_barriers {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        }
+    }
+
+    #[inline]
+    pub(super) fn enhanced_list7(&self, list: &HostList) -> Option<ID3D12GraphicsCommandList7> {
+        if self.enhanced_barriers {
+            list.enhanced_list7()
+        } else {
+            None
+        }
+    }
+
     fn ensure_scratch(&self, list: &HostList, bytes: u64) -> Option<ID3D12Resource> {
         let need = bytes.max(256).next_multiple_of(65536);
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -725,7 +819,7 @@ impl HwRtManager {
             &self.device,
             alloc,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            self.scratch_init_state(),
         )
         .ok()?;
         SCRATCH_BYTES.fetch_add(alloc, Ordering::Relaxed);
@@ -751,7 +845,7 @@ impl HwRtManager {
             &self.device,
             alloc,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            self.scratch_init_state(),
         )
         .ok()?;
         SCRATCH_BYTES.fetch_add(alloc, Ordering::Relaxed);
@@ -761,6 +855,69 @@ impl HwRtManager {
         }
         list.keep(&buf);
         Some(buf)
+    }
+
+    /// Ensures the persistent [`TableRing`] upload buffer has at least
+    /// `need_cap` entries per slot (`>= TABLE_RING_MIN_CAP`) and keeps it alive
+    /// on `list`.
+    fn ensure_table_ring(&self, list: &HostList, need_cap: u32) -> Option<Arc<TableRing>> {
+        let want_cap = need_cap.max(TABLE_RING_MIN_CAP).next_power_of_two().min(1 << 20);
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref ring) = pool.table_ring
+            && ring.slot_cap >= want_cap
+        {
+            list.keep(&ring.buffer);
+            return Some(ring.clone());
+        }
+        let total_bytes = u64::from(want_cap) * 16 * (TABLE_RING_SLOTS as u64);
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed UPLOAD buffer creation + persistent map for
+        // the versioned BLAS remap table ring (lives in system RAM under
+        // `no_upload_hvv` with zero local VRAM cost).
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_UPLOAD,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: total_bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut res,
+            )
+        };
+        let buffer = made.ok().and(res)?;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: persistent CPU mapping of `total_bytes` write-combined upload memory.
+        let gpu_va = unsafe {
+            buffer.Map(0, None, Some(&mut ptr)).ok()?;
+            if ptr.is_null() {
+                return None;
+            }
+            buffer.GetGPUVirtualAddress()
+        };
+        let ring = Arc::new(TableRing {
+            buffer,
+            gpu_va,
+            ptr: ptr.cast::<[u64; 2]>(),
+            slot_cap: want_cap,
+            state: Mutex::new(RingState::default()),
+        });
+        if let Some(old) = pool.table_ring.replace(ring.clone()) {
+            crate::host::retire(old);
+        }
+        list.keep(&ring.buffer);
+        Some(ring)
     }
 
     /// Allocates or reuses a `HostAs` buffer for `console_va`.
@@ -871,22 +1028,47 @@ impl HwRtManager {
         tlas_table_cap_for(approx_blas, cached_cap)
     }
 
-    /// Populates `dst_ptr` (write-combined `UPLOAD` buffer of `cap` `[u64; 2]`
-    /// slots) with a linear-probing `console_blas_va -> host_blas_va` hash
-    /// table. Rebuilds the table in cached CPU RAM only when `as_map_version`
-    /// changes, then issues one sequential write-only `memcpy` into WC memory.
+    /// Publishes the current `console_blas_va -> host_blas_va` linear-probing
+    /// hash table into `ring` at submit time and returns `(slot_byte_offset, table_mask)`.
+    ///
+    /// Fast path (~85–95% of TLAS builds): when `as_map_version` is unchanged
+    /// since the last publication into `ring`, pins the active ring slot until
+    /// this submission completes and returns immediately with zero hash rebuild
+    /// and zero 128–256 KiB WC `memcpy`.
     ///
     /// When `capture_vas` is `Some`, also records the exact `slot -> console_va`
-    /// snapshot written into `dst_ptr` so the GPU liveness bitset can map set
-    /// slot bits back to `as_map` entries without races.
-    fn fill_blas_table(
+    /// snapshot for the GPU liveness bitset reader.
+    fn publish_blas_table(
         &self,
-        cap: u32,
-        dst_ptr: *mut [u64; 2],
+        ring: &TableRing,
         capture_vas: Option<&Mutex<Vec<u64>>>,
-    ) {
+    ) -> (u32, u32) {
         let ver = self.as_map_version.load(Ordering::Acquire);
+        let (started, finished) = crate::host::submissions();
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rstate = ring.state.lock().unwrap_or_else(|e| e.into_inner());
+
+        if rstate.last_version == ver
+            && rstate.last_cap > 0
+            && cached.version == ver
+            && cached.cap == rstate.last_cap
+            && cached.entries.len() == rstate.last_cap as usize
+        {
+            let slot = rstate.last_slot;
+            rstate.slot_done_sub[slot] = rstate.slot_done_sub[slot].max(started);
+            STATS[14].fetch_add(1, Ordering::Relaxed);
+            if let Some(out) = capture_vas {
+                let limit = (rstate.last_cap as usize).min((USED_BITSET_BYTES as usize) * 8);
+                let vas: Vec<u64> = cached.entries[..limit].iter().map(|e| e[0]).collect();
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = vas;
+            }
+            let byte_off = (slot as u32) * ring.slot_cap * 16;
+            return (byte_off, rstate.last_cap - 1);
+        }
+
+        // Rebuild CPU-cached table only when `as_map_version` or target capacity changed.
+        let approx = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
+        let cap = tlas_table_cap_for(approx, cached.cap).min(ring.slot_cap);
         if cached.version != ver || cached.cap != cap || cached.entries.len() != cap as usize {
             cached.entries.resize(cap as usize, [0, 0]);
             cached.entries.fill([0, 0]);
@@ -914,15 +1096,54 @@ impl HwRtManager {
             cached.version = ver;
             cached.cap = cap;
         }
+
+        // Select the next GPU-completed ring slot (strictly disjoint from any
+        // in-flight submission still reading an older version from `ring`).
+        let mut chosen = None;
+        for step in 1..=TABLE_RING_SLOTS {
+            let s = (rstate.last_slot + step) % TABLE_RING_SLOTS;
+            if rstate.slot_done_sub[s] <= finished {
+                chosen = Some(s);
+                break;
+            }
+        }
+        let slot = chosen.unwrap_or_else(|| {
+            static RING_FULL_WARN: AtomicU64 = AtomicU64::new(0);
+            if RING_FULL_WARN.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    started,
+                    finished,
+                    "hwrt: all {TABLE_RING_SLOTS} BLAS table ring slots still in flight; reusing oldest"
+                );
+            }
+            (0..TABLE_RING_SLOTS)
+                .min_by_key(|&s| rstate.slot_done_sub[s])
+                .unwrap_or(0)
+        });
+
+        let dst_elem = slot * (ring.slot_cap as usize);
+        // SAFETY: `ring.ptr` is persistently mapped for `TABLE_RING_SLOTS * ring.slot_cap`
+        // `[u64; 2]` entries, `cap <= ring.slot_cap`, and `rstate` serializes writes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                cached.entries.as_ptr(),
+                ring.ptr.add(dst_elem),
+                cap as usize,
+            );
+        }
+        rstate.last_slot = slot;
+        rstate.last_version = ver;
+        rstate.last_cap = cap;
+        rstate.slot_done_sub[slot] = started;
+        STATS[15].fetch_add(1, Ordering::Relaxed);
+
         if let Some(out) = capture_vas {
             let limit = (cap as usize).min((USED_BITSET_BYTES as usize) * 8);
             let vas: Vec<u64> = cached.entries[..limit].iter().map(|e| e[0]).collect();
             *out.lock().unwrap_or_else(|e| e.into_inner()) = vas;
         }
-        // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from `plane_upload`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
-        }
+        let byte_off = (slot as u32) * ring.slot_cap * 16;
+        (byte_off, cap - 1)
     }
 
     /// Harvests a completed GPU BLAS-liveness bitset readback (if ready) and
@@ -984,7 +1205,9 @@ impl HwRtManager {
         }
         LIVENESS_SAMPLES.fetch_add(1, Ordering::Relaxed);
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        pool.active_blas_last = active;
+        let idx = pool.active_blas_idx;
+        pool.active_blas_recent[idx] = active;
+        pool.active_blas_idx = (idx + 1) % pool.active_blas_recent.len();
     }
 
     /// Once-per-second idle sweep called from `victory-sweep`:
@@ -1130,7 +1353,7 @@ impl HwRtManager {
         if LIVENESS_SAMPLES.load(Ordering::Relaxed) < 16 {
             return;
         }
-        let target_bvh: u64 = if pressured { 384 << 20 } else { 1024 << 20 };
+        let target_bvh: u64 = if pressured { 256 << 20 } else { 512 << 20 };
         let cur_bvh = BVH_BYTES.load(Ordering::Relaxed);
         if cur_bvh <= target_bvh {
             return;

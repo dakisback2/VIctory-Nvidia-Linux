@@ -2,9 +2,11 @@ use super::*;
 
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
-/// Batches per indirect scratch buffer (`1` gives each batch its own fresh
-/// `COMMON` 32 KiB buffer, eliminating `INDIRECT_ARGUMENT -> UAV` ring stalls).
-pub(super) const BATCHES: u32 = 1;
+/// `2 × 32 KiB = 64 KiB` matches `D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`
+/// (`0%` padding waste in `pool::BUFFERS` and unified 64 KiB `SPARE_LOCAL_UAVS`
+/// bucket): batches `0..3` keep zero pre-barriers (`slot == 0`), while `4..7`
+/// halve buffer count behind `RING = 4` + Enhanced `D3D12_BUFFER_BARRIER`.
+pub(super) const BATCHES: u32 = 2;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
@@ -1153,7 +1155,106 @@ pub(super) fn trim_spare_chunks() {
         drop(freed);
     }
     trim_shared_uploads();
+    trim_spare_local_uavs_to(0);
     send::trim_spare();
+}
+
+/// Reusable GPU-completed `COMMON`-state device-local UAV scratch buffers
+/// returned by `HostList::reset()` and `Deferred::drop()`, preventing idle
+/// `HostList`s in `IDLE`/`BACKS` from pinning `pool::BUFFERS` VRAM while
+/// avoiding `pool::BUFFERS`'s 500 ms `REST` cooldown on steady-state reuse.
+const LOCAL_UAV_POOL_MOST: u64 = 128 << 20;
+const LOCAL_UAV_POOL_PRESSURED: u64 = 32 << 20;
+const LOCAL_UAV_MAX_BUCKET: u64 = 2 << 20;
+static SPARE_LOCAL_UAVS: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// Takes a pooled GPU-idle `COMMON`-state device-local UAV buffer of exact
+/// `alloc = size.max(64 KiB).next_multiple_of(64 KiB)` bytes, or allocates
+/// one via [`Host::uav_buffer_local`].
+pub(super) fn take_local_uav(host: &Host, size: u64) -> Option<(ID3D12Resource, u64)> {
+    let alloc = size.max(64 << 10).next_multiple_of(64 << 10);
+    if alloc <= LOCAL_UAV_MAX_BUCKET
+        && let Some(buf) = SPARE_LOCAL_UAVS.lock().unwrap_or_else(|e| e.into_inner()).take(alloc)
+    {
+        return Some((buf, alloc));
+    }
+    let buf = host.uav_buffer_local(alloc)?;
+    Some((buf, alloc))
+}
+
+/// Returns a GPU-idle `COMMON`-state device-local UAV buffer to
+/// [`SPARE_LOCAL_UAVS`] for immediate reuse by the next active `HostList`,
+/// dropping overflow back to `pool::BUFFERS` outside the lock.
+pub(super) fn give_local_uav(buf: ID3D12Resource, size: u64) {
+    let alloc = size.max(64 << 10).next_multiple_of(64 << 10);
+    if alloc > LOCAL_UAV_MAX_BUCKET || crate::residency::pressured() {
+        drop(buf);
+        return;
+    }
+    let limit = if keep_freed() {
+        LOCAL_UAV_POOL_MOST
+    } else {
+        LOCAL_UAV_POOL_PRESSURED
+    };
+    let overflow = SPARE_LOCAL_UAVS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give(buf, alloc, limit);
+    drop(overflow);
+}
+
+/// Batch version of [`give_local_uav`] for `HostList::batch_args`, acquiring
+/// the pool lock once and dropping overflow COM resources outside the lock.
+pub(super) fn give_local_uavs(bufs: Vec<ID3D12Resource>, each_size: u64) {
+    if bufs.is_empty() {
+        return;
+    }
+    let alloc = each_size.max(64 << 10).next_multiple_of(64 << 10);
+    if alloc > LOCAL_UAV_MAX_BUCKET || crate::residency::pressured() {
+        drop(bufs);
+        return;
+    }
+    let limit = if keep_freed() {
+        LOCAL_UAV_POOL_MOST
+    } else {
+        LOCAL_UAV_POOL_PRESSURED
+    };
+    let mut overflow = Vec::new();
+    {
+        let mut pool = SPARE_LOCAL_UAVS.lock().unwrap_or_else(|e| e.into_inner());
+        for buf in bufs {
+            if let Some(back) = pool.give(buf, alloc, limit) {
+                overflow.push(back);
+            }
+        }
+    }
+    drop(overflow);
+}
+
+/// Trims [`SPARE_LOCAL_UAVS`] down to at most `max_bytes`, releasing dropped
+/// buffers back to `pool::BUFFERS` outside the lock so empty 16 MiB heaps
+/// reclaim to D3D12/Vulkan under VRAM pressure.
+pub(crate) fn trim_spare_local_uavs_to(max_bytes: u64) {
+    let mut freed = Vec::new();
+    {
+        let mut pool = SPARE_LOCAL_UAVS.lock().unwrap_or_else(|e| e.into_inner());
+        if max_bytes == 0 {
+            if !pool.kept.is_empty() {
+                pool.bytes = 0;
+                freed = std::mem::take(&mut pool.kept);
+            }
+        } else {
+            while pool.bytes > max_bytes {
+                let Some(entry) = pool.kept.pop() else {
+                    pool.bytes = 0;
+                    break;
+                };
+                pool.bytes = pool.bytes.saturating_sub(entry.1);
+                freed.push(entry);
+            }
+        }
+    }
+    drop(freed);
 }
 
 /// Power-of-two bucketed pool of reusable L0 shared upload buffers for
@@ -1813,6 +1914,12 @@ pub(super) struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     pub(super) indirect_readable: usize,
+    /// Per-recording device-local indirect budget buffer (`(buf, alloc)`)
+    /// returned to [`SPARE_LOCAL_UAVS`] when [`Deferred`] drops on reset/drop.
+    pub(super) card_budget_buf: Option<(ID3D12Resource, u64)>,
+    /// Per-recording `(uav_gen, synced_source_ptrs)` tracking sources already
+    /// synchronized for indirect clamp at the current `uav_gen`.
+    pub(super) uav_synced: (u64, Vec<usize>),
 }
 
 impl Deferred {
@@ -1838,7 +1945,33 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_shared_uploads(std::mem::take(&mut self.shared_uploads));
+        if let Some((buf, alloc)) = self.card_budget_buf.take() {
+            give_local_uav(buf, alloc);
+        }
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spare_local_uav_recycles_64k_buckets_and_trims() {
+        let Some(host) = host() else { return };
+        let Some((b1, alloc1)) = take_local_uav(host, 32 << 10) else { return };
+        assert_eq!(alloc1, 64 << 10);
+        let Some((b2, alloc2)) = take_local_uav(host, 64 << 10) else { return };
+        assert_eq!(alloc2, 64 << 10);
+        give_local_uav(b1, 32 << 10);
+        give_local_uavs(vec![b2], 64 << 10);
+        if let Some((reused, alloc3)) = take_local_uav(host, 256) {
+            assert_eq!(alloc3, 64 << 10);
+            give_local_uav(reused, alloc3);
+        }
+        trim_spare_local_uavs_to(0);
+        // SAFETY: plain device-removed query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

@@ -1606,5 +1606,100 @@ mod bake_flip_tests {
             assert!(out_live.is_empty());
         }
     }
+
+    #[test]
+    fn changed_headers_step32_unrolled_lanes_and_alignment() {
+        for count in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 17, 65] {
+            // Test both 8-byte-aligned (`offset_u32 == 0`, hits unrolled `AtomicU64` fast path)
+            // and 4-byte-only-aligned (`offset_u32 == 1`, hits scalar fallback).
+            for offset_u32 in [0usize, 1usize] {
+                let mut storage = vec![0u64; (count * 8 + offset_u32).div_ceil(2) + 2];
+                // SAFETY: `storage` is 8-byte aligned and holds enough `u32` words.
+                let words: &mut [u32] = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        storage.as_mut_ptr().cast::<u32>().add(offset_u32),
+                        count * 8,
+                    )
+                };
+                for (i, w) in words.iter_mut().enumerate() {
+                    *w = (i as u32).wrapping_mul(0x9E37_79B9) ^ 0x55AA_33CC;
+                }
+                let mut last_copy: Vec<[u32; 3]> = (0..count)
+                    .map(|s| [words[s * 8], words[s * 8 + 1], words[s * 8 + 2]])
+                    .collect();
+                let mut last_live = last_copy.clone();
+
+                // Verify single-word mutations in every slot (covers every lane 0..4 and tail).
+                for target in 0..count {
+                    for word in 0..3 {
+                        words[target * 8 + word] ^= 0x8000_0001u32.rotate_left(word as u32 * 7);
+                        let expected = vec![(
+                            100 + target as u32,
+                            [words[target * 8], words[target * 8 + 1], words[target * 8 + 2]],
+                        )];
+                        // SAFETY: `words` covers `count * 32` valid initialized bytes.
+                        let raw_bytes = unsafe {
+                            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), count * 32)
+                        };
+                        let mut out_copy = Vec::new();
+                        let mut out_live = Vec::new();
+                        changed_headers(&mut last_copy, raw_bytes, 32, 100, &mut out_copy);
+                        // SAFETY: `words` is 4-byte aligned, mapped, and covers `count * 32` bytes.
+                        unsafe {
+                            changed_headers_live(
+                                &mut last_live,
+                                words.as_ptr().cast::<u8>(),
+                                32,
+                                100,
+                                &mut out_live,
+                            );
+                        }
+                        assert_eq!(out_copy, expected, "copy mismatch count={count} off={offset_u32} target={target} word={word}");
+                        assert_eq!(out_live, expected, "live mismatch count={count} off={offset_u32} target={target} word={word}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_records_batch_clears_dedups_stripes_and_handles_duplicates() {
+        let (Some(host), Some(heap)) = (crate::host::host(), HostHeap::new(false, 1024)) else {
+            return; // no host GPU
+        };
+        let _ = host.log_messages();
+        let (buf, _) = host.shared_buffer_local(4096).expect("shared_buffer_local");
+
+        // Populate slots that collide on `Made` stripes (3 & 515 -> stripe 3, 7 & 519 -> stripe 7).
+        for slot in [3u32, 7, 12, 515, 519] {
+            let _held = heap.made.lock(slot);
+            heap.made.set(slot, 0x1_0000_0001 + u64::from(slot));
+            heap.quick_is(slot, 0x1_0000_0001 + u64::from(slot));
+            heap.keep(slot, Some(buf.clone()));
+            heap.buffers.put_locked(slot);
+        }
+
+        // Batch includes colliding stripes, unsorted slots, and a duplicate destination index (3).
+        let items = [
+            (515u32, 0u64, [0u32, 0, 0]),
+            (3, 0, [0, 0, 0]),
+            (519, 0, [0, 0, 0]),
+            (7, 0, [0, 0, 0]),
+            (3, 0, [0, 0, 0]),
+            (12, 0, [0, 0, 0]),
+            // Already empty slot must be skipped cleanly.
+            (40, 0, [0, 0, 0]),
+        ];
+        let mut retired = Vec::new();
+        heap.mirror_records_batch(&items, 42, &mut retired);
+        assert_eq!(host.log_messages(), None, "batched CopyDescriptors must produce zero debug layer errors");
+        for slot in [3u32, 7, 12, 515, 519] {
+            assert!(heap.shows_none(slot), "slot {slot} must be cleared");
+            assert_eq!(heap.quick_key_raw(slot), 0, "slot {slot} quick key must be cleared");
+            assert!(heap.kept_in(slot).is_none(), "slot {slot} kept resource must be released");
+        }
+        assert!(!retired.is_empty(), "replaced buffer must be collected for retirement");
+        crate::host::retire_resources(retired);
+    }
 }
 

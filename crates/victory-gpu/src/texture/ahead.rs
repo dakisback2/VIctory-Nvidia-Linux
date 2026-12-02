@@ -36,7 +36,7 @@ pub(crate) const LISTED: u8 = 3;
 /// lists, as before.
 const MOST: u64 = 192 << 20;
 /// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+const BATCH: (u64, usize) = (16 << 20, 128);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; default on in non-test).
 pub(crate) fn on() -> bool {
@@ -247,7 +247,56 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
         .map(|q| &q.0)
 }
 
+fn parse_title_ccd_mask(raw: Option<&str>) -> Option<usize> {
+    let raw = raw?.trim();
+    let hex = if raw.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("mask:")) {
+        let rest = &raw[5..];
+        rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")).unwrap_or(rest)
+    } else {
+        raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))?
+    };
+    usize::from_str_radix(hex, 16).ok().filter(|&m| m != 0)
+}
+
+#[inline]
+fn background_ccd_mask(process_mask: usize, guest_mask: Option<usize>) -> Option<usize> {
+    let bg = process_mask & !guest_mask?;
+    (bg != 0).then_some(bg)
+}
+
+/// Pins the calling background worker thread off the title's guest CCD mask
+/// when `VICTORY_TITLE_AFFINITY=mask:<hex>` is active (e.g. default `1ccd` on
+/// multi-CCD CPUs), keeping heavy texture detile/VAES and PSO compile streams
+/// off CCD0's L3 cache and SMT cores. Safe no-op when unmasked or if no host
+/// CPU lies outside the guest mask.
+pub(crate) fn pin_off_title_ccd() {
+    static BG_MASK: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(mask) = *BG_MASK.get_or_init(|| {
+        let guest = parse_title_ccd_mask(std::env::var("VICTORY_TITLE_AFFINITY").ok().as_deref())?;
+        let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
+        // SAFETY: plain Win32 query on our own process handle.
+        let ok = unsafe {
+            windows_sys::Win32::System::Threading::GetProcessAffinityMask(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                &mut proc_mask,
+                &mut sys_mask,
+            )
+        };
+        if ok != 0 { background_ccd_mask(proc_mask, Some(guest)) } else { None }
+    }) else {
+        return;
+    };
+    // SAFETY: `mask` is a non-zero subset of our current process affinity mask.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadAffinityMask(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            mask,
+        );
+    }
+}
+
 fn detile_work() {
+    pin_off_title_ccd();
     loop {
         let job = {
             let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,20 +309,28 @@ fn detile_work() {
         };
         job.staging.refresh();
         let mut ready = READY.0.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = ready.is_empty();
         ready.push_back(job);
-        READY.1.notify_one();
+        if was_empty {
+            READY.1.notify_one();
+        }
     }
+}
+
+struct CopySlot {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    cmd: ID3D12CommandList,
 }
 
 struct Submitter {
     queue: ID3D12CommandQueue,
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
+    slots: [CopySlot; 2],
     fence: ID3D12Fence,
     event: HANDLE,
 }
 
-// SAFETY: a submitter's allocator, list, fence and event are its thread's own;
+// SAFETY: a submitter's allocators, lists, fence and event are its thread's own;
 // the command queue is free-threaded.
 unsafe impl Send for Submitter {}
 
@@ -287,57 +344,137 @@ impl Drop for Submitter {
 }
 
 impl Submitter {
-    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Submitter> {
+    fn new_slot(device: &ID3D12Device) -> windows::core::Result<CopySlot> {
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
+            let cmd: ID3D12CommandList = list.cast()?;
+            Ok(CopySlot { allocator, list, cmd })
+        }
+    }
+
+    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Submitter> {
+        let slots = [Self::new_slot(device)?, Self::new_slot(device)?];
+        // SAFETY: plain object creation.
+        unsafe {
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
-            Ok(Submitter { queue, allocator, list, fence, event })
+            Ok(Submitter { queue, slots, fence, event })
         }
     }
 
     fn work(self) {
+        pin_off_title_ccd();
         let mut value = 0u64;
-        let mut jobs = Vec::with_capacity(BATCH.1);
+        let mut in_flight: Option<(u64, usize, Vec<Arc<Job>>)> = None;
+        let mut spare_jobs = Vec::with_capacity(BATCH.1);
+        let pop_batch = |ready: &mut VecDeque<Arc<Job>>, out: &mut Vec<Arc<Job>>| {
+            out.clear();
+            let mut bytes = 0u64;
+            while (out.is_empty() || (bytes < BATCH.0 && out.len() < BATCH.1))
+                && let Some(job) = ready.pop_front()
+            {
+                bytes += job.staging.read as u64;
+                out.push(job);
+            }
+        };
         loop {
-            jobs.clear();
+            if let Some((prev_val, prev_slot, mut prev_jobs)) = in_flight.take() {
+                // Opportunistically record the next batch into the idle slot
+                // while `prev_slot` executes on the GPU copy queue, keeping
+                // strictly at most 1 GPU copy submission in flight while
+                // overlapping both recording and `finish()` with DMA.
+                {
+                    let mut ready = READY.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if !ready.is_empty() {
+                        pop_batch(&mut ready, &mut spare_jobs);
+                    }
+                }
+                if !spare_jobs.is_empty() {
+                    let next_slot = 1 - prev_slot;
+                    let recorded = self.record_slot(next_slot, &spare_jobs);
+                    if let Err(e) = self.wait_fence(prev_val) {
+                        tracing::warn!(error = %e, "uploads ahead fence wait failed");
+                    }
+                    match recorded.and_then(|()| {
+                        value += 1;
+                        self.submit_slot(next_slot, value)
+                    }) {
+                        Ok(()) => {
+                            let next_jobs = std::mem::take(&mut spare_jobs);
+                            in_flight = Some((value, next_slot, next_jobs));
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "uploads ahead did not run");
+                            finish(&mut spare_jobs);
+                        }
+                    }
+                    finish(&mut prev_jobs);
+                    if spare_jobs.capacity() == 0 {
+                        spare_jobs = prev_jobs;
+                    }
+                } else {
+                    if let Err(e) = self.wait_fence(prev_val) {
+                        tracing::warn!(error = %e, "uploads ahead fence wait failed");
+                    }
+                    finish(&mut prev_jobs);
+                    spare_jobs = prev_jobs;
+                }
+                continue;
+            }
             {
                 let mut ready = READY.0.lock().unwrap_or_else(|e| e.into_inner());
                 while ready.is_empty() {
                     ready = READY.1.wait(ready).unwrap_or_else(|e| e.into_inner());
                 }
-                let mut bytes = 0u64;
-                while (jobs.is_empty() || (bytes < BATCH.0 && jobs.len() < BATCH.1))
-                    && let Some(job) = ready.pop_front()
-                {
-                    bytes += job.staging.read as u64;
-                    jobs.push(job);
+                pop_batch(&mut ready, &mut spare_jobs);
+            }
+            let slot = 0;
+            value += 1;
+            match self.record_slot(slot, &spare_jobs).and_then(|()| self.submit_slot(slot, value)) {
+                Ok(()) => {
+                    let jobs = std::mem::take(&mut spare_jobs);
+                    in_flight = Some((value, slot, jobs));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "uploads ahead did not run");
+                    finish(&mut spare_jobs);
                 }
             }
-            value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
-            }
-            finish(&mut jobs);
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        // SAFETY: this submitter's allocator and list, whose last submission has
-        // run; the jobs hold what the list names until after the fence wait.
+    fn record_slot(&self, slot: usize, jobs: &[Arc<Job>]) -> windows::core::Result<()> {
+        let s = &self.slots[slot];
+        // SAFETY: `slot` is guaranteed idle (its prior fence has already completed);
+        // `jobs` keep every staging buffer and host texture alive until after `wait_fence`.
         unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
+            s.allocator.Reset()?;
+            s.list.Reset(&s.allocator, None)?;
             for job in jobs {
-                job.record(&self.list);
+                job.record(&s.list);
             }
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            s.list.Close()?;
+        }
+        Ok(())
+    }
+
+    fn submit_slot(&self, slot: usize, value: u64) -> windows::core::Result<()> {
+        let s = &self.slots[slot];
+        // SAFETY: `s.cmd` is closed and valid until `self.fence` reaches `value`.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(s.cmd.clone())]);
             self.queue.Signal(&self.fence, value)?;
+        }
+        Ok(())
+    }
+
+    fn wait_fence(&self, value: u64) -> windows::core::Result<()> {
+        // SAFETY: `self.fence` and `self.event` are owned by this `Submitter`.
+        unsafe {
             if self.fence.GetCompletedValue() < value {
                 self.fence.SetEventOnCompletion(value, self.event)?;
                 WaitForSingleObject(self.event, INFINITE);
@@ -554,5 +691,23 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+
+    #[test]
+    fn title_ccd_mask_parsing_and_complement_match_affinity_modes() {
+        assert_eq!(parse_title_ccd_mask(Some("mask:0x3f00003f")), Some(0x3f00_003f));
+        assert_eq!(parse_title_ccd_mask(Some("MASK:3f00003f")), Some(0x3f00_003f));
+        assert_eq!(parse_title_ccd_mask(Some(" 0xfff000fff ")), Some(0xfff0_00fff));
+        assert_eq!(parse_title_ccd_mask(Some("soft")), None);
+        assert_eq!(parse_title_ccd_mask(Some("host")), None);
+        assert_eq!(parse_title_ccd_mask(Some("mask:0")), None);
+        assert_eq!(parse_title_ccd_mask(None), None);
+        let all_48t: usize = (1usize << 48) - 1;
+        assert_eq!(
+            background_ccd_mask(all_48t, Some(0x3f00_003f)),
+            Some(all_48t & !0x3f00_003f)
+        );
+        assert_eq!(background_ccd_mask(0x3f00_003f, Some(0x3f00_003f)), None);
+        assert_eq!(background_ccd_mask(all_48t, None), None);
     }
 }
