@@ -419,32 +419,10 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
-/// Calls `work` with every number under `n`, on the kept threads and on
-/// this one, the next number to whichever is free: for thousands of small
-/// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
-pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    if n < 2 {
-        (0..n).for_each(work);
-        return;
-    }
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    work(i);
-                }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
+/// Calls `work` with every number under `n`, on the kept `victory-wide` pool
+/// threads and on this one (zero per-call heap allocations).
+pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Sync) {
+    crate::land::each_wide(n, &work);
 }
 
 /// About this many bytes to a piece of work for [`wide`].

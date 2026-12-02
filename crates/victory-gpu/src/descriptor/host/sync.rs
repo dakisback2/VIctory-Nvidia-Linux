@@ -68,6 +68,12 @@ impl HostHeap {
         }
     }
 
+    /// Whether this heap maintains shadow raw-buffer twin descriptors.
+    #[inline]
+    pub(crate) fn has_raw_twins(&self) -> bool {
+        !self.twins.is_empty()
+    }
+
     /// The raw twin of slot `index` is a null view again.
     pub(super) fn clear_twin(&self, index: u32) {
         if let Some(made) = self.twins.get(index as usize)
@@ -357,6 +363,107 @@ impl HostHeap {
                 let raw = old.as_raw();
                 if !retired.iter().any(|r| r.as_raw() == raw) {
                     retired.push(old);
+                }
+            }
+        }
+    }
+
+    /// Batched CBV writer for `descriptor::constant_slots`: when raw buffer twins
+    /// are inactive (`self.twins.is_empty()`) and a thread-local 64-slot CPU
+    /// staging slice is available, stages up to 64 CBVs and copies them into the
+    /// shader-visible heap in a single coalesced `CopyDescriptors` /
+    /// `CopyDescriptorsSimple` call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn constant_slots_batch(
+        &self,
+        host: &crate::host::Host,
+        stage_batch: Option<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, usize)>,
+        stage0: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        stage1: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        slots: &[(u32, u64, u32)],
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        if !self.twins.is_empty() || stage_batch.is_none() {
+            for &(index, gpu, size) in slots {
+                self.constant_at_prepared(host, stage0, stage1, index, buffer, buffer_gpu, gpu, size, retired);
+            }
+            return;
+        }
+        use windows::core::Interface;
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let target_raw = holds.then(|| buffer.as_raw());
+        let (stage_base, stage_step, batch_cap) = stage_batch.unwrap();
+        let chunk_max = batch_cap.min(64);
+        let mut dst_starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
+        let mut dst_sizes = [0u32; 64];
+
+        for chunk in slots.chunks(chunk_max) {
+            let mut ranges = 0usize;
+            let mut prev_end = u32::MAX;
+            for (k, &(index, gpu, size)) in chunk.iter().enumerate() {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                let s_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: stage_base.ptr + k * stage_step,
+                };
+                // SAFETY: thread-owned CPU-only staging slot; buffer memory belongs to the caller.
+                unsafe {
+                    host.device.CreateConstantBufferView(Some(&desc), s_handle);
+                }
+                if ranges > 0 && index == prev_end {
+                    dst_sizes[ranges - 1] += 1;
+                    prev_end = index.wrapping_add(1);
+                } else {
+                    dst_starts[ranges] = self.cpu(index);
+                    dst_sizes[ranges] = 1;
+                    ranges += 1;
+                    prev_end = index.wrapping_add(1);
+                }
+            }
+            let total = chunk.len() as u32;
+            // SAFETY: valid live staging and shader-visible heap descriptor ranges; sum(dst_sizes) == total.
+            unsafe {
+                if ranges == 1 {
+                    host.device.CopyDescriptorsSimple(
+                        total,
+                        dst_starts[0],
+                        stage_base,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                } else {
+                    host.device.CopyDescriptors(
+                        ranges as u32,
+                        dst_starts.as_ptr(),
+                        Some(dst_sizes.as_ptr()),
+                        1,
+                        &stage_base,
+                        Some(&total),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+            for &(index, _, _) in chunk {
+                self.write_stride(index, 0);
+                if let Some(slot_mutex) = self.kept.get(index as usize) {
+                    let old = {
+                        let mut slot = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.as_ref().map(Interface::as_raw) == target_raw {
+                            None
+                        } else {
+                            std::mem::replace(&mut *slot, holds.then(|| buffer.clone()))
+                        }
+                    };
+                    if let Some(old) = old {
+                        let raw = old.as_raw();
+                        if !retired.iter().any(|r| r.as_raw() == raw) {
+                            retired.push(old);
+                        }
+                    }
                 }
             }
         }

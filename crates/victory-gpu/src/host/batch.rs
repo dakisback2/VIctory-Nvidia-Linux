@@ -218,6 +218,14 @@ pub(super) struct Batch {
     /// `card_steps` in this submission, skipped during CPU refreshes so CPU
     /// never overwrites or races GPU-populated sub-ranges.
     pub(super) own_covered: Option<std::sync::Arc<ByCopy<Vec<(usize, usize)>>>>,
+    /// 1-entry cache of the last `(shadow_key, from, to)` hit in `ahead`.
+    last_ahead: (usize, usize, usize),
+    /// Deduplicated `(shadow_ptr, address, len)` `Step::GpuWrite` declarations
+    /// recorded during `run_deferred`, fused with `declared` to avoid a
+    /// redundant `declared_writes(runs)` pass and duplicate `Shadow::writing` locks.
+    seen_writes: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    declared_places: ByCopy<usize>,
+    declared: Vec<Declared>,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -392,7 +400,14 @@ impl Batch {
     pub(super) fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if key == self.last_ahead.0 && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+            return;
+        }
+        if let Some(&(from, to)) = self.ahead.get(&key)
+            && from <= address
+            && end <= to
+        {
+            self.last_ahead = (key, from, to);
             return;
         }
         match self.index.get(&key) {
@@ -407,15 +422,45 @@ impl Batch {
         }
     }
 
+    /// Records a `Step::GpuWrite` declaration for this submission, returning
+    /// `true` only the first time `(shadow, address, len)` is seen so
+    /// duplicate `Shadow::writing` locks and a separate `declared_writes(runs)`
+    /// scan are both eliminated.
+    pub(super) fn note_write(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if !self.seen_writes.insert((key, address, len)) {
+            return false;
+        }
+        let i = *self.declared_places.entry(key).or_insert_with(|| {
+            self.declared.push((shadow.clone(), Vec::new()));
+            self.declared.len() - 1
+        });
+        self.declared[i].1.push((address, address + len));
+        true
+    }
+
+    /// Takes the deduplicated shader-write declarations collected during
+    /// `run_deferred`.
+    pub(super) fn take_declared(&mut self) -> Vec<Declared> {
+        std::mem::take(&mut self.declared)
+    }
+
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     pub(super) fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        if self.front && self.refreshes.is_empty() {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead = (0, 0, 0);
+            }
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
@@ -470,6 +515,7 @@ impl Batch {
     pub(super) fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
 
@@ -499,12 +545,13 @@ impl Batch {
             self.flush();
         }
         self.ahead.retain(|_, &mut (from, to)| !hits(from, to));
+        self.last_ahead = (0, 0, 0);
         self.textures.retain(|_, &mut (at, to)| !hits(at, to));
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
-    pub(super) fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize], taken: impl Fn(&HostList, usize) -> bool) {
+    pub(super) fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize], own: Option<&card_steps::Taken>) {
         // Stream directly into per-copy `(shadow, from, to)` spans without
         // allocating an intermediate `Vec<Touch>` or hashing each copy twice.
         let mut at_idx: ByCopy<usize> = ByCopy::default();
@@ -517,9 +564,10 @@ impl Batch {
             if parts.contains(&n) {
                 part += 1;
             }
+            let own_bits = own.and_then(|o| o.bits_for(list));
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 match step {
-                    Step::Refresh(..) if taken(list, i) => {}
+                    Step::Refresh(..) if card_steps::Taken::bit_set(own_bits, i) => {}
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         let idx = if key == last_key && last_i != usize::MAX {
@@ -577,17 +625,16 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
+        // Those known to copy nothing are said so here, unless there are very
         // many: then beside the others.
-        const FEW: usize = 256;
+        const FEW: usize = 32;
         let many = spans.len() > FEW;
-        let own_covered = self.own_covered.clone();
+        let own_covered = self.own_covered.as_deref();
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
             spans.retain(|(shadow, from, to)| {
                 let skip = own_covered
-                    .as_deref()
                     .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
                     .map_or(&[][..], Vec::as_slice);
                 !shadow.nothing_new_excluding(*from, *to - *from, skip)
@@ -619,7 +666,7 @@ impl Batch {
         let small_count = spans.len() - large_count;
         const SMALL_CHUNK: usize = 16;
         let small_jobs = small_count.div_ceil(SMALL_CHUNK);
-        crate::shadow::wide_each(due.len() + large_count + small_jobs, move |i| {
+        crate::shadow::wide_each(due.len() + large_count + small_jobs, |i| {
             // The textures first: they are the longer pieces.
             let Some(j) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -627,7 +674,6 @@ impl Batch {
             };
             let skip_of = |shadow: &std::sync::Arc<crate::shadow::Shadow>| -> &[(usize, usize)] {
                 own_covered
-                    .as_deref()
                     .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
                     .map_or(&[], Vec::as_slice)
             };
@@ -677,21 +723,22 @@ impl Batch {
     }
 
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
-    /// that `taken` names are not done on the CPU.
-    pub(super) fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+    /// that `own` names are not done on the CPU.
+    pub(super) fn refresh_ahead(&mut self, runs: &[&HostList], own: Option<&card_steps::Taken>) {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
+            let own_bits = own.and_then(|o| o.bits_for(list));
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
-                    Step::Refresh(..) if taken(list, i) => Touch::Nothing,
+                    Step::Refresh(..) if card_steps::Taken::bit_set(own_bits, i) => Touch::Nothing,
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
                         Touch::Refresh(key, *at, *at + *len)
                     }
                     Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
-                    Step::Copy(..) if taken(list, i) => Touch::Nothing,
+                    Step::Copy(..) if card_steps::Taken::bit_set(own_bits, i) => Touch::Nothing,
                     Step::Copy(..) | Step::Run(_) | Step::Placed(_) => {
                         touches.push(Touch::Title);
                         break 'steps;
@@ -711,11 +758,10 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        let own_covered = self.own_covered.clone();
-        crate::shadow::wide_each(due.len(), move |i| {
+        let own_covered = self.own_covered.as_deref();
+        crate::shadow::wide_each(due.len(), |i| {
             let (shadow, from, to) = &due[i];
             let skip = own_covered
-                .as_deref()
                 .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
                 .map_or(&[][..], Vec::as_slice);
             if !shadow.nothing_new_excluding(*from, *to - *from, skip) {
@@ -797,16 +843,15 @@ impl Batch {
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
-        const FEW: usize = 256;
+        const FEW: usize = 32;
         let light = crate::watch::light();
-        let own_covered = self.own_covered.clone();
+        let own_covered = self.own_covered.as_deref();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
             self.refreshes.retain(|(shadow, from, to)| {
                 let skip = own_covered
-                    .as_deref()
                     .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
                     .map_or(&[][..], Vec::as_slice);
                 !shadow.nothing_new_excluding(*from, *to - *from, skip)
@@ -855,10 +900,9 @@ impl Batch {
                 let small_count = refreshes.len() - large_count;
                 const SMALL_CHUNK: usize = 16;
                 let small_jobs = small_count.div_ceil(SMALL_CHUNK);
-                crate::shadow::wide_each(large_count + small_jobs, move |j| {
+                crate::shadow::wide_each(large_count + small_jobs, |j| {
                     let skip_of = |shadow: &std::sync::Arc<crate::shadow::Shadow>| -> &[(usize, usize)] {
                         own_covered
-                            .as_deref()
                             .and_then(|m| m.get(&(std::sync::Arc::as_ptr(shadow) as usize)))
                             .map_or(&[], Vec::as_slice)
                     };
@@ -900,7 +944,6 @@ impl Batch {
                     .drain(..)
                     .map(|(shadow, from, to)| {
                         let skip = own_covered
-                            .as_deref()
                             .and_then(|m| m.get(&(std::sync::Arc::as_ptr(&shadow) as usize)))
                             .map_or_else(Vec::new, Clone::clone);
                         Box::new(move || Self::update_excluding(&shadow, from, to, &skip)) as Box<dyn FnOnce() + Send>
@@ -914,7 +957,6 @@ impl Batch {
             let refreshes = std::mem::take(&mut self.refreshes);
             for (shadow, from, to) in refreshes {
                 let skip = own_covered
-                    .as_deref()
                     .and_then(|m| m.get(&(std::sync::Arc::as_ptr(&shadow) as usize)))
                     .map_or(&[][..], Vec::as_slice);
                 Self::update_excluding(&shadow, from, to, skip);

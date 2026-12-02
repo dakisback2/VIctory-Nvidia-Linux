@@ -711,9 +711,11 @@ fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one (compacted in place).
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    // (The sort that finds what is in order already: they come as a few
-    // stretches of tens of thousands in order, put behind one another.)
-    ranges.sort();
+    if ranges.len() > 1 && !ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+        // (The sort that finds what is in order already: they come as a few
+        // stretches of tens of thousands in order, put behind one another.)
+        ranges.sort();
+    }
     let mut write = 0usize;
     for read in 0..ranges.len() {
         let (from, to) = ranges[read];

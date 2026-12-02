@@ -908,7 +908,7 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to))
+        crate::watch::nothing_new(from, to, start / PAGE, &copied, || self.ranged(from, to))
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -1067,8 +1067,8 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     pub(super) fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        const LONG: usize = 256 << 10;
+        const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
@@ -1086,13 +1086,9 @@ impl Shadow {
                 at = next;
             }
         }
-        let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
-            // SAFETY: `wide_each` returns when every part is done, before
-            // the borrow of `self` ends. The parts lie apart.
-            let this = unsafe { &*(this as *const Shadow) };
+        crate::land::each_wide_sub(parts.len(), &|i| {
             let (from, to, known) = parts[i];
-            this.take(from, to, known);
+            self.take(from, to, known);
         });
         bytes
     }
@@ -1276,6 +1272,10 @@ impl Shadow {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let (hint, _) = runs.size_hint();
+        if hint > 1 {
+            dirty.reserve(hint);
+        }
         for (from, to) in runs {
             match dirty.last_mut() {
                 Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),

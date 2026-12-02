@@ -731,13 +731,31 @@ impl HostList {
             }
         }
     }
+}
 
-    /// At submission: the list that moves each texture this list uses from
-    /// its real state to the one the list starts with; the textures' real
-    /// states become those the list ends with. For depth textures with a
-    /// colour twin it first copies the side the list uses as it finds it
-    /// from the other, if a list submitted earlier left it behind.
-    pub(super) fn prelude(&self) -> Option<ID3D12CommandList> {
+/// Planned state transitions and depth-twin syncs for one [`HostList`]'s
+/// prelude, computed sequentially in submission order so recording can run
+/// in parallel across distinct lists.
+pub(super) struct PreludePlan {
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    to_plane: Vec<D3D12_RESOURCE_BARRIER>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+// SAFETY: `D3D12_RESOURCE_BARRIER` borrows raw `ID3D12Resource` pointers whose
+// underlying host textures are kept alive by `HostList::states` and `syncs`
+// for the entire duration of the scoped parallel prelude recording pass.
+unsafe impl Send for PreludePlan {}
+// SAFETY: as above; `record_prelude` only reads `&PreludePlan`.
+unsafe impl Sync for PreludePlan {}
+
+impl HostList {
+    /// Computes the state transitions and depth-twin copies required ahead of
+    /// this list, updating textures' tracked real states sequentially. Call
+    /// [`Self::record_prelude`] afterwards (possibly in parallel across
+    /// distinct lists) to record the D3D12 prelude command list.
+    pub(super) fn plan_prelude(&self) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         const DEPTH_WRITE: u32 = 0x10;
@@ -747,21 +765,22 @@ impl HostList {
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
+        {
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            for u in twins.values() {
+                let real = u.twin.behind.load(Ordering::Relaxed);
+                let mut behind = [real & 1 != 0, real & 2 != 0];
+                for side in [0, 1] {
+                    if u.needs[side] && behind[side] {
+                        syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                        behind = [false; 2];
+                    }
                 }
+                let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+                let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+                u.twin.behind.store(left, Ordering::Relaxed);
             }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
         }
-        drop(twins);
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and (after any depth-plane pass for
         // twin -> depth syncs on 2-plane depth+stencil textures) from there
@@ -770,70 +789,88 @@ impl HostList {
         let mut to_copy = Vec::new();
         let mut to_plane = Vec::new();
         let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let has_plane = !*colour && twin.plane.is_some();
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state, final_state) in [
-                (from, COPY_SOURCE, COPY_SOURCE),
-                (to, COPY_DEST, if has_plane { DEPTH_WRITE } else { COPY_DEST }),
-            ] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, final_state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
+        if syncs.is_empty() {
+            barriers.extend(states.values().filter_map(|(first, last, copy)| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                (real != *first)
+                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            }));
+        } else {
+            let mut copying: ByCopy<u32> = ByCopy::default();
+            for (depth, twin, colour) in &syncs {
+                let has_plane = !*colour && twin.plane.is_some();
+                let (from, to) = if *colour {
+                    (depth, &twin.colour)
+                } else {
+                    (&twin.colour, depth)
+                };
+                for (texture, state, final_state) in [
+                    (from, COPY_SOURCE, COPY_SOURCE),
+                    (to, COPY_DEST, if has_plane { DEPTH_WRITE } else { COPY_DEST }),
+                ] {
+                    let key = std::sync::Arc::as_ptr(texture) as usize;
+                    let real = texture.state.load(Ordering::Relaxed);
+                    copying.insert(key, final_state);
+                    if real != state {
+                        to_copy.push(transition(
+                            &texture.texture,
+                            host_state(real),
+                            host_state(state),
+                        ));
+                    }
+                    if !states.contains_key(&key) && final_state != real {
+                        barriers.push(transition(
+                            &texture.texture,
+                            host_state(final_state),
+                            host_state(real),
+                        ));
+                    }
                 }
-                if !states.contains_key(&key) && final_state != real {
-                    barriers.push(transition(
-                        &texture.texture,
-                        host_state(final_state),
-                        host_state(real),
-                    ));
-                }
-            }
-            if has_plane && let Some(plane) = &twin.plane {
-                to_plane.push(transition(
-                    &depth.texture,
-                    host_state(COPY_DEST),
-                    host_state(DEPTH_WRITE),
-                ));
-                let key = std::sync::Arc::as_ptr(plane) as usize;
-                let real = plane.state.load(Ordering::Relaxed);
-                copying.insert(key, PIXEL_SHADER_RESOURCE);
-                if real != PIXEL_SHADER_RESOURCE {
+                if has_plane && let Some(plane) = &twin.plane {
                     to_plane.push(transition(
-                        &plane.texture,
-                        host_state(real),
-                        host_state(PIXEL_SHADER_RESOURCE),
+                        &depth.texture,
+                        host_state(COPY_DEST),
+                        host_state(DEPTH_WRITE),
                     ));
-                }
-                if !states.contains_key(&key) && PIXEL_SHADER_RESOURCE != real {
-                    barriers.push(transition(
-                        &plane.texture,
-                        host_state(PIXEL_SHADER_RESOURCE),
-                        host_state(real),
-                    ));
+                    let key = std::sync::Arc::as_ptr(plane) as usize;
+                    let real = plane.state.load(Ordering::Relaxed);
+                    copying.insert(key, PIXEL_SHADER_RESOURCE);
+                    if real != PIXEL_SHADER_RESOURCE {
+                        to_plane.push(transition(
+                            &plane.texture,
+                            host_state(real),
+                            host_state(PIXEL_SHADER_RESOURCE),
+                        ));
+                    }
+                    if !states.contains_key(&key) && PIXEL_SHADER_RESOURCE != real {
+                        barriers.push(transition(
+                            &plane.texture,
+                            host_state(PIXEL_SHADER_RESOURCE),
+                            host_state(real),
+                        ));
+                    }
                 }
             }
+            barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copying.get(key).copied().unwrap_or(real);
+                (real != *first)
+                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            }));
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
+        Some(PreludePlan {
+            syncs,
+            to_copy,
+            to_plane,
+            barriers,
+        })
+    }
+
+    /// Records a planned prelude into this list's dedicated `(allocator, list)`.
+    pub(super) fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
         let Some((allocator, list)) = self
             .prelude
             .get_or_init(|| host().and_then(|h| h.make_prelude()))
@@ -842,26 +879,26 @@ impl HostList {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for); the textures are live (kept by `self.states` and `plan.syncs`).
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
+                if !plan.to_copy.is_empty() {
+                    list.ResourceBarrier(&plan.to_copy);
                 }
-                for (depth, twin, colour) in &syncs {
+                for (depth, twin, colour) in &plan.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
-                if !to_plane.is_empty() {
-                    list.ResourceBarrier(&to_plane);
+                if !plan.to_plane.is_empty() {
+                    list.ResourceBarrier(&plan.to_plane);
                 }
-                for (depth, twin, colour) in &syncs {
+                for (depth, twin, colour) in &plan.syncs {
                     if !*colour && let Some(plane) = &twin.plane {
                         record_plane_pass(list, &depth.texture, &plane.texture);
                     }
                 }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                if !plan.barriers.is_empty() {
+                    list.ResourceBarrier(&plan.barriers);
                 }
                 list.Close()
             })
@@ -870,6 +907,17 @@ impl HostList {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         list.cast().ok()
+    }
+
+    /// At submission: the list that moves each texture this list uses from
+    /// its real state to the one the list starts with; the textures' real
+    /// states become those the list ends with. For depth textures with a
+    /// colour twin it first copies the side the list uses as it finds it
+    /// from the other, if a list submitted earlier left it behind.
+    #[allow(dead_code)]
+    pub(super) fn prelude(&self) -> Option<ID3D12CommandList> {
+        let plan = self.plan_prelude()?;
+        self.record_prelude(&plan)
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -1605,12 +1653,14 @@ impl HostList {
     /// lists of a submission, through many ranges). Copies and fills that
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]).
-    pub(super) fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
+    pub(super) fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], own_bits: Option<&[u64]>) {
         // The time and the bytes of the copies and fills, some 13,000 a
         // frame between 20,000 refreshes: summed here and added once.
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
-            if matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Refresh(..)) && taken(i) {
+            if matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Refresh(..))
+                && card_steps::Taken::bit_set(own_bits, i)
+            {
                 continue;
             }
             let (started, copied) = match step {
@@ -1674,7 +1724,9 @@ impl HostList {
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
                     batch.flush_one(shadow);
-                    shadow.writing(*address, *len);
+                    if batch.note_write(shadow, *address, *len) {
+                        shadow.writing(*address, *len);
+                    }
                     continue;
                 }
                 Step::Texture(staging) => {

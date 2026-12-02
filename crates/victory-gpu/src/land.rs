@@ -349,14 +349,40 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
 }
 
-/// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, up to 8 with this one).
+/// [`Pool::each`] on threads kept for the title's bytes under flights' writes,
+/// card_steps constant slots, send::take, and parallel prelude recording
+/// (`VICTORY_UNDER_THREADS`, up to 8 with this one; zero `VirtualProtect`).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let default = std::thread::available_parallelism().map_or(6, |n| (n.get() / 4).clamp(6, 8));
         let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         Pool::new("victory-under", threads.clamp(1, 16))
+    })
+    .each(count, f);
+}
+
+/// [`Pool::each`] on threads kept for parallel host-copy refreshes and fills
+/// (`VICTORY_WIDE_THREADS`, default 2..=6 so concurrent `watch::guard` calls
+/// do not convoy on Wine's global `virtual_mutex`).
+pub(crate) fn each_wide(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let default = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let threads = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        Pool::new("victory-wide", threads.clamp(1, 16))
+    })
+    .each(count, f);
+}
+
+/// Separate nested [`Pool::each`] for large single-copy range splits
+/// (`Shadow::take_all`) so calls originating inside [`each_wide`] never
+/// re-enter or contend on `victory-wide`.
+pub(crate) fn each_wide_sub(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).clamp(4, 8));
+        Pool::new("victory-wide-sub", default)
     })
     .each(count, f);
 }

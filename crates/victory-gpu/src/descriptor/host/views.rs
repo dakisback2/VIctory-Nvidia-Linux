@@ -89,6 +89,81 @@ pub(super) fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_H
     })
 }
 
+/// Thread-owned batch of `CBV_BATCH` (64) CPU-only staging view slots for
+/// bulk `CreateConstantBufferView` + coalesced `CopyDescriptors` in
+/// `descriptor::constant_slots`. Honors `VICTORY_VIEW_COPY=0`.
+pub(super) fn staged_cbv_batch() -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, usize)> {
+    const THREADS: u32 = 128;
+    const CBV_BATCH: usize = 64;
+    struct BatchStage {
+        start: usize,
+        step: usize,
+        _heap: ID3D12DescriptorHeap,
+    }
+    // SAFETY: CPU-only descriptor heap; each thread owns a disjoint slice of `CBV_BATCH` slots.
+    unsafe impl Send for BatchStage {}
+    // SAFETY: as above.
+    unsafe impl Sync for BatchStage {}
+    static STAGE: std::sync::OnceLock<Option<BatchStage>> = std::sync::OnceLock::new();
+    static PLACES: Mutex<(Vec<u32>, u32)> = Mutex::new((Vec::new(), 0));
+    struct Place(Option<u32>);
+    impl Drop for Place {
+        fn drop(&mut self) {
+            if let Some(place) = self.0 {
+                PLACES.lock().unwrap_or_else(|e| e.into_inner()).0.push(place);
+            }
+        }
+    }
+    thread_local! {
+        static PLACE: Place = {
+            let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+            Place(places.0.pop().or_else(|| {
+                (places.1 < THREADS).then(|| {
+                    places.1 += 1;
+                    places.1 - 1
+                })
+            }))
+        };
+    }
+    let stage = STAGE
+        .get_or_init(|| {
+            if std::env::var_os("VICTORY_VIEW_COPY").is_some_and(|v| v == "0") {
+                return None;
+            }
+            let host = host()?;
+            // SAFETY: plain CPU-only descriptor heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: THREADS * CBV_BATCH as u32,
+                    ..Default::default()
+                })
+            }
+            .ok()?;
+            // SAFETY: live heap, plain queries.
+            let (start, step) = unsafe {
+                (
+                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+                )
+            };
+            Some(BatchStage {
+                start,
+                step,
+                _heap: heap,
+            })
+        })
+        .as_ref()?;
+    let place = PLACE.try_with(|p| p.0).ok().flatten()? as usize;
+    Some((
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: stage.start + place * CBV_BATCH * stage.step,
+        },
+        stage.step,
+        CBV_BATCH,
+    ))
+}
+
 /// Logs `what` the first time it happens.
 macro_rules! once {
     ($($arg:tt)*) => {{

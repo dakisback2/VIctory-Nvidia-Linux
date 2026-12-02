@@ -234,7 +234,7 @@ pub(super) enum CardSteps {
 /// triggers a cross-copy refresh against `writers`, while simultaneously
 /// building `(does, steps)`, sparse `fill_tos`, and per-shadow colliding
 /// refreshes (`cross_by_dst`) without a second pass over `runs`.
-type CrossByDst = ByCopy<(Arc<Shadow>, Vec<(usize, usize, usize, usize)>)>;
+type CrossByDst = ByCopy<(Arc<Shadow>, Vec<(usize, usize, u32, u32)>)>;
 
 struct ScannedSteps {
     has_blocked: bool,
@@ -243,7 +243,8 @@ struct ScannedSteps {
     cross_by_dst: CrossByDst,
     gpu_written: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     does: Vec<Does>,
-    steps: Vec<(usize, usize)>,
+    /// `(list_idx_in_runs, step_idx_in_list)` — 8 bytes per entry, O(1) indexing into `runs`.
+    steps: Vec<(u32, u32)>,
     /// Sparse `(does_index, FillTo)` entries for asked `Step::Fill` steps only.
     fill_tos: Vec<(usize, FillTo)>,
 }
@@ -251,7 +252,26 @@ struct ScannedSteps {
 fn scan_for_steps(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostList]) -> ScannedSteps {
     let min_w = written[0].0;
     let max_w = written.last().map_or(0, |r| r.1);
-    let quick_touches = |at: usize, to: usize| to > min_w && at < max_w && touches(written, at, to);
+    let fill_title_on = fill_is_titles_on();
+    // Cache the last matching `written` span so thousands of fills inside the
+    // 174 MiB heap hit in 2 integer compares without binary-searching `written`.
+    let mut last_w = written[0];
+    let mut quick_touches = |at: usize, to: usize| -> bool {
+        if to <= min_w || at >= max_w {
+            return false;
+        }
+        if at >= last_w.0 && to <= last_w.1 {
+            return true;
+        }
+        let i = written.partition_point(|r| r.1 <= at);
+        if let Some(&r) = written.get(i)
+            && r.0 < to
+        {
+            last_w = r;
+            return true;
+        }
+        false
+    };
 
     let any_copy = writers.iter().any(|w| w.copy);
     let refresh_writers: Vec<(usize, usize, usize)> = writers
@@ -263,6 +283,10 @@ fn scan_for_steps(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostL
         })
         .collect();
     let check_cross = !refresh_writers.is_empty() || any_copy;
+    // 1-entry cache of the last shadow whose full span overlaps no *other* writer
+    // in `refresh_writers`: skips `touches` + `refresh_writers` scans on repeated
+    // `Step::Refresh` steps targeting the same shadow.
+    let mut last_safe_refresh: (usize, usize, usize) = (0, 0, 0);
 
     let mut has_blocked = false;
     let mut has_cross = false;
@@ -270,30 +294,32 @@ fn scan_for_steps(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostL
     let mut placed: Vec<(usize, usize)> = Vec::new();
     let mut cross_by_dst: CrossByDst = ByCopy::default();
     let mut gpu_written: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
-    let mut does = Vec::new();
-    let mut steps = Vec::new();
+    let cap = (runs.len() * 16).min(16384);
+    let mut does = Vec::with_capacity(cap);
+    let mut steps = Vec::with_capacity(cap);
     let mut fill_tos = Vec::new();
 
-    for list in runs {
-        let list_ptr = std::ptr::from_ref::<HostList>(list) as usize;
+    for (list_idx, list) in runs.iter().enumerate() {
+        let list_idx = list_idx as u32;
         let deferred = list.deferred();
         for (i, step) in deferred.copies.iter().enumerate() {
+            let step_idx = i as u32;
             if !has_blocked && !placed.is_empty() && place::step_reads(step, &placed) {
                 has_blocked = true;
             }
             match step {
                 &Step::Copy(dst, src, len) => {
-                    let src_hit = src + len > min_w && src < max_w && read_blocked(written, src, len);
-                    let dst_hit = !src_hit && dst + len > min_w && dst < max_w && touches(written, dst, dst + len);
+                    let src_hit = quick_touches(src, src + len) && (!fill_title_on || !fill_is_titles(src, len));
+                    let dst_hit = !src_hit && quick_touches(dst, dst + len);
                     let asked = src_hit || dst_hit;
                     if asked {
                         has_blocked = true;
                     }
                     does.push(Does::Copy { dst, src, len, asked });
-                    steps.push((list_ptr, i));
+                    steps.push((list_idx, step_idx));
                 }
                 Step::Fill(_, src, len, to) => {
-                    let asked = *src + *len > min_w && *src < max_w && read_blocked(written, *src, *len);
+                    let asked = quick_touches(*src, *src + *len) && (!fill_title_on || !fill_is_titles(*src, *len));
                     if asked {
                         has_blocked = true;
                     }
@@ -304,7 +330,7 @@ fn scan_for_steps(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostL
                         asked,
                         to: to.is_some(),
                     });
-                    steps.push((list_ptr, i));
+                    steps.push((list_idx, step_idx));
                     if asked
                         && let Some(fto) = to
                     {
@@ -318,7 +344,7 @@ fn scan_for_steps(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostL
                         has_blocked = true;
                     }
                     does.push(Does::Read { from: at, to: at + len, asked });
-                    steps.push((list_ptr, i));
+                    steps.push((list_idx, step_idx));
                 }
                 &Step::Plane((at, len), _) => {
                     let to = at.saturating_add(len);
@@ -331,7 +357,7 @@ fn scan_for_steps(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostL
                         cross_refusal.get_or_insert("a copy done on the card is read by a plane step");
                     }
                     does.push(Does::Read { from: at, to, asked });
-                    steps.push((list_ptr, i));
+                    steps.push((list_idx, step_idx));
                 }
                 &Step::Host(_, (from, to)) => {
                     if any_copy && quick_touches(from, to) && writers.iter().any(|w| w.copy && w.from < to && from < w.to) {
@@ -340,13 +366,13 @@ fn scan_for_steps(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostL
                     }
                     if from < to {
                         does.push(Does::Read { from, to, asked: false });
-                        steps.push((list_ptr, i));
+                        steps.push((list_idx, step_idx));
                     }
                 }
                 Step::Run(_) => {
                     has_blocked = true;
                     does.push(Does::Run);
-                    steps.push((list_ptr, i));
+                    steps.push((list_idx, step_idx));
                 }
                 Step::Placed(p) => {
                     let waits = p.waits(written);
@@ -363,19 +389,33 @@ fn scan_for_steps(written: &[(usize, usize)], writers: &[Writer], runs: &[&HostL
                         waits_readers: matches!(waits, place::Waits::ForReaders),
                         from_cpu: p.reads_from_cpu(),
                     });
-                    steps.push((list_ptr, i));
+                    steps.push((list_idx, step_idx));
                 }
                 Step::Refresh(shadow, at, len) if check_cross => {
                     let to = *at + *len;
+                    let rptr = Arc::as_ptr(shadow) as usize;
+                    if rptr == last_safe_refresh.0 && *at >= last_safe_refresh.1 && to <= last_safe_refresh.2 {
+                        continue;
+                    }
+                    if refresh_writers.len() == 1 && refresh_writers[0].0 == rptr {
+                        let (s_start, s_len) = shadow.span();
+                        last_safe_refresh = (rptr, s_start as usize, (s_start + s_len) as usize);
+                        continue;
+                    }
                     if quick_touches(*at, to) {
-                        let rptr = Arc::as_ptr(shadow) as usize;
                         if refresh_writers.iter().any(|&(wptr, wfrom, wto)| wptr != rptr && wfrom < to && *at < wto) {
                             has_cross = true;
                             cross_by_dst
                                 .entry(rptr)
                                 .or_insert_with(|| (shadow.clone(), Vec::new()))
                                 .1
-                                .push((*at, to, list_ptr, i));
+                                .push((*at, to, list_idx, step_idx));
+                        } else {
+                            let (s_start, s_len) = shadow.span();
+                            let (s_lo, s_hi) = (s_start as usize, (s_start + s_len) as usize);
+                            if !refresh_writers.iter().any(|&(wptr, wfrom, wto)| wptr != rptr && wfrom < s_hi && s_lo < wto) {
+                                last_safe_refresh = (rptr, s_lo, s_hi);
+                            }
                         }
                     }
                 }
@@ -1054,12 +1094,26 @@ fn mapped(from: usize, to: usize, known: &mut MappedPages) -> bool {
         if known.last == page {
             return true;
         }
-        if known.pages.contains(&page) {
+        let slot = (page ^ (page >> 8)) & (MAPPED_RING - 1);
+        if known.ring[slot] == page {
             known.last = page;
             return true;
         }
-        let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
+        if known.pages.contains(&page) {
+            known.ring[slot] = page;
+            known.last = page;
+            return true;
+        }
+        let src = (page * PAGE).max(from) as *const u8;
+        let mut byte = 0u8;
+        let there = if known.safe_copy {
+            // SAFETY: 1-byte destination on stack; unmapped source returns false via VEH.
+            unsafe { crate::safecopy::copy(&mut byte, src, 1) }
+        } else {
+            read_into(src, std::slice::from_mut(&mut byte))
+        };
         if there {
+            known.ring[slot] = page;
             known.pages.insert(page);
             known.last = page;
         }
@@ -1067,10 +1121,14 @@ fn mapped(from: usize, to: usize, known: &mut MappedPages) -> bool {
     })
 }
 
-/// Fast-path set of verified readable 4 KiB pages within one submission, with
-/// a 1-entry `last` cache so consecutive fills on the same page skip hashing.
+const MAPPED_RING: usize = 256;
+
+/// Fast-path set of verified readable 4 KiB pages within one submission: inline
+/// 1-entry `last` + 256-entry direct-mapped ring before falling back to `HashSet`.
 struct MappedPages {
     last: usize,
+    safe_copy: bool,
+    ring: [usize; MAPPED_RING],
     pages: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
 }
 
@@ -1078,6 +1136,8 @@ impl Default for MappedPages {
     fn default() -> Self {
         Self {
             last: usize::MAX,
+            safe_copy: crate::safecopy::on(),
+            ring: [usize::MAX; MAPPED_RING],
             pages: Default::default(),
         }
     }
@@ -1419,15 +1479,24 @@ impl Taken {
         &self.own.list
     }
 
+    /// Returns the bitset slice of taken step indices for `list` once per list
+    /// so per-step checks avoid repeating the linear scan over `self.steps`.
+    #[inline]
+    pub(super) fn bits_for(&self, list: &HostList) -> Option<&[u64]> {
+        let ptr = std::ptr::from_ref(list) as usize;
+        self.steps.iter().find(|&&(p, _)| p == ptr).map(|(_, bits)| bits.as_slice())
+    }
+
+    /// Tests whether step `i` is set in a slice returned by [`Self::bits_for`].
+    #[inline]
+    pub(super) fn bit_set(bits: Option<&[u64]>, i: usize) -> bool {
+        bits.and_then(|b| b.get(i / 64)).is_some_and(|&w| (w >> (i % 64)) & 1 != 0)
+    }
+
     /// Whether step `i` of `list` is done by this.
     #[inline]
     pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
-        let ptr = std::ptr::from_ref(list) as usize;
-        self.steps
-            .iter()
-            .find(|&&(p, _)| p == ptr)
-            .and_then(|(_, bits)| bits.get(i / 64))
-            .is_some_and(|&w| (w >> (i % 64)) & 1 != 0)
+        Self::bit_set(self.bits_for(list), i)
     }
 
     /// Sorted disjoint title-address intervals of `shadow` that `own.list`
@@ -1540,12 +1609,11 @@ impl Host {
                 {
                     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     if COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
-                        let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
+                        let place = |i: usize| Some(steps[i].0 as usize);
                         let reader_kind = runs
-                            .iter()
-                            .find(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[r].0)
+                            .get(steps[r].0 as usize)
                             .and_then(|l| {
-                                l.deferred().copies.get(steps[r].1).map(|s| match s {
+                                l.deferred().copies.get(steps[r].1 as usize).map(|s| match s {
                                     Step::Copy(..) => "Copy",
                                     Step::Fill(_, _, _, Some(FillTo::Slot(..))) => "Fill(Slot)",
                                     Step::Fill(_, _, _, Some(FillTo::Buffer(..))) => "Fill(Buffer)",
@@ -1578,7 +1646,7 @@ impl Host {
         // shader writes those bytes through another host copy. Copy the bytes on
         // the GPU in `own.list` instead of stalling the CPU for the flight to land.
         let mut cross_targets: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
-        let mut cross_steps: Vec<(usize, usize)> = Vec::new();
+        let mut cross_steps: Vec<(u32, u32)> = Vec::new();
         let mut cross_covered: ByCopy<Vec<(usize, usize)>> = ByCopy::default();
         if has_cross {
             if let Some(why) = cross_refusal {
@@ -1698,9 +1766,9 @@ impl Host {
                     // Skip colliding refreshes wholly covered by GPU copies, and always
                     // record `merged_covered` so any remaining partial or bracketing CPU
                     // refresh on `dst_shadow` leaves GPU-populated sub-ranges untouched.
-                    for (r_from, r_to, list_ptr, step_idx) in refreshes {
+                    for (r_from, r_to, list_idx, step_idx) in refreshes {
                         if merged_covered.iter().any(|&(c_from, c_to)| c_from <= r_from && r_to <= c_to) {
-                            cross_steps.push((list_ptr, step_idx));
+                            cross_steps.push((list_idx, step_idx));
                         }
                     }
                     if !merged_covered.is_empty() {
@@ -1731,9 +1799,12 @@ impl Host {
             }
         };
         // Precompute non-overlapping single-owner writer spans whose shadow
-        // covers `[w.from, w.to)` so the 7,500 fills inside the 174 MiB heap
-        // resolve in O(1) without HashMap lookups or `writers` rescans.
+        // covers `[w.from, w.to)`, subtracting any conflicting writer intervals
+        // (such as 4–8 byte bottom-of-pipe `Late::Write` fences inside the
+        // 174 MiB heap) so 99.99%+ of fills resolve in O(1) without calling
+        // `holder()`, cloning `Arc<Shadow>`, or allocating `held`.
         let mut fast_writers: Vec<(usize, usize, usize)> = Vec::new();
+        let mut conflicts: Vec<(usize, usize)> = Vec::new();
         for (wi, w) in writers.iter().enumerate() {
             let Some(s) = &w.shadow else {
                 continue;
@@ -1742,23 +1813,60 @@ impl Host {
             if (w.from as u64) < s_start || (w.to as u64) > s_start + s_len {
                 continue;
             }
-            let unique = writers.iter().enumerate().all(|(oj, other)| {
-                oj == wi
-                    || !meet((w.from, w.to), (other.from, other.to))
-                    || other.shadow.as_ref().is_some_and(|os| Arc::ptr_eq(os, s))
-            });
-            if unique {
-                let idx = intern_shadow(&mut shadow_pool, s);
-                fast_writers.push((w.from, w.to, idx));
+            conflicts.clear();
+            for (oj, other) in writers.iter().enumerate() {
+                if oj != wi
+                    && meet((w.from, w.to), (other.from, other.to))
+                    && !other.shadow.as_ref().is_some_and(|os| Arc::ptr_eq(os, s))
+                {
+                    conflicts.push((other.from.max(w.from), other.to.min(w.to)));
+                }
             }
+            let idx = intern_shadow(&mut shadow_pool, s);
+            if conflicts.is_empty() {
+                fast_writers.push((w.from, w.to, idx));
+            } else {
+                conflicts.sort_unstable();
+                let mut at = w.from;
+                for &(c_lo, c_hi) in &conflicts {
+                    if c_lo > at {
+                        fast_writers.push((at, c_lo, idx));
+                    }
+                    at = at.max(c_hi);
+                }
+                if at < w.to {
+                    fast_writers.push((at, w.to, idx));
+                }
+            }
+        }
+        if fast_writers.len() > 1 {
+            fast_writers.sort_unstable();
+            let mut write = 0usize;
+            for read in 0..fast_writers.len() {
+                let (lo, hi, idx) = fast_writers[read];
+                if write > 0 && fast_writers[write - 1].2 == idx && lo <= fast_writers[write - 1].1 {
+                    fast_writers[write - 1].1 = fast_writers[write - 1].1.max(hi);
+                } else {
+                    fast_writers[write] = (lo, hi, idx);
+                    write += 1;
+                }
+            }
+            fast_writers.truncate(write);
         }
         let mut last_fast: Option<(usize, usize, usize)> = None;
 
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len() + cross_targets.len());
-        // The places read (shadow pool index, address, bytes, level): where in the
-        // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> =
+        // The places read, packed as `(src, (from_idx << 48) | (level << 32) | len)`:
+        // `len <= BETWEEN` (32 MiB) and `from_idx, level < 65536`, hashing 2 words instead of 4.
+        let mut places: HashMap<(u64, u64), u64> =
             HashMap::with_capacity_and_hasher(chosen.len().min(4096), Default::default());
+        let pack_place = |from_idx: usize, src: usize, len: usize, level: u32| -> (u64, u64) {
+            debug_assert!(from_idx <= u16::MAX as usize && level <= u16::MAX as u32 && len <= u32::MAX as usize);
+            (
+                src as u64,
+                ((from_idx as u64) << 48) | (u64::from(level) << 32) | (len as u64),
+            )
+        };
         // Fallback cache when a range is not covered by a single fast writer.
         let mut held: HashMap<(usize, usize), usize> = HashMap::default();
         let mut room = MappedPages::default();
@@ -1773,10 +1881,10 @@ impl Host {
                 continue;
             }
             let from_idx = intern_shadow(&mut shadow_pool, &src_shadow);
-            let place = (from_idx, from, len, 0u32);
-            let (at, first_read) = match places.get(&place) {
-                Some(&at) => (at, false),
-                None => {
+            let place = pack_place(from_idx, from, len, 0);
+            let (at, first_read) = match places.entry(place) {
+                std::collections::hash_map::Entry::Occupied(e) => (*e.get(), false),
+                std::collections::hash_map::Entry::Vacant(e) => {
                     if end + len as u64 > BETWEEN {
                         return Err("too much at once");
                     }
@@ -1785,7 +1893,7 @@ impl Host {
                     }
                     let at = end;
                     end = (end + len as u64).next_multiple_of(256);
-                    places.insert(place, at);
+                    e.insert(at);
                     (at, true)
                 }
             };
@@ -1818,9 +1926,12 @@ impl Host {
                 && src_end <= f_hi
             {
                 f_idx
-            } else if let Some(&(f_lo, f_hi, f_idx)) = fast_writers.iter().find(|&&(lo, hi, _)| src >= lo && src_end <= hi) {
-                last_fast = Some((f_lo, f_hi, f_idx));
-                f_idx
+            } else if let Some(&hit) = {
+                let pos = fast_writers.partition_point(|&(lo, _, _)| lo <= src);
+                pos.checked_sub(1).and_then(|p| fast_writers.get(p)).filter(|&&(_, hi, _)| hi >= src_end)
+            } {
+                last_fast = Some(hit);
+                hit.2
             } else if let Some(&idx) = held.get(&(src, len)) {
                 idx
             } else {
@@ -1829,10 +1940,10 @@ impl Host {
                 held.insert((src, len), idx);
                 idx
             };
-            let place = (from_idx, src, len, level);
-            let (at, first_read) = match places.get(&place) {
-                Some(&at) => (at, false),
-                None => {
+            let place = pack_place(from_idx, src, len, level);
+            let (at, first_read) = match places.entry(place) {
+                std::collections::hash_map::Entry::Occupied(e) => (*e.get(), false),
+                std::collections::hash_map::Entry::Vacant(e) => {
                     if end + len as u64 > BETWEEN {
                         return Err("too much at once");
                     }
@@ -1841,7 +1952,7 @@ impl Host {
                     }
                     let at = end;
                     end = (end + len as u64).next_multiple_of(256);
-                    places.insert(place, at);
+                    e.insert(at);
                     (at, true)
                 }
             };
@@ -1877,13 +1988,11 @@ impl Host {
                         fill_cursor += 1;
                         Some(got)
                     } else {
-                        let (list_ptr, step_idx) = steps[i];
-                        runs.iter()
-                            .find(|l| std::ptr::from_ref::<HostList>(l) as usize == list_ptr)
-                            .and_then(|l| match l.deferred().copies.get(step_idx) {
-                                Some(Step::Fill(_, _, _, to)) => to.clone(),
-                                _ => None,
-                            })
+                        let (list_idx, step_idx) = steps[i];
+                        runs.get(list_idx as usize).and_then(|l| match l.deferred().copies.get(step_idx as usize) {
+                            Some(Step::Fill(_, _, _, to)) => to.clone(),
+                            _ => None,
+                        })
                     };
                     match fto {
                         Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
@@ -1980,7 +2089,7 @@ impl Host {
             (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
         for op in &ops {
             if let To::Slot(heap, index) = &op.to {
-                let bucket = *index as usize / 4 % parts;
+                let bucket = *index as usize / 64 % parts;
                 buckets[bucket].push((*heap, *index, gpu + op.at, op.len as u32));
             }
         }
@@ -1995,20 +2104,10 @@ impl Host {
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops, &shadow_pool);
-        let mut taken_steps: Vec<(usize, Vec<u64>)> = Vec::with_capacity(runs.len());
-        let mut last_list: usize = usize::MAX;
-        let mut mark = |(list_ptr, step_idx): (usize, usize)| {
-            let idx = if last_list < taken_steps.len() && taken_steps[last_list].0 == list_ptr {
-                last_list
-            } else if let Some(pos) = taken_steps.iter().position(|(p, _)| *p == list_ptr) {
-                last_list = pos;
-                pos
-            } else {
-                taken_steps.push((list_ptr, Vec::new()));
-                last_list = taken_steps.len() - 1;
-                last_list
-            };
-            let bits = &mut taken_steps[idx].1;
+        let mut bits_by_list: Vec<Vec<u64>> = vec![Vec::new(); runs.len()];
+        let mut mark = |(list_idx, step_idx): (u32, u32)| {
+            let bits = &mut bits_by_list[list_idx as usize];
+            let step_idx = step_idx as usize;
             let word = step_idx / 64;
             if bits.len() <= word {
                 bits.resize(word + 1, 0);
@@ -2020,6 +2119,23 @@ impl Host {
         }
         for pair in cross_steps {
             mark(pair);
+        }
+        let mut taken_steps: Vec<(usize, Vec<u64>)> = Vec::with_capacity(runs.len());
+        for (list, bits) in runs.iter().zip(bits_by_list) {
+            if bits.is_empty() {
+                continue;
+            }
+            let ptr = std::ptr::from_ref::<HostList>(list) as usize;
+            if let Some((_, existing)) = taken_steps.iter_mut().find(|(p, _)| *p == ptr) {
+                if existing.len() < bits.len() {
+                    existing.resize(bits.len(), 0);
+                }
+                for (dst, src) in existing.iter_mut().zip(bits) {
+                    *dst |= src;
+                }
+            } else {
+                taken_steps.push((ptr, bits));
+            }
         }
         Ok(Some(Taken {
             own,

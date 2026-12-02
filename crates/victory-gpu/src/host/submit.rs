@@ -1739,13 +1739,55 @@ impl Host {
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
-        let ahead = Split::begin();
-        #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        // Start background descriptor heap sync ahead of `card_steps` when
-        // submitting asynchronously so it overlaps the 5+ ms of `card_steps`
-        // preparation (re-synced below only if a flight settle/wait occurs).
+        // Start background descriptor heap sync AND background write-watch
+        // `ask_once` ahead of `card_steps` when submitting asynchronously so
+        // both overlap the 5–8 ms of `card_steps` preparation (re-synced /
+        // re-asked below only if a flight settle/wait occurs).
         let mut heaps_synced = late.then(crate::descriptor::begin_sync_heaps);
+        let mut pre_ask_ranges: Option<std::sync::Arc<Vec<(usize, usize)>>> = None;
+        let mut pre_stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        let mut pre_stale_places: ByCopy<Option<usize>> = ByCopy::default();
+        let mut asked_once = if late && crate::watch::once() {
+            #[cfg(feature = "diagnostics")]
+            let collect_t = std::time::Instant::now();
+            let may_behind = flying();
+            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Refresh(shadow, address, len) = step {
+                        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = *address + *len;
+                        if shadow.asked_ahead() {
+                            let span = spans.entry(ptr).or_insert((*address, end));
+                            *span = (span.0.min(*address), span.1.max(end));
+                        }
+                        if may_behind {
+                            let place = pre_stale_places.entry(ptr).or_insert_with(|| {
+                                shadow.writes_pending().then(|| {
+                                    pre_stale_spans.push((shadow.clone(), *address, end));
+                                    pre_stale_spans.len() - 1
+                                })
+                            });
+                            if let Some(idx) = *place {
+                                let s = &mut pre_stale_spans[idx];
+                                (s.1, s.2) = (s.1.min(*address), s.2.max(end));
+                            }
+                        }
+                    }
+                }
+            }
+            let ranges = std::sync::Arc::new(spans.into_values().collect::<Vec<_>>());
+            #[cfg(feature = "diagnostics")]
+            SPLIT[8].fetch_add(collect_t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let handle = crate::watch::begin_ask_once(std::sync::Arc::clone(&ranges));
+            pre_ask_ranges = Some(ranges);
+            Some(handle)
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
+        let ahead = Split::begin();
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -1807,6 +1849,7 @@ impl Host {
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         let behind = late && flying();
+        let mut settled_before_prep = resync_heaps;
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
@@ -1819,6 +1862,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            settled_before_prep = true;
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -1841,41 +1885,73 @@ impl Host {
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
-        // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
-        // Simultaneously collect pending-writer spans for `stale_under_flights`
-        // so `runs[*].deferred().copies` is scanned once instead of twice.
+        // (`VICTORY_ASK_ONCE`): overlapped with `card_steps` when `late`, else
+        // collected and asked here.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            let mut stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-            let mut stale_places: ByCopy<Option<usize>> = ByCopy::default();
-            for list in runs {
-                for (i, step) in list.deferred().copies.iter().enumerate() {
-                    if let Step::Refresh(shadow, address, len) = step {
-                        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-                        let end = *address + *len;
-                        if !own.as_ref().is_some_and(|o| o.takes(list, i)) && shadow.asked_ahead() {
-                            let span = spans.entry(ptr).or_insert((*address, end));
-                            *span = (span.0.min(*address), span.1.max(end));
-                        }
-                        if behind {
-                            let place = stale_places.entry(ptr).or_insert_with(|| {
+            let (ranges_arc, stale_spans) = if let Some(ranges) = pre_ask_ranges.take() {
+                if let Some(handle) = asked_once.take() {
+                    handle.finish();
+                }
+                if settled_before_prep {
+                    crate::watch::ask_once(&ranges);
+                }
+                // Fold `own.list`'s refreshes (prepended after the pre-scan) into `pre_stale_spans`.
+                if behind
+                    && let Some(own_taken) = &own
+                {
+                    for step in &own_taken.list().deferred().copies {
+                        if let Step::Refresh(shadow, address, len) = step {
+                            let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                            let end = *address + *len;
+                            let place = pre_stale_places.entry(ptr).or_insert_with(|| {
                                 shadow.writes_pending().then(|| {
-                                    stale_spans.push((shadow.clone(), *address, end));
-                                    stale_spans.len() - 1
+                                    pre_stale_spans.push((shadow.clone(), *address, end));
+                                    pre_stale_spans.len() - 1
                                 })
                             });
                             if let Some(idx) = *place {
-                                let s = &mut stale_spans[idx];
+                                let s = &mut pre_stale_spans[idx];
                                 (s.1, s.2) = (s.1.min(*address), s.2.max(end));
                             }
                         }
                     }
                 }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
-            #[cfg(feature = "diagnostics")]
-            SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
-            crate::watch::ask_once(&ranges);
+                (ranges, if behind { pre_stale_spans } else { Vec::new() })
+            } else {
+                let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+                let mut stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+                let mut stale_places: ByCopy<Option<usize>> = ByCopy::default();
+                for list in runs {
+                    let own_bits = own.as_ref().and_then(|o| o.bits_for(list));
+                    for (i, step) in list.deferred().copies.iter().enumerate() {
+                        if let Step::Refresh(shadow, address, len) = step {
+                            let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                            let end = *address + *len;
+                            if !card_steps::Taken::bit_set(own_bits, i) && shadow.asked_ahead() {
+                                let span = spans.entry(ptr).or_insert((*address, end));
+                                *span = (span.0.min(*address), span.1.max(end));
+                            }
+                            if behind {
+                                let place = stale_places.entry(ptr).or_insert_with(|| {
+                                    shadow.writes_pending().then(|| {
+                                        stale_spans.push((shadow.clone(), *address, end));
+                                        stale_spans.len() - 1
+                                    })
+                                });
+                                if let Some(idx) = *place {
+                                    let s = &mut stale_spans[idx];
+                                    (s.1, s.2) = (s.1.min(*address), s.2.max(end));
+                                }
+                            }
+                        }
+                    }
+                }
+                let ranges = std::sync::Arc::new(spans.into_values().collect::<Vec<_>>());
+                #[cfg(feature = "diagnostics")]
+                SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+                crate::watch::ask_once(&ranges);
+                (ranges, stale_spans)
+            };
             #[cfg(feature = "diagnostics")]
             split.part(0);
             // Behind flights: the title wrote memory that a flight's shaders
@@ -1885,7 +1961,7 @@ impl Host {
             let stale = if behind { stale_under_flights_spans(stale_spans) } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
+                self.settle_stale(&mut submitted, runs, stale, &ranges_arc);
                 settled += settling.elapsed();
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
@@ -1893,22 +1969,61 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        drop(asked_once);
         #[cfg(feature = "diagnostics")]
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
         if refresh_front() {
-            batch.refresh_front(runs, &parts, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            batch.refresh_front(runs, &parts, own.as_ref());
         } else if ahead_of_writes() {
-            batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            batch.refresh_ahead(runs, own.as_ref());
         }
+        let mut prelude_jobs: Vec<(usize, usize, super::list::PreludePlan)> = Vec::new();
         for list in runs {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let own_bits = own.as_ref().and_then(|o| o.bits_for(list));
+            list.run_deferred(&mut batch, &air, own_bits);
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
-                lists.push(Some(prelude));
+            if let Some(plan) = list.plan_prelude() {
+                prelude_jobs.push((lists.len(), std::ptr::from_ref::<HostList>(*list) as usize, plan));
+                lists.push(None);
             }
             lists.push(list.list.cast().ok());
+        }
+        if !prelude_jobs.is_empty() {
+            // Only record in parallel when every planned prelude belongs to a
+            // distinct `HostList` (each owns its own `(allocator, list)`).
+            let distinct = prelude_jobs.len() >= 2
+                && prelude_jobs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &(_, pa, _))| prelude_jobs[i + 1..].iter().all(|&(_, pb, _)| pb != pa));
+            if distinct {
+                struct SendCmd(Option<ID3D12CommandList>);
+                // SAFETY: D3D12 command lists are free-threaded COM objects,
+                // transferred cleanly once recording completes.
+                unsafe impl Send for SendCmd {}
+                let recorded: Vec<Mutex<SendCmd>> = (0..prelude_jobs.len()).map(|_| Mutex::new(SendCmd(None))).collect();
+                crate::land::each_under(prelude_jobs.len(), &|i| {
+                    let (_, list_ptr, ref plan) = prelude_jobs[i];
+                    // SAFETY: `runs` stays borrowed for this scoped `each_under` call,
+                    // `distinct` guarantees no two workers touch the same `HostList`,
+                    // and `record_prelude` only accesses `self.prelude` and `plan`.
+                    let list = unsafe { &*(list_ptr as *const HostList) };
+                    if let Some(cmd) = list.record_prelude(plan) {
+                        recorded[i].lock().unwrap_or_else(|e| e.into_inner()).0 = Some(cmd);
+                    }
+                });
+                for ((slot, _, _), cmd) in prelude_jobs.into_iter().zip(recorded) {
+                    lists[slot] = cmd.into_inner().unwrap_or_else(|e| e.into_inner()).0;
+                }
+            } else {
+                for (slot, list_ptr, plan) in prelude_jobs {
+                    // SAFETY: `list_ptr` came from `runs` above and stays live.
+                    let list = unsafe { &*(list_ptr as *const HostList) };
+                    lists[slot] = list.record_prelude(&plan);
+                }
+            }
         }
         batch.fill();
         batch.flush();
@@ -1930,7 +2045,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
-        let declared = declared_writes(runs);
+        let declared = batch.take_declared();
         #[cfg(feature = "diagnostics")]
         let sync_cpu_t = std::time::Instant::now();
         let card = self.card_before(&declared, flown);

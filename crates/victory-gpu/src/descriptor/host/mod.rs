@@ -42,6 +42,12 @@ pub(crate) fn staged_view_slots() -> (Option<D3D12_CPU_DESCRIPTOR_HANDLE>, Optio
     (views::staged(false, 0), views::staged(false, 1))
 }
 
+/// Returns this thread's 64-slot CPU-only CBV staging handle, descriptor stride,
+/// and batch capacity for coalesced `CopyDescriptors` in `constant_slots`.
+pub(crate) fn staged_cbv_batch() -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, usize)> {
+    views::staged_cbv_batch()
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).

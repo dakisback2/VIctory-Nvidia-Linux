@@ -735,27 +735,33 @@ pub(crate) fn constant_slots(
     let Some(host_dev) = crate::host::host() else {
         return;
     };
-    let (stage0, stage1) = host::staged_view_slots();
+    let stage_batch = host::staged_cbv_batch();
+    let (stage0, stage1) = if stage_batch.is_some() { (None, None) } else { host::staged_view_slots() };
     let mut retired = Vec::new();
+    let mut run: Vec<(u32, u64, u32)> = Vec::with_capacity(slots.len().min(256));
     {
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        let mut cached: Option<(usize, &host::HostHeap)> = None;
-        for &(heap, index, gpu, size) in slots {
-            let host = match cached {
-                Some((h, host)) if h == heap => host,
-                _ => {
-                    if !heaps.iter().any(|&(_, _, h)| h == heap) {
-                        continue;
-                    }
-                    // SAFETY: registered heaps are live while `SHADER_HEAPS` is read-locked.
-                    let Some(Some(host)) = (unsafe { &*(heap as *const Heap) }).host.get() else {
-                        continue;
-                    };
-                    cached = Some((heap, host));
-                    host
-                }
-            };
-            host.constant_at_prepared(host_dev, stage0, stage1, index, buffer, buffer_gpu, gpu, size, &mut retired);
+        let mut i = 0;
+        while i < slots.len() {
+            let heap = slots[i].0;
+            let mut j = i + 1;
+            while j < slots.len() && slots[j].0 == heap {
+                j += 1;
+            }
+            if heaps.iter().any(|&(_, _, h)| h == heap)
+                // SAFETY: registered heaps are live while `SHADER_HEAPS` is read-locked.
+                && let Some(Some(host)) = (unsafe { &*(heap as *const Heap) }).host.get()
+            {
+                let (s0, s1) = if !host.has_raw_twins() && stage_batch.is_some() {
+                    (stage0, stage1)
+                } else {
+                    host::staged_view_slots()
+                };
+                run.clear();
+                run.extend(slots[i..j].iter().map(|&(_, index, gpu, size)| (index, gpu, size)));
+                host.constant_slots_batch(host_dev, stage_batch, s0, s1, &run, buffer, buffer_gpu, &mut retired);
+            }
+            i = j;
         }
     }
     crate::host::retire_resources(retired);

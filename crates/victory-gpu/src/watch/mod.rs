@@ -623,6 +623,101 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Persistent background worker state for [`begin_ask_once`]: overlaps a
+/// submission's write-watch kernel askings with `card_steps` preparation.
+struct AskOnceState {
+    asked: u64,
+    done: u64,
+    ranges: Option<std::sync::Arc<Vec<(usize, usize)>>>,
+}
+
+static ASK_ONCE_WORK: (Mutex<AskOnceState>, Condvar) = (
+    Mutex::new(AskOnceState {
+        asked: 0,
+        done: 0,
+        ranges: None,
+    }),
+    Condvar::new(),
+);
+
+/// In-flight [`ask_once`] running on `victory-ask`, waited for on [`Self::finish`] or drop.
+pub(crate) struct AskedOnce(Option<u64>);
+
+impl AskedOnce {
+    pub(crate) fn finish(mut self) {
+        self.wait();
+    }
+
+    fn wait(&mut self) {
+        let Some(mine) = self.0.take() else {
+            return;
+        };
+        let mut st = ASK_ONCE_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+        while st.done < mine {
+            st = ASK_ONCE_WORK.1.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for AskedOnce {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
+/// Starts [`ask_once`] on a dedicated worker thread (`victory-ask`) so kernel
+/// `GetWriteWatch` askings run concurrently with `card_steps` planning on the
+/// submitting thread. Wait via [`AskedOnce::finish`] before reading the journal
+/// or settling flights.
+pub(crate) fn begin_ask_once(ranges: std::sync::Arc<Vec<(usize, usize)>>) -> AskedOnce {
+    if !once() || ranges.is_empty() {
+        return AskedOnce(None);
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    STARTED.call_once(|| {
+        let made = std::thread::Builder::new().name("victory-ask".into()).spawn(|| {
+            crate::cores::keep_on_fast_cores("victory-ask");
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    let mut st = ASK_ONCE_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.done += 1;
+                    ASK_ONCE_WORK.1.notify_all();
+                }
+            }
+            loop {
+                let ranges = {
+                    let mut st = ASK_ONCE_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.asked == st.done {
+                        st = ASK_ONCE_WORK.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                    st.ranges.take()
+                };
+                let _done = Done;
+                if let Some(ranges) = ranges {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+                }
+            }
+        });
+        THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
+    });
+    if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
+        ask_once(&ranges);
+        return AskedOnce(None);
+    }
+    let mut st = ASK_ONCE_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+    while st.done < st.asked {
+        st = ASK_ONCE_WORK.1.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    st.asked += 1;
+    let mine = st.asked;
+    st.ranges = Some(ranges);
+    drop(st);
+    ASK_ONCE_WORK.1.notify_all();
+    AskedOnce(Some(mine))
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) in one fused pass holding only the exact ranges being asked (never
 /// blocking non-overlapping heaps/textures), and lets that asking stand until
@@ -912,7 +1007,7 @@ pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Optio
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: impl FnOnce() -> u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -923,8 +1018,13 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    if taken.iter().all(|&at| at != 0)
+        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first])
+    {
+        return true;
+    }
+    let ranged = ranged();
+    ranged != 0 && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
