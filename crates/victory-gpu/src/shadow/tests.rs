@@ -1111,4 +1111,49 @@ mod window_tests {
         assert!(out[PAGE..2 * PAGE].iter().all(|&b| b == 0xAA));
         assert!(out[2 * PAGE..].iter().all(|&b| b == 0x11));
     }
+
+    /// `shadow::exact` recycles idle evicted L0 buffers from `EXACT_SPARE`
+    /// without incurring new `host::mapped()` Copy-queue fence stalls.
+    #[test]
+    fn exact_recycles_rested_buffers_without_new_mapped_stalls() {
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let s1 = super::exact(0x7000_0004, 1024).expect("exact shadow 1");
+        let raw1 = s1.buffer.as_raw() as usize;
+        // Write a non-zero sentinel so we also verify zero-initialization on reuse.
+        // SAFETY: `s1.data` is a live persistent mapping of at least 1024 bytes.
+        unsafe { std::ptr::write_bytes(s1.data, 0x5A, 1024) };
+        drop(s1);
+        // Age `EXACT` past `LATELY = 2048` and sweep into `EXACT_SPARE`.
+        {
+            let mut guard = super::lookup::EXACT.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = guard.0.saturating_add(4096);
+        }
+        super::lookup::sweep_exact(false);
+        // Fast-forward `ready_after` to 0 so the spare is immediately ready in
+        // single-process unit tests without submitting `bury_lag` real GPU flights.
+        {
+            let mut spare = super::lookup::EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in &mut spare.0 {
+                entry.ready_after = 0;
+            }
+        }
+        let mapped_before = crate::host::mapped_wait_stats()[0];
+        let s2 = super::exact(0x7000_1004, 1024).expect("exact shadow 2");
+        assert_eq!(
+            s2.buffer.as_raw() as usize,
+            raw1,
+            "exact() should reuse the rested bucketed buffer from EXACT_SPARE"
+        );
+        assert_eq!(
+            crate::host::mapped_wait_stats()[0],
+            mapped_before,
+            "reusing from EXACT_SPARE must not trigger host::mapped() stalls"
+        );
+        // SAFETY: `s2.data` is mapped for at least 1024 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(s2.data as *const u8, 1024) };
+        assert!(bytes.iter().all(|&b| b == 0), "reused exact buffer must be zeroed");
+    }
 }

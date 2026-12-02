@@ -142,6 +142,8 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+    drop(made);
+    hosted_filled().remove(&(this as usize));
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -152,15 +154,29 @@ pub(crate) fn want_level(this: This, first: u32) {
 pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
-/// Every title texture alive (not buffers), by address: for the sweep and
-/// the memory line. A texture leaves the table before it is freed.
+/// Every title texture alive (not buffers), by address: for diagnostics and
+/// resource tracking. A texture leaves the table before it is freed.
 #[cfg(windows)]
 pub(super) static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Subset of [`TEXTURES`] containing only title-filled textures (`fills(&desc)`)
+/// that currently hold a live `HostTexture` (`r.host.made.is_some()`).
+/// Scanning this instead of the 150k+ entry `TEXTURES` table cuts `let_go_idle()`
+/// from 15–38 ms down to sub-millisecond and removes `TEXTURES` lock contention.
+/// Lock order: `TEXTURES` -> `HOSTED_FILLED` -> `r.host.made`.
+#[cfg(windows)]
+pub(super) static HOSTED_FILLED: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(windows)]
 pub(super) fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+pub(super) fn hosted_filled() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    HOSTED_FILLED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The title textures the host renders to or writes (targets, depth,
@@ -583,10 +599,23 @@ pub(super) fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        let register_filled = host.filled;
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+        let now = crate::host::moment();
+        if r.host.used.load(Relaxed) != now {
+            r.host.used.store(now, Relaxed);
+        }
+        let out = made.clone();
+        // Drop `r.host.made` before locking `HOSTED_FILLED` to maintain strict
+        // lock order `HOSTED_FILLED` -> `r.host.made`.
+        drop(made);
+        if register_filled {
+            hosted_filled().insert(this as usize);
+        }
+        return out;
     }
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
@@ -724,7 +753,7 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or(2048 << 20, |mb| mb.min(8192) << 20)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -999,13 +1028,12 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            // Do not subtract `pool::texture_room()`: fragmented free holes
-            // inside non-empty texture pool blocks are still committed VRAM
-            // held by D3D12/Vulkan and can only be returned to the OS by
-            // evicting more idle textures until whole blocks empty out.
-            let used = used
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+            // Once the world has created its render targets (`>= 1 GiB`), do
+            // not keep adding phantom `targets_room_kept()` inflation on top
+            // of DXGI `CurrentUsage` when triggering eviction.
+            let targets_alive = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+            let target_reserve = if targets_alive >= (1024 << 20) { 0 } else { targets_room_kept() };
+            let used = used + crate::shadow::card_room_kept() + target_reserve;
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -1013,127 +1041,170 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
-        for &at in all.iter() {
-            // SAFETY: as below.
+    let began = std::time::Instant::now();
+    // Phase 1: scan ONLY `HOSTED_FILLED` (live filled HostTextures, ~4k-12k)
+    // instead of the 150k+ `TEXTURES` set, and never hold any global lock
+    // across `VirtualQuery` or `HostHeap` calls.
+    const UNMAPPED_CHECK_LIMIT: usize = 512;
+    const UNMAPPED_IDLE_MS: u64 = 3_000;
+    static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut unmapped_candidates: Vec<(usize, u64, usize)> = Vec::new();
+    let mut next_unmapped_from = 0usize;
+    {
+        let mut all = hosted_filled();
+        let mut stale_empty: Vec<usize> = Vec::new();
+        let mut by_age: Vec<(u64, usize)> = Vec::new();
+        if most != u64::MAX {
+            for &at in all.iter() {
+                // SAFETY: non-placed textures leave `HOSTED_FILLED` in `Drop for Resource`
+                // under the same lock held here; placed textures live in `PLACED_TEXTURES`.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
+            }
+            by_age.sort_unstable();
+        }
+        const PART: usize = 8192;
+        static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+        let part = if most != u64::MAX {
+            0
+        } else if whole || idle_ms < 60_000 {
+            usize::MAX
+        } else {
+            PART
+        };
+        let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+        let mut looked = 0;
+        let scan: Vec<usize> = if most != u64::MAX {
+            by_age.into_iter().map(|(_, at)| at).collect()
+        } else {
+            all.range(from..).take(part).copied().collect()
+        };
+        for at in scan {
+            if bytes >= most {
+                break;
+            }
+            looked += 1;
+            if part == PART {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            }
+            // SAFETY: as above.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+            if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+                continue;
+            }
+            let (gone, is_empty) = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                match made.as_ref() {
+                    None => (None, true),
+                    Some((host, _)) => {
+                        let idle = crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1;
+                        if idle && alias_of(at as This).is_none() {
+                            // Under the lock: the next use must not find the staging
+                            // state of the texture let go (it says "uploaded").
+                            crate::texture::unstage(at as This);
+                            r.host.wanted.store(u32::MAX, Relaxed);
+                            (made.take(), true)
+                        } else {
+                            (None, false)
+                        }
+                    }
+                }
+            };
+            if is_empty {
+                stale_empty.push(at);
+            }
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                crate::host::retire(host);
             }
         }
-        by_age.sort_unstable();
+        for at in stale_empty {
+            all.remove(&at);
+        }
+        // Collect a bounded batch of placed filled textures to probe for
+        // unmapped backing memory (`mapped_bytes == 0`) completely outside
+        // `HOSTED_FILLED` and `TEXTURES` locks, including textures still
+        // pinned by static bindless slots in `HostHeap::kept`.
+        let unmapped_from = UNMAPPED_FROM.load(Relaxed);
+        let mut last_at = 0usize;
+        for &at in all.range(unmapped_from..) {
+            if unmapped_candidates.len() >= UNMAPPED_CHECK_LIMIT {
+                break;
+            }
+            last_at = at;
+            // SAFETY: placed textures live in `PLACED_TEXTURES` for the run.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used == 0
+                || !r.host.placed.load(Relaxed)
+                || !fills(&r.desc)
+                || !crate::host::long_ago(used, UNMAPPED_IDLE_MS, IDLE_FRAMES)
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            let len = footprint(&r.desc).map_or(1, |f| f.size as usize).max(1);
+            unmapped_candidates.push((at, r.data() as u64, len));
+        }
+        if unmapped_candidates.len() >= UNMAPPED_CHECK_LIMIT {
+            next_unmapped_from = last_at.saturating_add(1);
+        }
     }
-    // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 8192;
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
-        0
-    } else if whole || idle_ms < 60_000 {
-        usize::MAX
-    } else {
-        PART
-    };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
-    let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
-        let r = unsafe { &*(at as *const Resource) };
-        // (Without its lock first: most were used lately or have none.)
-        let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+    UNMAPPED_FROM.store(next_unmapped_from, Relaxed);
+    // Phase 2: outside ALL global locks, probe `VirtualQuery` (`mapped_bytes`)
+    // and safely detach static bindless slots pinning unmapped textures before
+    // verifying final COM refcount and retiring.
+    let mut evicted_unmapped: Vec<usize> = Vec::new();
+    for (at, addr, len) in unmapped_candidates {
+        if alias_of(at as This).is_some() {
             continue;
         }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle && alias_of(at as This).is_none() {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
-            } else {
-                None
-            }
-        };
-        if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
-            went += 1;
-            bytes += host.bytes;
-            if first.is_none() {
-                first = Some(at);
-            }
-            crate::host::retire(host);
-        }
-    }
-    // Always reclaim placed filled textures whose backing title memory has
-    // been unmapped by the title (dead weight), even below the VRAM pressure
-    // threshold. Bounded per 1 s sweep so VirtualQuery cost stays sub-ms.
-    const UNMAPPED_CHECK_LIMIT: usize = 512;
-    const UNMAPPED_IDLE_MS: u64 = 2_000;
-    static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let unmapped_from = UNMAPPED_FROM.load(Relaxed);
-    let mut checked = 0usize;
-    let mut last_at = 0usize;
-    for &at in all.range(unmapped_from..) {
-        if checked >= UNMAPPED_CHECK_LIMIT {
-            break;
-        }
-        last_at = at;
-        // SAFETY: as above.
-        let r = unsafe { &*(at as *const Resource) };
-        let used = r.host.used.load(Relaxed);
-        if used == 0
-            || !r.host.placed.load(Relaxed)
-            || !fills(&r.desc)
-            || !crate::host::long_ago(used, UNMAPPED_IDLE_MS, IDLE_FRAMES)
-            || crate::texture::host_wrote(at)
-        {
+        if crate::texture::mapped_bytes(addr as *const u8, len) > 0 {
             continue;
         }
-        let has_unheld = {
+        // SAFETY: placed texture lives in `PLACED_TEXTURES` for the run.
+        let r = unsafe { &*(at as *const Resource) };
+        let probe = {
             let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            made.as_ref().is_some_and(|(host, _)| {
-                std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
+            made.as_ref().and_then(|(host, _)| {
+                use windows::core::Interface;
+                (crate::host::long_ago(r.host.used.load(Relaxed), UNMAPPED_IDLE_MS, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1)
+                    .then(|| (host.texture.as_raw(), crate::host::references(&host.texture)))
             })
         };
-        if !has_unheld || alias_of(at as This).is_some() {
+        let Some((raw, refs)) = probe else {
             continue;
-        }
-        checked += 1;
-        let len = footprint(&r.desc).map_or(1, |f| f.size as usize).max(1);
-        if crate::texture::mapped_bytes(r.data().cast_const(), len) > 0 {
-            continue;
-        }
+        };
+        // Detach matching static bindless descriptor slots outside `r.host.made`
+        // (maintaining strict lock order: `HostHeap::made` -> `r.host.made`).
+        let detached = if refs > 1 {
+            crate::descriptor::detach_placed_texture(addr, raw)
+        } else {
+            Vec::new()
+        };
+        let expected_refs = 1u32.saturating_add(detached.len() as u32);
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), UNMAPPED_IDLE_MS, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
+                    && crate::host::references(&host.texture) == expected_refs
             });
             if idle {
                 crate::texture::unstage(at as This);
@@ -1143,6 +1214,9 @@ pub(crate) fn let_go_idle() {
                 None
             }
         };
+        if !detached.is_empty() {
+            crate::host::retire_resources(detached);
+        }
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
@@ -1152,13 +1226,16 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
+            evicted_unmapped.push(at);
             crate::host::retire(host);
         }
     }
-    UNMAPPED_FROM.store(
-        if checked >= UNMAPPED_CHECK_LIMIT { last_at.saturating_add(1) } else { 0 },
-        Relaxed,
-    );
+    if !evicted_unmapped.is_empty() {
+        let mut all = hosted_filled();
+        for at in evicted_unmapped {
+            all.remove(&at);
+        }
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);

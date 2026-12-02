@@ -152,6 +152,26 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`] and [`alias_sync`], by `(placed, source)`.
 static THROUGH: Mutex<Option<HashMap<(usize, usize), Arc<Through>>>> = Mutex::new(None);
 
+/// Removes any cached format-alias bounce buffers referencing `resource`
+/// (either as placed view or source target) when that resource is dropped.
+pub(crate) fn forget_through(resource: usize) {
+    let removed: Vec<Arc<Through>> = {
+        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else {
+            return;
+        };
+        let keys: Vec<(usize, usize)> = map
+            .keys()
+            .copied()
+            .filter(|&(placed, source)| placed == resource || source == resource)
+            .collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    if !removed.is_empty() {
+        crate::host::retire(removed);
+    }
+}
+
 /// Returns (or builds and caches) the intermediate staging buffer and subresource
 /// footprints used to copy every level and layer of `from` (`source`) into `to`
 /// (`placed`) across formats of identical texel width.
@@ -578,29 +598,62 @@ impl Drop for Staging {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
-        return;
-    }
     let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
-    // running.
-    let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            went += 1;
-            bytes += s.bytes;
+    // running. Retire removed entries outside the lock so background sweeps
+    // never drop buffers while flights are in the air.
+    let (gone, bytes) = {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut()
+            && !map.is_empty()
+        {
+            let mut gone = Vec::new();
+            let mut bytes = 0u64;
+            let keys: Vec<usize> = map
+                .iter()
+                .filter(|(_, s)| {
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                })
+                .map(|(&k, _)| k)
+                .collect();
+            for k in keys {
+                if let Some(s) = map.remove(&k) {
+                    bytes += s.bytes;
+                    gone.push(s);
+                }
+            }
+            (gone, bytes)
+        } else {
+            (Vec::new(), 0)
         }
-        keep
-    });
-    if went > 0 {
+    };
+    if !gone.is_empty() {
+        let went = gone.len();
+        crate::host::retire(gone);
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+    }
+    // Bound `THROUGH` bounce-buffer cache so transient format aliases do not
+    // accumulate VRAM indefinitely.
+    const THROUGH_SOFT_CAP: usize = 64;
+    let dropped_through: Vec<Arc<Through>> = {
+        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut()
+            && map.len() > THROUGH_SOFT_CAP
+        {
+            let keys: Vec<(usize, usize)> = map
+                .iter()
+                .filter(|(_, t)| Arc::strong_count(t) == 1 && crate::host::references(&t.buffer) == 1)
+                .map(|(&k, _)| k)
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    if !dropped_through.is_empty() {
+        crate::host::retire(dropped_through);
     }
 }
 

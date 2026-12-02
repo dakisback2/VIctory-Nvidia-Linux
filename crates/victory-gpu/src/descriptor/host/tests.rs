@@ -1437,5 +1437,39 @@ mod bake_flip_tests {
         assert_eq!(q.bake_rechecks(115, 20), vec![(10, w10)]);
         assert_eq!(q.bake_rechecks(115, 70), vec![(10, w10), (20, w20)]);
     }
+
+    #[test]
+    fn dynamic_release_clears_kept_resources_and_detach_releases_bindless_slot() {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let (buf, _) = host.shared_buffer_local(4096).expect("shared_buffer_local");
+        let slot = heap.dynamic(2).unwrap();
+        heap.keep(slot, Some(buf.clone()));
+        assert!(heap.kept_in(slot).is_some());
+        heap.release(slot, 2);
+        assert!(
+            heap.kept_in(slot).is_none(),
+            "HostHeap::release must clear kept resources on released dynamic slots"
+        );
+
+        // Verify `detach_placed_texture` clears static bindless slots pinning `buf`
+        // and returns the detached handle without touching other resources.
+        let addr = 0x1234_0000u64;
+        {
+            let mut placed = heap.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.note(3, addr, addr + 4096, true);
+        }
+        heap.keep(3, Some(buf.clone()));
+        let detached = heap.detach_placed_texture(addr, buf.as_raw());
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].as_raw(), buf.as_raw());
+        assert!(heap.kept_in(3).is_none());
+        crate::host::retire_resources(detached);
+    }
 }
 

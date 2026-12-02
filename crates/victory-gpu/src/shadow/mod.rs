@@ -849,6 +849,7 @@ impl Drop for Shadow {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    lookup::sweep_exact(crate::residency::pressured());
     // Prune dead Weak references so CARDED stays bounded over long sessions.
     CARDED
         .lock()

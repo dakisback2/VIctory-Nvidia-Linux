@@ -586,7 +586,9 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
+            crate::texture::forget_through(address);
             textures().remove(&address);
+            hosted_filled().remove(&address);
             if !fills(&self.desc) {
                 let detached = {
                     let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

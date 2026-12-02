@@ -698,6 +698,30 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Detaches any static bindless descriptor slots across all shader-visible view
+/// heaps that currently pin `target_raw` for an unmapped placed texture at
+/// `addr`, returning the detached host resources for safe retirement.
+#[cfg(windows)]
+pub(crate) fn detach_placed_texture(
+    addr: u64,
+    target_raw: *mut std::ffi::c_void,
+) -> Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return Vec::new();
+    };
+    let mut detached = Vec::new();
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            detached.extend(host.detach_placed_texture(addr, target_raw));
+        }
+    }
+    detached
+}
+
 /// Whether the primary view heap's dynamic descriptor pool is tight enough to
 /// pause speculative translation of unsubmitted `VICTORY_THIN=1` lists.
 #[cfg(windows)]

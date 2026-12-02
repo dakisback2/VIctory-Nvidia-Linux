@@ -2216,24 +2216,13 @@ impl Host {
             None => runs,
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
-        let behind = late && flying();
-        let mut settled_before_prep = resync_heaps;
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
-            settled_before_prep = true;
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        }
+        let settled_before_prep = resync_heaps;
+        // Trigger the once-per-second background sweep without draining the GPU
+        // pipeline: every resource let go by `sweep()` retires through
+        // `crate::host::retire()` (waiting for all in-flight submissions +
+        // `bury_lag`) or is already post-fence, so `victory-submit` never needs
+        // a 1.5 s synchronous `settle()` stall.
+        trigger_sweep();
         let behind = late && flying();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).

@@ -483,25 +483,65 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
+/// Once a second, runs idle-memory sweeping off the submission thread
+/// (copies of windows of title memory, staging buffers, host copies of
+/// textures the title fills, empty pool blocks, and spare chunks).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
+pub(super) fn trigger_sweep() {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = now_ms();
+    let now = coarse_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    if now < last.saturating_add(1000)
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
         return;
     }
+    static WORKER: OnceLock<Option<std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>>> = OnceLock::new();
+    let signal = WORKER.get_or_init(|| {
+        let pair = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let worker_pair = pair.clone();
+        let spawned = std::thread::Builder::new()
+            .name("victory-sweep".into())
+            .spawn(move || {
+                let (lock, cv) = &*worker_pair;
+                loop {
+                    {
+                        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*pending {
+                            pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *pending = false;
+                    }
+                    sweep_once();
+                }
+            });
+        match spawned {
+            Ok(_) => Some(pair),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not spawn victory-sweep thread; falling back to inline sweep");
+                None
+            }
+        }
+    });
+    match signal {
+        Some(pair) => {
+            let (lock, cv) = &**pair;
+            if let Ok(mut pending) = lock.try_lock() {
+                *pending = true;
+                cv.notify_one();
+            }
+        }
+        None => sweep_once(),
+    }
+}
+
+fn sweep_once() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
@@ -577,12 +617,23 @@ pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-fn bury_lag() -> u64 {
+pub(crate) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
     })
+}
+
+/// Completed submissions held in `line.landed` before `list::recycle` resets
+/// their `HostList`s, releases dynamic descriptor slots, and returns pooled
+/// scratch/upload chunks. Defaults to `8` (bounded by [`bury_lag`]; override
+/// with `VICTORY_LANDED_LAG`).
+pub(super) fn landed_lag() -> usize {
+    static LAG: OnceLock<usize> = OnceLock::new();
+    let lag = *LAG.get_or_init(|| {
+        std::env::var("VICTORY_LANDED_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+    });
+    lag.min(bury_lag() as usize)
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The

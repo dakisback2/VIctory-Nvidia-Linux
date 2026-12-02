@@ -74,10 +74,11 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     }
 }
 
-/// Milliseconds until a piece given back is used again. (It was three
-/// frames, a tenth of a second while the title shows a loading screen at 30
-/// a second, with up to 18 submissions in the air.)
-const REST: u64 = 2500;
+/// Milliseconds until a piece given back is used again. Every retired texture
+/// already waits for GPU completion + `landed_lag` + `bury_lag` before its
+/// `Reclaim::release` drops the piece, so 500 ms provides an ample safety
+/// margin without delaying 16 MiB heap reclamation across multi-second sweeps.
+const REST: u64 = 500;
 
 fn now() -> u64 {
     crate::host::now_ms()

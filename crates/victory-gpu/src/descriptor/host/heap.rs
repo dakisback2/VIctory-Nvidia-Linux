@@ -1779,13 +1779,23 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned), releasing any host resources pinned in `self.kept` for those
+    /// slots so idle textures and shadow buffers can be evicted promptly.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        // Release `self.kept` BEFORE marking the dynamic slots free so the
+        // slots remain exclusively owned by this caller during clearing and
+        // `kept` is never locked inside `self.next`.
+        let slot_end = (first.saturating_add(n)).min(self.count + self.dynamic);
+        let mut retired = Vec::new();
+        for index in first..slot_end {
+            self.keep_batched(index, None, &mut retired);
+        }
+        crate::host::retire_resources(retired);
         let woke = {
             let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
             let end = (at + n).min(self.dynamic) as usize;
@@ -1808,6 +1818,58 @@ impl HostHeap {
         if woke {
             crate::list::thin::wake_on_release();
         }
+    }
+
+    /// Detaches any static bindless descriptor slots at title texture address
+    /// `addr` that currently pin `target_raw` (an unmapped placed texture),
+    /// replacing those slots with null descriptors and returning the detached
+    /// `ID3D12Resource` handles for the caller to verify final COM refcount and
+    /// retire safely. Never acquires any `resource` lock.
+    pub(crate) fn detach_placed_texture(
+        &self,
+        addr: u64,
+        target_raw: *mut std::ffi::c_void,
+    ) -> Vec<ID3D12Resource> {
+        use windows::core::Interface;
+        if self.sampler {
+            return Vec::new();
+        }
+        let slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.slots_at(addr)
+        };
+        if slots.is_empty() {
+            return Vec::new();
+        }
+        let mut detached = Vec::new();
+        for slot in slots {
+            let _made = self.made.lock(slot);
+            if !self
+                .kept_in(slot)
+                .is_some_and(|r| r.as_raw() == target_raw)
+            {
+                continue;
+            }
+            self.quick_is(slot, 0);
+            let key = self.made.get(slot).unwrap_or(0);
+            self.made.set(slot, 0);
+            if key != 0 {
+                match view_at(key as u32, (key >> 32) as u32) {
+                    Some(view) => null_for(&view, self.at(slot)),
+                    None => null_view(self.at(slot)),
+                }
+            } else {
+                null_view(self.at(slot));
+            }
+            self.put(slot);
+            self.clear_twin(slot);
+            self.write_stride(slot, 0);
+            if let Some(old) = self.swap_kept(slot, None) {
+                detached.push(old);
+            }
+            STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        detached
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the

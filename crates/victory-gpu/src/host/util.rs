@@ -1155,10 +1155,10 @@ pub(super) fn trim_spare_chunks() {
 }
 
 /// Power-of-two bucketed pool of reusable L0 shared upload buffers for
-/// `HostList::upload` when `card_steps::stage() > 1` (capped at 64 MiB).
+/// `HostList::upload` when `card_steps::stage() > 1` (capped at 128 MiB).
 const SHARED_UPLOAD_MIN: u64 = 64 << 10;
 const SHARED_UPLOAD_MAX: u64 = 4 << 20;
-const SHARED_UPLOAD_POOL_MOST: u64 = 64 << 20;
+const SHARED_UPLOAD_POOL_MOST: u64 = 128 << 20;
 static SHARED_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 pub(super) fn shared_upload_bucket(size: u64) -> Option<u64> {

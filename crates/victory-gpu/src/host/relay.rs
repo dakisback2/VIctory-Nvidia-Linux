@@ -965,7 +965,7 @@ pub(crate) fn settle_for_fence() {
 pub(super) fn land() {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = line.landed.len().saturating_sub(landed_lag());
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
