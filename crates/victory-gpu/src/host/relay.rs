@@ -1051,6 +1051,7 @@ pub(super) static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::ato
 /// see it.
 pub(super) fn late_helper() {
     crate::cores::keep_on_fast_cores("victory-late-wait");
+    crate::texture::ahead::pin_off_title_ccd();
     let Some(host) = host() else {
         return;
     };
@@ -1205,6 +1206,7 @@ pub(super) struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 pub(super) fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
+    crate::texture::ahead::pin_off_title_ccd();
     let Some(host) = host() else {
         return;
     };
@@ -1408,6 +1410,21 @@ impl RelayBack {
         let Some(found) = self.found else {
             return;
         };
+        // Stage C (`VICTORY_LAZY_LAND=1`): pre-pull any armed demand blocks
+        // overlapping non-carded `land_back` / `relay_merge` ranges strictly
+        // outside `shadow.merging` and `MAPPING.read()`, preventing `views::beside`
+        // from writing past a `PAGE_NOACCESS` block.
+        if crate::watch::title_memory_demand_active() {
+            for (i, pieces) in found.iter().enumerate() {
+                let base = self.work[i].0.span().0 as usize;
+                for &(at, n) in pieces {
+                    let title = base + at;
+                    if n > 0 && crate::watch::has_demand_in(title, n) {
+                        crate::watch::pull_demand_range(title, n);
+                    }
+                }
+            }
+        }
         let merging = std::time::Instant::now();
         let mut written: Vec<u64> = Vec::new();
         if land::on() {
@@ -1532,6 +1549,18 @@ pub(super) fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    if crate::config::get().lazy_land {
+        let dem = crate::watch::demand_stats();
+        tracing::info!(
+            "stage-c demand watch (VICTORY_LAZY_LAND=1): {} blocks armed ({:.1} MB); total {} read faults, {} write faults, {} proactive pulls, {} disarms",
+            dem[0],
+            (dem[0] as f64) * 64.0 / 1024.0,
+            dem[1],
+            dem[2],
+            dem[3],
+            dem[4],
+        );
+    }
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -1620,6 +1649,16 @@ pub(super) fn read_backs(list: &HostList) {
 }
 
 pub(super) fn read_backs_small(backs: &[(ID3D12Resource, usize, [usize; 3])]) {
+    if crate::watch::title_memory_demand_active() {
+        for &(_, at, [row, rows, pitch]) in backs {
+            if rows > 0 && row > 0 {
+                let len = (rows - 1).saturating_mul(pitch).saturating_add(row);
+                if crate::watch::has_demand_in(at, len) {
+                    crate::watch::pull_demand_range(at, len);
+                }
+            }
+        }
+    }
     for (buffer, at, [row, rows, pitch]) in backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -1660,6 +1699,17 @@ pub(super) fn hand_back(back: &[Declared]) {
             work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
         }
         let found = crate::shadow::find_all(&work);
+        if crate::watch::title_memory_demand_active() {
+            for ((shadow, ..), pieces) in work.iter().zip(&found) {
+                let base = shadow.span().0 as usize;
+                for &(at, n) in pieces {
+                    let title = base + at;
+                    if n > 0 && crate::watch::has_demand_in(title, n) {
+                        crate::watch::pull_demand_range(title, n);
+                    }
+                }
+            }
+        }
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
@@ -1691,6 +1741,9 @@ pub(super) fn hand_back(back: &[Declared]) {
             }
         }
         for (from, to) in spans {
+            if to > from && crate::watch::has_demand_in(from, to - from) {
+                crate::watch::pull_demand_range(from, to - from);
+            }
             let written = shadow.copy_back(from, to - from);
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         }

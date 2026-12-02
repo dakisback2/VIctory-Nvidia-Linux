@@ -421,7 +421,7 @@ pub(super) fn decode_rockstar_meshlet_ib(
     let out_start = stage.len();
     let out_bytes = (tris as usize).checked_mul(6)?;
     let new_len = out_start.checked_add(out_bytes)?;
-    stage.resize(new_len, 0);
+    stage.reserve(out_bytes);
     let dst_base = stage.as_mut_ptr();
     let packed_ptr = (ib + packed_tris_off) as *const u32;
     let vi_ptr = vi_addr as *const u16;
@@ -438,6 +438,8 @@ pub(super) fn decode_rockstar_meshlet_ib(
         let meshlet_id = (packed >> 21) & 0x7FF;
         if meshlet_id >= num_meshlets {
             bad_tris += 1;
+            // SAFETY: `stage` reserved `out_start + tris * 6` writable bytes.
+            unsafe { dst_base.add(out_start + t * 6).cast::<[u8; 6]>().write([0; 6]) };
             continue;
         }
         let base_vi = if meshlet_id == prev_meshlet_id {
@@ -457,6 +459,8 @@ pub(super) fn decode_rockstar_meshlet_ib(
         let max_loc = i0_loc.max(i1_loc).max(i2_loc);
         if u64::from(base_vi + max_loc) >= max_vi_u16s {
             bad_tris += 1;
+            // SAFETY: `stage` reserved `out_start + tris * 6` writable bytes.
+            unsafe { dst_base.add(out_start + t * 6).cast::<[u8; 6]>().write([0; 6]) };
             continue;
         }
         // SAFETY: `base_vi + max_loc < max_vi_u16s` verified by `readable_len`.
@@ -475,9 +479,11 @@ pub(super) fn decode_rockstar_meshlet_ib(
             || u32::from(v2) >= vertex_count
         {
             bad_tris += 1;
+            // SAFETY: `stage` reserved `out_start + tris * 6` writable bytes.
+            unsafe { dst_base.add(out_start + t * 6).cast::<[u8; 6]>().write([0; 6]) };
             continue;
         }
-        // SAFETY: `stage` was resized to `out_start + tris * 6` writable bytes.
+        // SAFETY: `stage` reserved `out_start + tris * 6` writable bytes.
         unsafe {
             let out = dst_base.add(out_start + t * 6);
             out.cast::<[u8; 2]>().write(v0.to_le_bytes());
@@ -485,6 +491,8 @@ pub(super) fn decode_rockstar_meshlet_ib(
             out.add(4).cast::<[u8; 2]>().write(v2.to_le_bytes());
         }
     }
+    // SAFETY: every iteration `t in 0..tris` initialized all 6 bytes at `out_start + t * 6`.
+    unsafe { stage.set_len(new_len) };
     if bad_tris > 0 {
         static BAD_MESHLET: AtomicU64 = AtomicU64::new(0);
         if BAD_MESHLET.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -554,7 +562,7 @@ pub(super) fn decode_rockstar_quant24_vb(
     let out_start = stage.len();
     let out_bytes = (vcount as usize).checked_mul(12)?;
     let new_len = out_start.checked_add(out_bytes)?;
-    stage.resize(new_len, 0);
+    stage.reserve(out_bytes);
     let dst_base = stage.as_mut_ptr();
     let stride_usize = actual_stride as usize;
     let src_base = vb_va as *const u8;
@@ -562,7 +570,7 @@ pub(super) fn decode_rockstar_quant24_vb(
     let (b0, b1, b2) = (bias[0], bias[1], bias[2]);
 
     // Hoist swizzle dispatch outside the vertex loop and write directly into
-    // pre-sized output memory so LLVM auto-vectorizes on Zen 5.
+    // reserved output memory with no branch inside the loop so LLVM auto-vectorizes on Zen 5.
     #[inline(always)]
     unsafe fn write_pos(dst: *mut u8, p: [f32; 3]) {
         // SAFETY: caller ensures `dst` points to 12 writable bytes.
@@ -573,7 +581,6 @@ pub(super) fn decode_rockstar_quant24_vb(
         }
     }
 
-    let mut first_pos = [0.0f32; 3];
     match swizzle {
         0 => {
             for i in 0..vcount as usize {
@@ -586,10 +593,7 @@ pub(super) fn decode_rockstar_quant24_vb(
                 let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
                 let q2 = w1 >> 16;
                 let pos = [s2.mul_add(q2 as f32, b2), s1.mul_add(q1 as f32, b1), s0.mul_add(q0 as f32, b0)];
-                if i == 0 {
-                    first_pos = pos;
-                }
-                // SAFETY: `stage` holds `out_start + vcount * 12` writable bytes.
+                // SAFETY: `stage` reserved `out_start + vcount * 12` writable bytes.
                 unsafe { write_pos(dst_base.add(out_start + i * 12), pos) };
             }
         }
@@ -604,10 +608,7 @@ pub(super) fn decode_rockstar_quant24_vb(
                 let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
                 let q2 = w1 >> 16;
                 let pos = [s1.mul_add(q1 as f32, b1), s2.mul_add(q2 as f32, b2), s0.mul_add(q0 as f32, b0)];
-                if i == 0 {
-                    first_pos = pos;
-                }
-                // SAFETY: `stage` holds `out_start + vcount * 12` writable bytes.
+                // SAFETY: `stage` reserved `out_start + vcount * 12` writable bytes.
                 unsafe { write_pos(dst_base.add(out_start + i * 12), pos) };
             }
         }
@@ -622,14 +623,19 @@ pub(super) fn decode_rockstar_quant24_vb(
                 let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
                 let q2 = w1 >> 16;
                 let pos = [s0.mul_add(q0 as f32, b0), s1.mul_add(q1 as f32, b1), s2.mul_add(q2 as f32, b2)];
-                if i == 0 {
-                    first_pos = pos;
-                }
-                // SAFETY: `stage` holds `out_start + vcount * 12` writable bytes.
+                // SAFETY: `stage` reserved `out_start + vcount * 12` writable bytes.
                 unsafe { write_pos(dst_base.add(out_start + i * 12), pos) };
             }
         }
     }
+    // SAFETY: every vertex `0..vcount` wrote 12 bytes to `out_start + i * 12`.
+    unsafe { stage.set_len(new_len) };
+    let first = &stage[out_start..out_start + 12];
+    let first_pos = [
+        f32::from_le_bytes(first[0..4].try_into().unwrap()),
+        f32::from_le_bytes(first[4..8].try_into().unwrap()),
+        f32::from_le_bytes(first[8..12].try_into().unwrap()),
+    ];
     Some((stage_off, bias, scale, swizzle, first_pos))
 }
 

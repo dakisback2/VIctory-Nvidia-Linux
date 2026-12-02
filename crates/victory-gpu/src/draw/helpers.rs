@@ -216,7 +216,7 @@ impl RecordHash {
 }
 
 pub(super) fn readable(list: &HostList, kind: ResourceType, view: &View) {
-    readable_uav(list, kind, view, STORES.get(), IMAGE_STORES.get());
+    let _ = readable_uav(list, kind, view, STORES.get(), IMAGE_STORES.get());
 }
 
 pub(super) fn readable_uav(
@@ -225,8 +225,9 @@ pub(super) fn readable_uav(
     view: &View,
     buf_stores: bool,
     img_stores: bool,
-) {
+) -> Option<u64> {
     const UNORDERED_ACCESS: u32 = 0x8;
+    let mut wrote_buf = None;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
@@ -240,6 +241,7 @@ pub(super) fn readable_uav(
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
                 shadow.gpu_writes(list, address, len);
+                wrote_buf = Some(shadow.id());
             }
         }
     }
@@ -320,6 +322,7 @@ pub(super) fn readable_uav(
         }
         _ => {}
     }
+    wrote_buf
 }
 
 /// The pixel shaders whose draws get their slots listed

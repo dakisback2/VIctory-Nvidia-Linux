@@ -1,16 +1,31 @@
 use super::*;
 
 /// Striped monotonic generation counter bumped whenever a [`HostList`] becomes
-/// UAV-dirty or resets, so [`HostList::filter_unsynced_uav_bufs`] can skip
-/// redundant per-buffer `ALL_SHADING | COPY -> COMPUTE_SHADING` drains on
-/// sources already synchronized since the last shader/copy write without
-/// locking `Deferred` on every `note_uav_dirty()` call.
+/// UAV-dirty or resets, so [`HostList::filter_unsynced_uav_bufs_with_sync`] can
+/// skip redundant per-buffer drains on sources already synchronized since the
+/// last shader/copy write without locking `Deferred` on every dirty mark.
 static LIST_UAV_GEN: [std::sync::atomic::AtomicU64; 1024] =
     [const { std::sync::atomic::AtomicU64::new(1) }; 1024];
+
+/// Striped owner stamp (`&HostList as usize as u64`) paired with
+/// `GFX_CLEAN_BIT` in `Deferred::uav_synced.0`: equals `list_id` only while
+/// `list` is guaranteed to have zero unsynchronized graphics UAV writes (and
+/// zero unsynchronized prior-list UAV writes) since its last global UAV
+/// barrier (`note_uav_clean`). Hash collisions conservatively evict the other
+/// list back to `ALL_SHADING | COPY`, so a graphics barrier is never missed.
+static LIST_GFX_CLEAN_OWNER: [std::sync::atomic::AtomicU64; 1024] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 1024];
+
+const GFX_CLEAN_BIT: u64 = 1u64 << 63;
 
 #[inline]
 fn list_uav_slot(list: &HostList) -> usize {
     ((std::ptr::from_ref(list) as usize) >> 6) & (LIST_UAV_GEN.len() - 1)
+}
+
+#[inline]
+fn list_uav_id(list: &HostList) -> u64 {
+    std::ptr::from_ref(list) as usize as u64
 }
 
 thread_local! {
@@ -19,6 +34,10 @@ thread_local! {
     /// stages via `sync_buffers`, so `defer_gpu_write` does not spuriously mark
     /// the list UAV-dirty.
     static IN_SYNCED_PLACE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True while binding compute-stage UAVs (`HostList::compute_uav_scope`) so
+    /// `defer_gpu_write` marks compute-only UAV dirtiness without escalating
+    /// subsequent indirect clamp barriers to `ALL_SHADING`.
+    static IN_COMPUTE_UAV_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// RAII guard returned by [`HostList::preserve_uav_sync`].
@@ -27,6 +46,14 @@ pub(super) struct PreserveUavSync(bool);
 impl Drop for PreserveUavSync {
     fn drop(&mut self) {
         IN_SYNCED_PLACE_COPY.with(|flag| flag.set(self.0));
+    }
+}
+
+struct ComputeUavScope(bool);
+
+impl Drop for ComputeUavScope {
+    fn drop(&mut self) {
+        IN_COMPUTE_UAV_SCOPE.with(|flag| flag.set(self.0));
     }
 }
 
@@ -187,7 +214,15 @@ impl HostList {
         self.has_dirty_aliases.store(false, Ordering::Relaxed);
         self.plane_clobbered.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
-        LIST_UAV_GEN[list_uav_slot(self)].fetch_add(1, Ordering::AcqRel);
+        let slot = list_uav_slot(self);
+        let id = list_uav_id(self);
+        let _ = LIST_GFX_CLEAN_OWNER[slot].compare_exchange(
+            id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        LIST_UAV_GEN[slot].fetch_add(1, Ordering::AcqRel);
         self.uav_dirty.store(true, Ordering::Release);
         // Every submission of the list has finished: return GPU-idle `COMMON`
         // device-local scratch buffers to `SPARE_LOCAL_UAVS` so idle lists in
@@ -257,8 +292,10 @@ impl HostList {
     /// Whether any deferred steps or texture state transitions have been
     /// recorded into this list since creation or its last [`HostList::reset`].
     pub(crate) fn has_recorded_work(&self) -> bool {
-        !self.deferred().copies.is_empty()
-            || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        let deferred = self.deferred();
+        let has_deferred = !deferred.copies.is_empty() || deferred.budget_zeroed;
+        drop(deferred);
+        has_deferred || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -1155,7 +1192,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && !deferred.budget_zeroed)
             {
                 return false;
             }
@@ -1282,7 +1320,11 @@ impl HostList {
         len: usize,
     ) {
         if !IN_SYNCED_PLACE_COPY.with(std::cell::Cell::get) {
-            self.note_uav_dirty();
+            if IN_COMPUTE_UAV_SCOPE.with(std::cell::Cell::get) {
+                self.note_compute_uav_dirty();
+            } else {
+                self.note_uav_dirty();
+            }
         }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
@@ -1396,10 +1438,72 @@ impl HostList {
         place::enhanced_list7(host()?, &self.list)
     }
 
+    /// Whether per-list indirect budget telemetry (`MESH_GROUPS`, `BUDGET_NOTES`)
+    /// is read back from device-local `card_budget` buffers to CPU-mapped memory
+    /// at every list close. Enabled by default in `diagnostics` and test builds
+    /// (or via `VICTORY_INDIRECT_STATS=1`); when off under Enhanced Barriers,
+    /// release builds skip the per-list `COMPUTE -> COPY` drain, PCIe
+    /// `CopyBufferRegion`, `Step::Host` closure, and CPU-mapped `budget` buffer
+    /// while keeping full GPU budget clamping intact.
+    #[inline]
+    pub(crate) fn indirect_stats() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            if let Some(v) = std::env::var_os("VICTORY_INDIRECT_STATS") {
+                v != "0"
+            } else {
+                cfg!(feature = "diagnostics") || cfg!(test)
+            }
+        })
+    }
+
     /// The host resource and GPU address of the list's indirect-work budget,
     /// zeroed at each submission from the first use after a reset on, together
-    /// with whether an earlier clamp in this recording already initialized it.
-    pub(crate) fn budget_target(&self) -> Option<(ID3D12Resource, u64, bool)> {
+    /// with `(already_used, needs_copy_barrier)`:
+    /// - `already_used`: whether an earlier clamp in this recording already initialized it.
+    /// - `needs_copy_barrier`: whether `zero_card_budget` just emitted
+    ///   `WriteBufferImmediate` under Enhanced Barriers and deferred the
+    ///   `COPY/COPY_DEST -> COMPUTE_SHADING/UNORDERED_ACCESS` barrier so the
+    ///   caller can fuse it into its first clamp's pre-barrier group.
+    pub(crate) fn budget_target(&self) -> Option<(ID3D12Resource, u64, bool, bool)> {
+        self.budget_target_with_stats(Self::indirect_stats())
+    }
+
+    pub(crate) fn budget_target_with_stats(
+        &self,
+        stats: bool,
+    ) -> Option<(ID3D12Resource, u64, bool, bool)> {
+        let enhanced = self.enhanced_list7().is_some();
+        if enhanced && !stats && card_budget() {
+            let mut deferred = self.deferred();
+            let already_used = deferred.budget_zeroed;
+            let card = if let Some((b, _)) = &deferred.card_budget_buf {
+                Some(b.clone())
+            } else if let Some(b) = self.card_budget.get().and_then(Option::as_ref) {
+                Some(b.clone())
+            } else if !already_used {
+                let made = self.take_card_budget();
+                let out = made.as_ref().map(|(b, _)| b.clone());
+                deferred.card_budget_buf = made;
+                out
+            } else {
+                None
+            };
+            if let Some(card) = card {
+                let needs_copy_barrier = if !already_used {
+                    deferred.budget_zeroed = true;
+                    drop(deferred);
+                    self.zero_card_budget(&card, false)
+                } else {
+                    drop(deferred);
+                    false
+                };
+                // SAFETY: a live buffer owned by `self` (or this recording's `Deferred`).
+                let gpu = unsafe { card.GetGPUVirtualAddress() };
+                return Some((card, gpu, already_used, needs_copy_barrier));
+            }
+            drop(deferred);
+        }
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -1421,6 +1525,7 @@ impl HostList {
         } else {
             None
         };
+        let mut needs_copy_barrier = false;
         if !already_used {
             deferred.budget_zeroed = true;
             let at = *data;
@@ -1445,7 +1550,7 @@ impl HostList {
             deferred.copies.push(Step::Host(notes, (0, 0)));
             drop(deferred);
             if let Some(card) = &card {
-                self.zero_card_budget(card);
+                needs_copy_barrier = self.zero_card_budget(card, true);
             }
         } else {
             drop(deferred);
@@ -1453,7 +1558,7 @@ impl HostList {
         let target = card.unwrap_or_else(|| buffer.clone());
         // SAFETY: a live buffer owned by `self` (or this recording's `Deferred`).
         let gpu = unsafe { target.GetGPUVirtualAddress() };
-        Some((target, gpu, already_used))
+        Some((target, gpu, already_used, needs_copy_barrier))
     }
 
     /// Takes a pooled device-local buffer for the list's indirect-work budget
@@ -1470,11 +1575,13 @@ impl HostList {
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
-    /// copy of the budget: written as a copy, then synchronized for compute
-    /// unordered access until the list closes ([`HostList::card_budget_out`]).
-    pub(super) fn zero_card_budget(&self, card: &ID3D12Resource) {
+    /// copy of the budget via `WriteBufferImmediate`. Under Enhanced Barriers,
+    /// returns `true` so the caller fuses `COPY -> COMPUTE_SHADING` into its
+    /// first clamp's pre-barrier group; on legacy barriers, emits
+    /// `COPY_DEST -> UNORDERED_ACCESS` immediately and returns `false`.
+    pub(super) fn zero_card_budget(&self, card: &ID3D12Resource, zero_stats: bool) -> bool {
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
+            return false;
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
@@ -1482,48 +1589,68 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
-        if let Some(list7) = self.enhanced_list7() {
+        let count = if zero_stats { zeros.len() as u32 } else { 1 };
+        if self.enhanced_list7().is_some() {
             // SAFETY: an open list; `card` stays in `COMMON` under Enhanced
-            // Barriers, written via `WriteBufferImmediate` (`COPY`/`COPY_DEST`)
-            // and synchronized for compute UAV access.
+            // Barriers, written via `WriteBufferImmediate` (`COPY`/`COPY_DEST`).
+            // The caller fuses `COPY -> COMPUTE_SHADING` into its pre-barrier.
             unsafe {
-                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-                let barrier = D3D12_BUFFER_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    pResource: std::mem::transmute_copy(card),
-                    Offset: 0,
-                    Size: u64::MAX,
-                };
-                list7.Barrier(&[D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pBufferBarriers: &barrier,
-                    },
-                }]);
+                list2.WriteBufferImmediate(count, zeros.as_ptr(), None);
             }
-            return;
+            return true;
         }
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording (implicitly promoted to
         // `COPY_DEST` by `WriteBufferImmediate` in D3D12).
         unsafe {
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            list2.WriteBufferImmediate(count, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
         }
+        false
+    }
+
+    /// Emits the standalone `COPY/COPY_DEST -> COMPUTE_SHADING/UNORDERED_ACCESS`
+    /// Enhanced Barrier for a freshly zeroed `card` budget buffer if a clamp
+    /// caller returned early before fusing it into its pre-barrier group.
+    pub(crate) fn finish_card_budget_barrier(&self, card: &ID3D12Resource) {
+        let Some(list7) = self.enhanced_list7() else {
+            return;
+        };
+        // SAFETY: an open list; `card` stays in `COMMON` under Enhanced Barriers.
+        unsafe {
+            let barrier = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                pResource: std::mem::transmute_copy(card),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &barrier,
+                },
+            }]);
+        }
     }
 
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
+    /// Under Enhanced Barriers without [`Self::indirect_stats`], `card` stays
+    /// in `COMMON` and needs no trailing `COMPUTE -> COPY` drain or PCIe copy.
     pub(super) fn card_budget_out(&self) {
+        let enhanced = self.enhanced_list7();
+        if enhanced.is_some() && !Self::indirect_stats() {
+            return;
+        }
         let card = {
             let deferred = self.deferred();
             if !deferred.budget_zeroed {
@@ -1538,7 +1665,7 @@ impl HostList {
         let (Some(card), Some(Some((mapped, _)))) = (card, self.budget.get()) else {
             return;
         };
-        if let Some(list7) = self.enhanced_list7() {
+        if let Some(list7) = enhanced {
             // SAFETY: an open list; both buffers are the list's own and stay in
             // `COMMON` under Enhanced Barriers.
             unsafe {
@@ -1616,17 +1743,52 @@ impl HostList {
         PreserveUavSync(prev)
     }
 
-    /// Records that a draw, dispatch, copy, or build may have written UAV/buffer
-    /// memory since the last global UAV barrier on this list.
-    pub(crate) fn note_uav_dirty(&self) {
+    /// Marks the current thread as binding compute-stage UAVs so any
+    /// [`HostList::defer_gpu_write`] inside the guard marks compute-only UAV
+    /// dirtiness instead of escalating subsequent clamp barriers to `ALL_SHADING`.
+    #[allow(dead_code)]
+    pub(crate) fn compute_uav_scope(&self) -> impl Drop + use<> {
+        let prev = IN_COMPUTE_UAV_SCOPE.with(|flag| flag.replace(true));
+        ComputeUavScope(prev)
+    }
+
+    /// Records that a compute dispatch may have written UAV/buffer memory since
+    /// the last global UAV barrier on this list, without escalating
+    /// graphics-stage barrier scope when no graphics UAV write occurred.
+    #[allow(dead_code)]
+    pub(crate) fn note_compute_uav_dirty(&self) {
         LIST_UAV_GEN[list_uav_slot(self)].fetch_add(1, Ordering::AcqRel);
         self.uav_dirty.store(true, Ordering::Release);
     }
 
-    /// Records that a global UAV barrier has just synchronized prior shader
-    /// writes on this list.
+    /// Records that a graphics draw, copy, build, or unknown stage may have
+    /// written UAV/buffer memory since the last global UAV barrier on this list.
+    pub(crate) fn note_uav_dirty(&self) {
+        let slot = list_uav_slot(self);
+        let id = list_uav_id(self);
+        let _ = LIST_GFX_CLEAN_OWNER[slot].compare_exchange(
+            id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        LIST_UAV_GEN[slot].fetch_add(1, Ordering::AcqRel);
+        self.uav_dirty.store(true, Ordering::Release);
+    }
+
+    /// Records that a global UAV barrier has just synchronized all prior
+    /// graphics and compute shader writes on this list.
     pub(crate) fn note_uav_clean(&self) {
+        let slot = list_uav_slot(self);
+        let id = list_uav_id(self);
+        let uav_gen = LIST_UAV_GEN[slot].load(Ordering::Acquire) & !GFX_CLEAN_BIT;
         self.uav_dirty.store(false, Ordering::Release);
+        {
+            let mut deferred = self.deferred();
+            deferred.uav_synced.0 = uav_gen | GFX_CLEAN_BIT;
+            deferred.uav_synced.1.clear();
+        }
+        LIST_GFX_CLEAN_OWNER[slot].store(id, Ordering::Release);
     }
 
     /// Returns whether shader or GPU writes may be unsynchronized since the
@@ -1643,20 +1805,29 @@ impl HostList {
 
     /// Filters `bufs` to the distinct buffers not yet synchronized for indirect
     /// clamp compute reads at this list's current UAV-dirty generation, marking
-    /// newly synced buffers in `Deferred::uav_synced`. Returns `0` immediately
-    /// when `!self.is_uav_dirty()`.
-    pub(crate) fn filter_unsynced_uav_bufs<'a>(
+    /// newly synced buffers in `Deferred::uav_synced`. Returns `(0, _)`
+    /// immediately when `!self.is_uav_dirty()`, and otherwise also returns the
+    /// minimal sound `SyncBefore` stage mask (`COMPUTE_SHADING | COPY` when
+    /// only compute dispatches have written UAVs since the last global UAV
+    /// barrier, else `ALL_SHADING | COPY`).
+    pub(crate) fn filter_unsynced_uav_bufs_with_sync<'a>(
         &self,
         bufs: &[&'a ID3D12Resource],
         out: &mut [&'a ID3D12Resource],
-    ) -> usize {
+    ) -> (usize, D3D12_BARRIER_SYNC) {
+        let fallback_sync = D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY;
         if bufs.is_empty() || !self.is_uav_dirty() {
-            return 0;
+            return (0, fallback_sync);
         }
-        let uav_gen = LIST_UAV_GEN[list_uav_slot(self)].load(Ordering::Acquire);
+        let slot = list_uav_slot(self);
+        let id = list_uav_id(self);
+        let uav_gen = LIST_UAV_GEN[slot].load(Ordering::Acquire) & !GFX_CLEAN_BIT;
         let mut deferred = self.deferred();
-        if deferred.uav_synced.0 != uav_gen {
-            deferred.uav_synced.0 = uav_gen;
+        let gfx_clean = (deferred.uav_synced.0 & GFX_CLEAN_BIT) != 0
+            && LIST_GFX_CLEAN_OWNER[slot].load(Ordering::Acquire) == id;
+        let expected_tag = if gfx_clean { uav_gen | GFX_CLEAN_BIT } else { uav_gen };
+        if deferred.uav_synced.0 != expected_tag {
+            deferred.uav_synced.0 = expected_tag;
             deferred.uav_synced.1.clear();
         }
         let mut n = 0usize;
@@ -1671,7 +1842,22 @@ impl HostList {
                 n += 1;
             }
         }
-        n
+        let sync_before = if gfx_clean {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY
+        } else {
+            fallback_sync
+        };
+        (n, sync_before)
+    }
+
+    /// Convenience wrapper over [`Self::filter_unsynced_uav_bufs_with_sync`].
+    #[cfg(test)]
+    pub(crate) fn filter_unsynced_uav_bufs<'a>(
+        &self,
+        bufs: &[&'a ID3D12Resource],
+        out: &mut [&'a ID3D12Resource],
+    ) -> usize {
+        self.filter_unsynced_uav_bufs_with_sync(bufs, out).0
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
@@ -1783,6 +1969,19 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    /// Keeps every resource in `resources` alive until the list is reset,
+    /// acquiring `self.deferred()` once and avoiding COM `QueryInterface`.
+    pub(crate) fn keep_resources(&self, resources: &[&ID3D12Resource]) {
+        if resources.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred.kept.reserve(resources.len());
+        for &resource in resources {
+            deferred.kept.push(resource.clone().into());
         }
     }
 

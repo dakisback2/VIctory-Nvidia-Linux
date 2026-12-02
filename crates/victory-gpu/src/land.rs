@@ -254,6 +254,7 @@ impl Pool {
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
+                crate::texture::ahead::pin_off_title_ccd();
                 pool.help()
             });
         }
@@ -837,7 +838,14 @@ unsafe fn piece_at(
     // a change is under way, what the record of the views says now does
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside_view = if reading.is_some() || beside && anytime() { crate::views::beside(title, end) } else { None };
+    // Defense-in-depth for Stage C (`VICTORY_LAZY_LAND=1`): `views::beside`
+    // maps the alias whole-section view which bypasses `PAGE_NOACCESS`, so
+    // refuse it if any armed demand block overlaps `[title, title + end)`.
+    let beside_view = if (reading.is_some() || beside && anytime()) && !crate::watch::has_demand_in(title, end) {
+        crate::views::beside(title, end)
+    } else {
+        None
+    };
     let beside = beside_view.as_ref().map(|&(addr, _)| addr);
     notes.stats.pieces += 1;
     if beside.is_some() {

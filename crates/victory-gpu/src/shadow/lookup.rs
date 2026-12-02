@@ -577,6 +577,8 @@ pub(super) fn loose_inner(address: u64, end: u64, unsized_ask: bool, any: bool, 
     let host = host()?;
     let (buffer, data) = if on_card.is_some() {
         host.shared_buffer_local(len)?
+    } else if let Some(reused) = take_loose_spare(len) {
+        reused
     } else {
         host.shared_buffer(len)?
     };
@@ -645,6 +647,97 @@ pub(super) struct ExactSpare {
 unsafe impl Send for ExactSpare {}
 
 pub(super) static EXACT_SPARE: Mutex<(Vec<ExactSpare>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// Reusable pool of already-mapped L0 `shared_buffer`s retired from idle
+/// non-carded `LOOSE` windows (`<= 4 MiB`, capped at 64 MiB; trimmed to 0 under
+/// host memory pressure). Eliminates `CreateCommittedResource` + `resident()` +
+/// `host::mapped()` Copy-queue stalls when 4 MiB loose windows churn past the
+/// 1024 MiB VRAM window cap (`made_sh`).
+const LOOSE_POOL_MAX: u64 = WINDOW;
+const LOOSE_POOL_BYTES_MAX: u64 = 64 << 20;
+static LOOSE_SPARE: Mutex<(Vec<ExactSpare>, u64)> = Mutex::new((Vec::new(), 0));
+
+fn take_loose_spare(len: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    take_loose_spare_at(len, crate::host::submissions().1)
+}
+
+fn take_loose_spare_at(len: u64, finished: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if len == 0 || len > LOOSE_POOL_MAX {
+        return None;
+    }
+    let entry = {
+        let mut guard = LOOSE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard
+            .0
+            .iter()
+            .rposition(|e| e.alloc == len && e.ready_after <= finished)?;
+        let entry = guard.0.swap_remove(pos);
+        guard.1 = guard.1.saturating_sub(entry.alloc);
+        entry
+    };
+    let ptr = entry.data as *mut u8;
+    // Match fresh D3D12 zero-initialized buffer semantics outside the pool lock.
+    // SAFETY: `entry` is rested past `finished`, uniquely owned, and persistently mapped for `len` bytes.
+    unsafe { std::ptr::write_bytes(ptr, 0, len as usize) };
+    Some((entry.buffer, ptr))
+}
+
+pub(super) fn recycle_loose_windows(evicted: Vec<Arc<Shadow>>) {
+    if evicted.is_empty() {
+        return;
+    }
+    if crate::residency::pressured() {
+        for shadow in evicted {
+            crate::host::retire(shadow);
+        }
+        return;
+    }
+    let ready_after = crate::host::submissions()
+        .0
+        .saturating_add(crate::queue::queued())
+        .saturating_add(crate::host::bury_lag());
+    let mut to_keep = Vec::new();
+    let mut to_retire = Vec::new();
+    for shadow in evicted {
+        if shadow.mapped || shadow.card.is_some() || shadow.len == 0 || shadow.len > LOOSE_POOL_MAX {
+            to_retire.push(shadow);
+            continue;
+        }
+        match Arc::try_unwrap(shadow) {
+            Ok(owned) => {
+                let alloc = owned.len;
+                let buffer = owned.buffer.clone();
+                let data = owned.data as usize;
+                drop(owned);
+                to_keep.push(ExactSpare {
+                    ready_after,
+                    alloc,
+                    buffer,
+                    data,
+                });
+            }
+            Err(shadow) => to_retire.push(shadow),
+        }
+    }
+    if !to_keep.is_empty() {
+        let mut overflow = Vec::new();
+        {
+            let mut guard = LOOSE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in to_keep {
+                if guard.1 + entry.alloc <= LOOSE_POOL_BYTES_MAX {
+                    guard.1 += entry.alloc;
+                    guard.0.push(entry);
+                } else {
+                    overflow.push(entry.buffer);
+                }
+            }
+        }
+        crate::host::retire_resources(overflow);
+    }
+    for shadow in to_retire {
+        crate::host::retire(shadow);
+    }
+}
 
 fn exact_bucket(len: u64) -> Option<u64> {
     if len == 0 || len > EXACT_POOL_MAX {
@@ -751,6 +844,14 @@ pub(super) fn sweep_exact(pressured: bool) {
         };
         if !dropped.is_empty() {
             crate::host::retire(dropped);
+        }
+        let dropped_loose: Vec<ExactSpare> = {
+            let mut guard = LOOSE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1 = 0;
+            std::mem::take(&mut guard.0)
+        };
+        if !dropped_loose.is_empty() {
+            crate::host::retire(dropped_loose);
         }
     } else {
         recycle_exact_shadows(evicted);
@@ -909,4 +1010,57 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies `LOOSE_SPARE` GPU-rest safety gate, zero-fill reuse semantics,
+    /// zero new `host::mapped()` Copy-queue stalls on reuse, and pressure trim.
+    #[test]
+    fn loose_spare_recycles_zeroed_l0_window_without_mapped_stall() {
+        let Some(host) = host() else { return };
+        // Use a distinctive non-standard 192 KiB size so concurrent tests never collide.
+        let len = 192u64 << 10;
+        let Some((buffer, data)) = host.shared_buffer(len) else { return };
+        // SAFETY: live resource & persistent mapping of `len` bytes.
+        let orig_gpu = unsafe {
+            std::ptr::write_bytes(data, 0xAB, len as usize);
+            buffer.GetGPUVirtualAddress()
+        };
+        let shadow = Arc::new(Shadow::new(buffer, data, orig_gpu, 0x7000_0000, len));
+        let ready_after = crate::host::submissions()
+            .0
+            .saturating_add(crate::queue::queued())
+            .saturating_add(crate::host::bury_lag());
+        recycle_loose_windows(vec![shadow]);
+
+        // Must NOT hand back before `ready_after` completes.
+        assert!(
+            take_loose_spare_at(len, ready_after.saturating_sub(1)).is_none(),
+            "LOOSE_SPARE must respect GPU bury_lag rest gate"
+        );
+        // Once rested, must hand back the exact recycled buffer with all bytes zeroed.
+        let (reused, reused_ptr) = take_loose_spare_at(len, ready_after.saturating_add(16))
+            .expect("rested loose window must be recycled from LOOSE_SPARE");
+        // SAFETY: live recycled resource & persistent mapping of `len` bytes.
+        let (reused_gpu, all_zero) = unsafe {
+            let slice = std::slice::from_raw_parts(reused_ptr, len as usize);
+            (reused.GetGPUVirtualAddress(), slice.iter().all(|&b| b == 0))
+        };
+        assert_eq!(reused_gpu, orig_gpu, "reuse must return the same host GPU buffer without realloc");
+        assert!(all_zero, "recycled loose window must be zero-filled to match fresh D3D12 buffers");
+
+        // Recycle again and verify pressured `sweep_exact(true)` drains `LOOSE_SPARE`.
+        let shadow2 = Arc::new(Shadow::new(reused, reused_ptr, reused_gpu, 0x7000_0000, len));
+        recycle_loose_windows(vec![shadow2]);
+        sweep_exact(true);
+        assert!(
+            take_loose_spare_at(len, u64::MAX).is_none(),
+            "pressured sweep must drain LOOSE_SPARE"
+        );
+        // SAFETY: plain device-removed query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
 }

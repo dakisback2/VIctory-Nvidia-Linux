@@ -561,10 +561,16 @@ impl Canvas {
         self.draw_text(12, 239, &row_p2_l, COL_YELLOW, 1, true);
         self.draw_text_right(PANEL_W - 12, 239, &row_p2_r, TXT_SECONDARY, 1, true);
 
+        let back_label = if snap.memory.relay_active {
+            "RelayBack"
+        } else {
+            "CopyBack"
+        };
         let row_p3 = format!(
-            "Copy:{}ms  TexRef:{}ms  CopyBack:{}ms",
+            "Copy:{}ms  TexRef:{}ms  {}:{}ms",
             fmt_ms_compact(snap.title_copy_ms),
             fmt_ms_compact(snap.texture_refresh_ms),
+            back_label,
             fmt_ms_compact(snap.copy_back_ms)
         );
         self.draw_text(12, 254, &row_p3, COL_ORANGE, 1, true);
@@ -796,10 +802,10 @@ impl Canvas {
             TXT_MUTED
         };
         let map_l = format!(
-            "MapWait:{}ms/f ({}/s) Tot {}ms Max {}ms",
+            "MapWait:{}ms/f ({}/s) Tot {} Max {}ms",
             fmt_ms_compact(snap.mapped_wait_ms),
             fmt_count(snap.mapped_stalls_per_s),
-            fmt_count(m.mapped_wait_total_ms),
+            fmt_duration_ms(m.mapped_wait_total_ms),
             fmt_ms_compact(m.mapped_wait_max_ms)
         );
         let map_r = format!("#{}", fmt_count(m.mapped_wait_total_count as f64));
@@ -828,7 +834,7 @@ impl Canvas {
             fmt_ms_compact(sweep_avg_ms),
             fmt_ms_compact(m.sweep_max_ms)
         );
-        let sweep_r = format!("Tot {}ms", fmt_count(m.sweep_total_ms));
+        let sweep_r = format!("Tot {}", fmt_duration_ms(m.sweep_total_ms));
         self.draw_text(12, 476, &sweep_l, sweep_col, 1, true);
         self.draw_text_right(PANEL_W - 12, 476, &sweep_r, sweep_col, 1, true);
 
@@ -1773,6 +1779,21 @@ fn fmt_us_short(us: f64) -> String {
     }
 }
 
+/// Formats cumulative durations (in milliseconds) cleanly with human units
+/// (`208ms`, `1.1s`, `60s`, `1.0h`) instead of `"1.1kms"`.
+fn fmt_duration_ms(ms: f64) -> String {
+    let ms = if ms.is_finite() && ms > 0.0 { ms } else { 0.0 };
+    if ms >= 3_599_500.0 {
+        format!("{:.1}h", (ms / 3_600_000.0).min(99.9))
+    } else if ms >= 59_950.0 {
+        format!("{:.0}s", ms / 1000.0)
+    } else if ms >= 999.5 {
+        format!("{:.1}s", ms / 1000.0)
+    } else {
+        format!("{:.0}ms", ms)
+    }
+}
+
 fn truncate_ascii(s: &str, max_chars: usize) -> &str {
     match s.char_indices().nth(max_chars) {
         Some((idx, _)) => &s[..idx],
@@ -1975,6 +1996,7 @@ mod tests {
                 hwrt_active: true,
                 bvh_sw: false,
                 ambient_active: false,
+                relay_active: true,
                 pipelines_total_made: 99_999_999,
                 mapped_wait_total_count: 99_999_999,
                 mapped_wait_total_ms: 99_999_999.0,
@@ -2848,5 +2870,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn relay_back_label_stacked_bar_share_and_human_duration_formatting() {
+        assert_eq!(fmt_duration_ms(0.0), "0ms");
+        assert_eq!(fmt_duration_ms(-5.0), "0ms");
+        assert_eq!(fmt_duration_ms(f64::NAN), "0ms");
+        assert_eq!(fmt_duration_ms(208.0), "208ms");
+        assert_eq!(fmt_duration_ms(999.4), "999ms");
+        assert_eq!(fmt_duration_ms(999.5), "1.0s");
+        assert_eq!(fmt_duration_ms(1100.0), "1.1s");
+        assert_eq!(fmt_duration_ms(59_949.0), "59.9s");
+        assert_eq!(fmt_duration_ms(59_950.0), "60s");
+        assert_eq!(fmt_duration_ms(3_599_499.0), "3599s");
+        assert_eq!(fmt_duration_ms(3_599_500.0), "1.0h");
+        assert_eq!(fmt_duration_ms(1e9), "99.9h");
+
+        let mut tracker = MetricsTracker::new();
+        for _ in 0..23 {
+            tracker.push(FrameSample {
+                frame_ms: 44.70,
+                submit_busy_ms: 29.11,
+                gpu_idle_ms: 8.58,
+                gpu_idle_behind_us_ms: 5.17,
+                title_copy_ms: 11.38,
+                texture_refresh_ms: 0.15,
+                copy_back_ms: 14.96,
+                mapped_wait_ms: 0.28,
+                ..Default::default()
+            });
+        }
+        let relay_mem = MemorySnapshot {
+            hwrt_active: true,
+            relay_active: true,
+            mapped_wait_total_count: 3800,
+            mapped_wait_total_ms: 1100.0,
+            mapped_wait_max_ms: 24.2,
+            sweep_total_count: 93,
+            sweep_total_ms: 208.0,
+            sweep_max_ms: 12.9,
+            ..Default::default()
+        };
+        let snap = tracker.snapshot((3840, 2160), relay_mem, SystemTelemetry::default());
+        let mut canvas = Canvas::new();
+        canvas.render(&snap, OverlayMode::Full);
+        assert_no_clip_or_overlap(&canvas, "wave4-relay-full");
+
+        let texts: Vec<&str> = canvas.placed_texts.iter().map(|t| t.4.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("RelayBack:15.0ms")),
+            "expected RelayBack label when relay_active=true in {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("CopyBack:")),
+            "CopyBack label must not appear when relay_active=true in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Tot 1.1s")),
+            "expected human Tot 1.1s (not 1.1kms) in {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("kms")),
+            "must never render 'kms' unit in {texts:?}"
+        );
+        assert!(
+            texts.contains(&"Tot 208ms"),
+            "expected Tot 208ms on Sweep row in {texts:?}"
+        );
+
+        // Verify the stacked breakdown bar (y = 214, x = 13..491) splits Idle(Us)
+        // cleanly into BOTH orange (sync_stall ~41%) and yellow (sub_other_stall ~59%)
+        // rather than painting ~92% orange from double-counted Copy + RelayBack.
+        let mut orange_px = 0u32;
+        let mut yellow_px = 0u32;
+        let row = (214 * MAX_TEX_W) as usize;
+        let bytes = canvas.bytes();
+        for x in 13..PANEL_W - 13 {
+            let off = (row + x as usize) * 4;
+            let px = [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]];
+            if px == COL_ORANGE.premul() {
+                orange_px += 1;
+            } else if px == COL_YELLOW.premul() {
+                yellow_px += 1;
+            }
+        }
+        assert!(
+            orange_px >= 15 && yellow_px >= 25 && yellow_px > orange_px,
+            "expected ~41% orange / ~59% yellow split of Idle(Us), got orange={orange_px} yellow={yellow_px}"
+        );
+
+        // Synchronous mode (`relay_active = false`) retains `CopyBack:`.
+        let sync_mem = MemorySnapshot {
+            relay_active: false,
+            ..relay_mem
+        };
+        let sync_snap = tracker.snapshot((3840, 2160), sync_mem, SystemTelemetry::default());
+        canvas.render(&sync_snap, OverlayMode::Full);
+        assert_no_clip_or_overlap(&canvas, "wave4-sync-full");
+        let sync_texts: Vec<&str> = canvas.placed_texts.iter().map(|t| t.4.as_str()).collect();
+        assert!(
+            sync_texts.iter().any(|t| t.contains("CopyBack:15.0ms")),
+            "expected CopyBack label when relay_active=false in {sync_texts:?}"
+        );
     }
 }

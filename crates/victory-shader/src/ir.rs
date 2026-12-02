@@ -172,6 +172,8 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     let next_offsets: Vec<Option<usize>> = (0..list.len())
         .map(|i| list.get(i + 1).map(|n| n.offset))
         .collect();
+    let mut scratch_r = Vec::new();
+    let mut scratch_w = Vec::new();
     for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
         let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
@@ -210,19 +212,26 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        if effects_into(
+            &machine,
+            &fields,
+            name,
+            lanes,
+            vgprs,
+            &mut scratch_r,
+            &mut scratch_w,
+        )? {
             // Lanes disabled in EXEC keep the old value.
-            for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
-                if !reads.contains(w) {
-                    reads.push(*w);
+            for w in scratch_w.iter().filter(|w| matches!(w, Reg::V(_))) {
+                if !scratch_r.contains(w) {
+                    scratch_r.push(*w);
                 }
             }
-            let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
             blocks[b].insts.push(Inst {
                 machine,
                 fields,
-                reads: unset(reads),
-                writes: unset(writes),
+                reads: scratch_r.iter().map(|&r| (r, NONE)).collect(),
+                writes: scratch_w.iter().map(|&r| (r, NONE)).collect(),
             });
         }
     }
@@ -294,6 +303,12 @@ fn unspill(
             _ => None,
         }
     }
+    if !list
+        .iter()
+        .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return Vec::new();
+    }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
     let mut stores = [false; 256];
@@ -302,22 +317,32 @@ fn unspill(
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let mut scratch_r = Vec::new();
+    let mut scratch_w = Vec::new();
     for inst in list.iter() {
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
-        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+        let Ok(kept) = effects_into(
+            inst,
+            &fields,
+            name,
+            lanes,
+            vgprs,
+            &mut scratch_r,
+            &mut scratch_w,
+        ) else {
             return Vec::new();
         };
         let mut codes = Vec::new();
         let mut from = Vec::new();
-        if let Some((reads, writes)) = effects {
-            for &reg in &writes {
+        if kept {
+            for &reg in &scratch_w {
                 if let Reg::S(c) = reg {
                     codes.push(c);
                 }
             }
-            for &reg in &reads {
+            for &reg in &scratch_r {
                 if let Reg::S(c) = reg {
                     from.push(c);
                 }
@@ -327,8 +352,8 @@ fn unspill(
             // lanes it parks scalars in, so it does not make those VGPRs
             // ordinary ones. (Relative writes still do.)
             let relative = name == "v_movrels_b32";
-            let n_reads = reads.len();
-            for (k, reg) in reads.into_iter().chain(writes).enumerate() {
+            let n_reads = scratch_r.len();
+            for (k, &reg) in scratch_r.iter().chain(&scratch_w).enumerate() {
                 if relative && k < n_reads && matches!(reg, Reg::V(_)) {
                     continue;
                 }
@@ -1435,36 +1460,48 @@ const DROPPED: &[&str] = &[
 ];
 
 /// Registers read, registers written.
-type Effects = (Vec<Reg>, Vec<Reg>);
-
 /// The registers `inst` of `p` reads as operands: its reads without the old
 /// value of a VGPR it only writes.
 pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     let lanes = 1 + u8::from(p.wave64);
-    effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
-        .ok()
-        .flatten()
-        .map_or_else(Vec::new, |e| e.0)
+    let mut r = Vec::new();
+    let mut w = Vec::new();
+    match effects_into(
+        &inst.machine,
+        &inst.fields,
+        inst.name(),
+        lanes,
+        p.vgprs,
+        &mut r,
+        &mut w,
+    ) {
+        Ok(true) => r,
+        _ => Vec::new(),
+    }
 }
 
-/// Registers an instruction reads and writes, one per dword, or `None` if
-/// the IR drops it.
-fn effects(
+/// Registers an instruction reads and writes, one per dword, appended into
+/// caller-owned scratch buffers `r` and `w` (cleared first). Returns `false`
+/// if the IR drops the instruction.
+fn effects_into(
     inst: &Instruction,
     fields: &Fields,
     name: &'static str,
     lanes: u8,
     vgprs: u16,
-) -> Result<Option<Effects>, ShaderError> {
+    r: &mut Vec<Reg>,
+    w: &mut Vec<Reg>,
+) -> Result<bool, ShaderError> {
+    r.clear();
+    w.clear();
     if DROPPED.contains(&name) {
-        return Ok(None);
+        return Ok(false);
     }
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,
         what: name,
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
-    let (mut r, mut w) = (Vec::new(), Vec::new());
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
         add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
@@ -1484,16 +1521,16 @@ fn effects(
                 return Err(unsupported());
             }
             for s in src {
-                regs(s, &mut r)?;
+                regs(s, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
                 // These change (or may keep) the destination's old value.
                 if name.starts_with("s_bitset")
                     || name.starts_with("s_cmov")
                     || matches!(name, "s_addk_i32" | "s_mulk_i32")
                 {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                 }
             }
             if matches!(name, "s_addc_u32" | "s_subb_u32" | "s_cmovk_i32")
@@ -1534,19 +1571,19 @@ fn effects(
             ..
         } => match name {
             "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
-                regs(data.as_ref().ok_or_else(unsupported)?, &mut w)?;
+                regs(data.as_ref().ok_or_else(unsupported)?, w)?;
             }
             "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
             _ if name.contains("_load_") || name.contains("_store_") => {
-                regs(base, &mut r)?;
-                regs(soffset, &mut r)?;
+                regs(base, r)?;
+                regs(soffset, r)?;
                 let data = data.as_ref().ok_or_else(unsupported)?;
                 regs(
                     data,
                     if name.contains("_load_") {
-                        &mut w
+                        w
                     } else {
-                        &mut r
+                        r
                     },
                 )?;
             }
@@ -1572,9 +1609,9 @@ fn effects(
             };
             for (i, s) in v.src.iter().enumerate() {
                 if i == 0 && src_indexed {
-                    indexed(s, &mut r)?;
+                    indexed(s, r)?;
                 } else {
-                    regs(s, &mut r)?;
+                    regs(s, r)?;
                 }
             }
             // GFX10 compares into EXEC write nothing else.
@@ -1582,25 +1619,25 @@ fn effects(
                 w.extend(mask(EXEC));
             } else if let Some(d) = &v.dst {
                 if dst_indexed {
-                    indexed(d, &mut w)?;
+                    indexed(d, w)?;
                 } else {
-                    regs(d, &mut w)?;
+                    regs(d, w)?;
                 }
             }
             if let Some(c) = &v.carry {
-                regs(c, &mut w)?;
+                regs(c, w)?;
             }
             match name {
                 "v_swap_b32" => {
-                    regs(&v.src[0], &mut w)?;
+                    regs(&v.src[0], w)?;
                     if let Some(d) = &v.dst {
-                        regs(d, &mut r)?;
+                        regs(d, r)?;
                     }
                 }
                 "v_swaprel_b32" => {
-                    indexed(&v.src[0], &mut w)?;
+                    indexed(&v.src[0], w)?;
                     if let Some(d) = &v.dst {
-                        indexed(d, &mut r)?;
+                        indexed(d, r)?;
                     }
                 }
                 "v_div_fmas_f32" | "v_div_fmas_f64" => r.extend(mask(VCC)),
@@ -1611,9 +1648,9 @@ fn effects(
             }
         }
         Fields::Vintrp { dst, src, .. } => {
-            regs(src, &mut r)?;
+            regs(src, r)?;
             r.push(Reg::S(M0));
-            regs(dst, &mut w)?;
+            regs(dst, w)?;
         }
         Fields::Ds {
             dst,
@@ -1623,10 +1660,10 @@ fn effects(
             ..
         } => {
             for o in addr.iter().chain(data) {
-                regs(o, &mut r)?;
+                regs(o, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
             }
             if *gds
                 || name.starts_with("ds_gws")
@@ -1648,24 +1685,24 @@ fn effects(
             ..
         } => {
             if *offen || *idxen {
-                regs(addr, &mut r)?;
+                regs(addr, r)?;
             }
-            regs(rsrc, &mut r)?;
-            regs(soffset, &mut r)?;
+            regs(rsrc, r)?;
+            regs(soffset, r)?;
             if *lds {
                 r.push(Reg::S(M0));
             }
             if let Some(d) = data {
                 if name.contains("_load_") {
                     if !lds {
-                        regs(d, &mut w)?;
+                        regs(d, w)?;
                     }
                 } else if name.contains("_store_") {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                 } else if name.contains("_atomic_") {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                     if cache.glc {
-                        regs(&atomic_result(d, name), &mut w)?;
+                        regs(&atomic_result(d, name), w)?;
                     }
                 } else {
                     return Err(unsupported());
@@ -1681,17 +1718,17 @@ fn effects(
             ..
         } => {
             for a in addr.iter().chain([rsrc]).chain(sampler) {
-                regs(a, &mut r)?;
+                regs(a, r)?;
             }
             if name.contains("_store") {
-                regs(data, &mut r)?;
+                regs(data, r)?;
             } else if name.contains("_atomic_") {
-                regs(data, &mut r)?;
+                regs(data, r)?;
                 if cache.glc {
-                    regs(&atomic_result(data, name), &mut w)?;
+                    regs(&atomic_result(data, name), w)?;
                 }
             } else {
-                regs(data, &mut w)?;
+                regs(data, w)?;
             }
         }
         Fields::Flat {
@@ -1702,28 +1739,31 @@ fn effects(
             ..
         } => {
             for o in [addr, data, saddr].into_iter().flatten() {
-                regs(o, &mut r)?;
+                regs(o, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
             }
         }
         Fields::Exp { src, .. } => {
             for s in src.iter().flatten() {
-                regs(s, &mut r)?;
+                regs(s, r)?;
             }
         }
     }
     if vector {
         r.extend(mask(EXEC));
     }
-    let mut seen = Vec::with_capacity(r.len());
-    r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
-        new
-    });
-    Ok(Some((r, w)))
+    let mut kept = 0usize;
+    for i in 0..r.len() {
+        let reg = r[i];
+        if !r[..kept].contains(&reg) {
+            r[kept] = reg;
+            kept += 1;
+        }
+    }
+    r.truncate(kept);
+    Ok(true)
 }
 
 /// Scalar ALU opcodes that set SCC (carry, overflow, comparison, or "result

@@ -43,8 +43,8 @@ impl<'a> Lower<'a> {
                     .s
                     .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
                 self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
-                if self.exchange.is_some() {
+                let xy = if self.exchange.is_some() {
+                    let lo_word = self.s.m.extract(at, r, 0);
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
                     if self.local {
@@ -56,8 +56,17 @@ impl<'a> Lower<'a> {
                         need(b.unwrap_or(0));
                         return Err(DIVERGENT_MASK_EXCHANGE);
                     }
-                    xy = self.exchange_halves(at, xy.0);
-                }
+                    self.exchange_halves(at, lo_word)
+                } else {
+                    let host = super::host_max_wave();
+                    let lo_word = self.s.m.extract(at, r, 0);
+                    let hi_word = if host > 0 && host <= 32 {
+                        self.s.m.i32(0)
+                    } else {
+                        self.s.m.extract(at, r, 1)
+                    };
+                    (lo_word, hi_word)
+                };
                 self.ballots.insert(lo, xy);
                 xy
             }
@@ -1620,9 +1629,14 @@ impl<'a> Lower<'a> {
                         c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[enabled],
                     );
                     let lo = self.s.m.extract(c, mask, 0);
-                    let hi = self.s.m.extract(c, mask, 1);
-                    let lower = self.s.m.cmp(c, pred::IULT, src, k32);
-                    let word = self.s.m.select(c, lower, lo, hi);
+                    let host = super::host_max_wave();
+                    let word = if host > 0 && host <= 32 {
+                        lo
+                    } else {
+                        let hi = self.s.m.extract(c, mask, 1);
+                        let lower = self.s.m.cmp(c, pred::IULT, src, k32);
+                        self.s.m.select(c, lower, lo, hi)
+                    };
                     let bit = self.s.m.bin(c, Bin::And, src, k31);
                     let bit = self.s.m.bin(c, Bin::LShr, word, bit);
                     let bit = self.s.m.bin(c, Bin::And, bit, one);
@@ -1665,6 +1679,17 @@ impl<'a> Lower<'a> {
                         // a group of 32 or fewer: the lane is in this host wave
                         let r = self.safe_read_lane(a, lane);
                         return int(self, r);
+                    }
+                    // If every lane of the console wave already holds the same value,
+                    // no cross-half exchange or barrier is needed.
+                    let alike = match v.src.first() {
+                        Some(&Operand::Vector { reg, .. }) => {
+                            inst.read(Reg::V(reg)).is_some_and(|x| self.uniform.contains(&x))
+                        }
+                        _ => true,
+                    };
+                    if alike {
+                        return int(self, a);
                     }
                     // the lane that holds it may be in the other host wave: it gives it through LDS
                     if !self.all_lanes(self.cur_ir) {
@@ -2964,54 +2989,62 @@ impl<'a> Lower<'a> {
                 let Fields::Valu(v) = &inst.fields else {
                     unreachable!()
                 };
-                let sel = match v.src.get(2) {
-                    Some(&Operand::Literal(x)) => x,
-                    Some(&Operand::Const(k)) => crate::resource::inline(k).ok_or(name)?,
-                    _ => {
-                        // A computed selector: each byte picked at run time.
+                let const_sel = match v.src.get(2) {
+                    Some(&Operand::Literal(x)) => Some(x),
+                    Some(&Operand::Const(k)) => Some(crate::resource::inline(k).ok_or(name)?),
+                    _ => None,
+                };
+                let (a, b, sel) = match const_sel {
+                    Some(x) => (s(self, 0)?, s(self, 1)?, x),
+                    None => {
                         let (a, b, sv) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                        let mut r = k(self, 0);
-                        for i in 0..4u32 {
-                            let (sh, ff) = (k(self, 8 * i), k(self, 0xFF));
-                            let sel = self.s.m.bin(c, Bin::LShr, sv, sh);
-                            let sel = self.s.m.bin(c, Bin::And, sel, ff);
-                            // Select a dword and a byte within it.
-                            // Later selects handle codes 8 and above.
-                            let four = k(self, 4);
-                            let zero = k(self, 0);
-                            let high = self.s.m.bin(c, Bin::And, sel, four);
-                            let high = self.s.m.cmp(c, pred::NE, high, zero);
-                            let word = self.s.m.select(c, high, a, b);
-                            let three = k(self, 3);
-                            let index = self.s.m.bin(c, Bin::And, sel, three);
-                            let bits = self.s.m.bin(c, Bin::Shl, index, three);
-                            let x = self.s.m.bin(c, Bin::LShr, word, bits);
-                            let mut byte = self.s.m.bin(c, Bin::And, x, ff);
-                            // 8-11: the sign of bytes 1, 3 of src1, then of src0.
-                            for (n, src, bit) in [(8, b, 15), (9, b, 31), (10, a, 15), (11, a, 31)]
-                            {
-                                let left = k(self, 31 - bit);
-                                let t = self.s.m.bin(c, Bin::Shl, src, left);
-                                let k31 = k(self, 31);
-                                let t = self.s.m.bin(c, Bin::AShr, t, k31);
-                                let t = self.s.m.bin(c, Bin::And, t, ff);
-                                let kn = k(self, n);
-                                let is = self.s.m.cmp(c, pred::EQ, sel, kn);
-                                byte = self.s.m.select(c, is, t, byte);
+                        if let Some((_, x)) = self.s.m.int_k(sv) {
+                            (a, b, x as u32)
+                        } else {
+                            // A computed selector: each byte picked at run time.
+                            let mut r = k(self, 0);
+                            for i in 0..4u32 {
+                                let (sh, ff) = (k(self, 8 * i), k(self, 0xFF));
+                                let sel = self.s.m.bin(c, Bin::LShr, sv, sh);
+                                let sel = self.s.m.bin(c, Bin::And, sel, ff);
+                                // Select a dword and a byte within it.
+                                // Later selects handle codes 8 and above.
+                                let four = k(self, 4);
+                                let zero = k(self, 0);
+                                let high = self.s.m.bin(c, Bin::And, sel, four);
+                                let high = self.s.m.cmp(c, pred::NE, high, zero);
+                                let word = self.s.m.select(c, high, a, b);
+                                let three = k(self, 3);
+                                let index = self.s.m.bin(c, Bin::And, sel, three);
+                                let bits = self.s.m.bin(c, Bin::Shl, index, three);
+                                let x = self.s.m.bin(c, Bin::LShr, word, bits);
+                                let mut byte = self.s.m.bin(c, Bin::And, x, ff);
+                                // 8-11: the sign of bytes 1, 3 of src1, then of src0.
+                                for (n, src, bit) in
+                                    [(8, b, 15), (9, b, 31), (10, a, 15), (11, a, 31)]
+                                {
+                                    let left = k(self, 31 - bit);
+                                    let t = self.s.m.bin(c, Bin::Shl, src, left);
+                                    let k31 = k(self, 31);
+                                    let t = self.s.m.bin(c, Bin::AShr, t, k31);
+                                    let t = self.s.m.bin(c, Bin::And, t, ff);
+                                    let kn = k(self, n);
+                                    let is = self.s.m.cmp(c, pred::EQ, sel, kn);
+                                    byte = self.s.m.select(c, is, t, byte);
+                                }
+                                let (k12, z) = (k(self, 12), k(self, 0));
+                                let is12 = self.s.m.cmp(c, pred::EQ, sel, k12);
+                                byte = self.s.m.select(c, is12, z, byte);
+                                let above = self.s.m.cmp(c, pred::IUGT, sel, k12);
+                                byte = self.s.m.select(c, above, ff, byte);
+                                let at = k(self, 8 * i);
+                                let byte = self.s.m.bin(c, Bin::Shl, byte, at);
+                                r = self.s.m.bin(c, Bin::Or, r, byte);
                             }
-                            let (k12, z) = (k(self, 12), k(self, 0));
-                            let is12 = self.s.m.cmp(c, pred::EQ, sel, k12);
-                            byte = self.s.m.select(c, is12, z, byte);
-                            let above = self.s.m.cmp(c, pred::IUGT, sel, k12);
-                            byte = self.s.m.select(c, above, ff, byte);
-                            let at = k(self, 8 * i);
-                            let byte = self.s.m.bin(c, Bin::Shl, byte, at);
-                            r = self.s.m.bin(c, Bin::Or, r, byte);
+                            return Ok(r);
                         }
-                        return Ok(r);
                     }
                 };
-                let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let mut r = k(self, 0);
                 for i in 0..4 {
                     let pick = sel >> (8 * i) & 0xFF;

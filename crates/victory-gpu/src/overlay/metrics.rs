@@ -103,6 +103,10 @@ pub(crate) struct MemorySnapshot {
     pub(crate) hwrt_active: bool,
     pub(crate) bvh_sw: bool,
     pub(crate) ambient_active: bool,
+    /// Whether `VICTORY_RELAY` is active (copy-back runs concurrently on the
+    /// relay landing thread beside `victory-submit` rather than serially inside
+    /// `submit_busy_ms`).
+    pub(crate) relay_active: bool,
     pub(crate) pipelines_total_made: u64,
     /// Cumulative `host::mapped()` residency barrier wait stats since start.
     pub(crate) mapped_wait_total_count: u64,
@@ -659,8 +663,15 @@ impl MetricsTracker {
             0.0
         };
         snap.sweep_ms = sum_sweep_ms / d;
-        snap.mem_sync_ms =
-            snap.title_copy_ms + snap.texture_refresh_ms + snap.copy_back_ms + snap.mapped_wait_ms;
+        // Under `VICTORY_RELAY`, `copy_back_ms` runs concurrently on the relay
+        // landing thread beside `victory-submit` and the GPU — exclude it from
+        // on-submit `mem_sync_ms` so parallel threads are never double-counted
+        // against `submit_busy_ms` or single-frame wall time.
+        snap.mem_sync_ms = if memory.relay_active {
+            snap.title_copy_ms + snap.texture_refresh_ms + snap.mapped_wait_ms
+        } else {
+            snap.title_copy_ms + snap.texture_refresh_ms + snap.copy_back_ms + snap.mapped_wait_ms
+        };
         snap.draws_per_frame = sum_draws as f64 / d;
         snap.draws_dropped_per_frame = sum_dropped as f64 / d;
         snap.indirect_dropped_per_frame = sum_ind_dropped as f64 / d;
@@ -834,11 +845,21 @@ pub(crate) fn classify_raw(snap: &OverlaySnapshot, samples: usize) -> (Bottlenec
     }
 
     // 7. VIctory unified-memory sync / PCIe transfer / residency-barrier bound.
+    //    With `VICTORY_RELAY` active, `copy_back_ms` runs concurrently on the
+    //    relay worker thread, so test on-submit sync (`mem_sync_ms`) and async
+    //    relay saturation (`copy_back_ms`) independently instead of summing two
+    //    parallel threads against a single frame interval.
+    let relay_back_ratio = if mem.relay_active {
+        (snap.copy_back_ms / frame).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let sync_dominates_submit = snap.mem_sync_ms >= 0.55 * snap.submit_busy_ms.max(1.0);
-    if mem_sync_ratio >= 0.45
+    let submit_sync_bound = mem_sync_ratio >= 0.45
         && sync_dominates_submit
-        && (idle_behind_ratio >= 0.08 || snap.gpu_busy_pct < 92.0 || mem_sync_ratio >= 0.55)
-    {
+        && (idle_behind_ratio >= 0.08 || snap.gpu_busy_pct < 92.0 || mem_sync_ratio >= 0.55);
+    let relay_back_bound = mem.relay_active && relay_back_ratio >= 0.65 && snap.copy_back_ms >= 8.0;
+    if submit_sync_bound || relay_back_bound {
         let (d, t) = describe_bottleneck(Bottleneck::MemSyncBound, snap);
         return (Bottleneck::MemSyncBound, d, t);
     }
@@ -965,7 +986,40 @@ fn describe_bottleneck(kind: Bottleneck, snap: &OverlaySnapshot) -> (String, Str
             )
         }
         Bottleneck::MemSyncBound => {
-            if snap.mapped_wait_ms >= 1.5 {
+            if mem.relay_active {
+                let relay_pct = (100.0 * snap.copy_back_ms / frame).clamp(0.0, 100.0);
+                if snap.copy_back_ms > snap.mem_sync_ms && relay_pct >= 65.0 {
+                    (
+                        format!(
+                            "RelayBack {:.1}ms ({:.0}M/f) | Copy {:.1}ms | GPU {:.0}%",
+                            snap.copy_back_ms,
+                            snap.copy_back_mb,
+                            snap.title_copy_ms,
+                            snap.gpu_busy_pct
+                        ),
+                        format!("RELAY {:.0}%", relay_pct),
+                    )
+                } else if snap.mapped_wait_ms >= 1.5 {
+                    (
+                        format!(
+                            "Copy {:.1} + MapW {:.1}ms | Relay {:.1}ms ({:.0}M/f)",
+                            snap.title_copy_ms, snap.mapped_wait_ms, snap.copy_back_ms, xfer_mb
+                        ),
+                        format!("SYNC {:.0}%", sync_pct),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Copy {:.1}ms ({:.0}M/f) | Relay {:.1}ms | GPU {:.0}%",
+                            snap.title_copy_ms,
+                            snap.title_copy_mb,
+                            snap.copy_back_ms,
+                            snap.gpu_busy_pct
+                        ),
+                        format!("SYNC {:.0}%", sync_pct),
+                    )
+                }
+            } else if snap.mapped_wait_ms >= 1.5 {
                 (
                     format!(
                         "Copy {:.1} + Back {:.1} + MapW {:.1}ms ({:.0}M/f)",
@@ -2015,5 +2069,117 @@ unknown_key=123
                 "{target_fps} FPS: high-overlap GPU-waiting frame must classify as GpuBound"
             );
         }
+    }
+
+    #[test]
+    fn async_relay_does_not_double_count_concurrent_copy_back_into_mem_sync() {
+        let relay_mem = MemorySnapshot {
+            vram_local_used_mb: 11_162.0,
+            vram_local_budget_mb: 14_541.0,
+            vram_nonlocal_budget_mb: 65_536.0,
+            vram_nonlocal_used_mb: 7_066.0,
+            relay_active: true,
+            ..Default::default()
+        };
+
+        // 1. Exact Wave 3 `035439` f=7919 profile (`wave3-overlay.png`):
+        //    Copy (11.38ms) + TexRef (0.15ms) + MapWait (0.28ms) = 11.81ms on `victory-submit`
+        //    (40.6% of Submit=29.11ms), while RelayBack (14.95ms) runs concurrently on the relay
+        //    thread. Must NOT sum to 26.8ms / SYNC 60%; true limiter is CpuSubmitBound (SUB 65%).
+        let mut t1 = MetricsTracker::new();
+        for _ in 0..23 {
+            t1.push(FrameSample {
+                frame_ms: 44.70,
+                target_interval_ms: 4.167,
+                submit_busy_ms: 29.11,
+                gpu_idle_ms: 8.58,
+                gpu_idle_behind_us_ms: 5.17,
+                waits_for_gpu_ms: 1.53,
+                title_copy_ms: 11.38,
+                title_copy_mb: 132.9,
+                texture_refresh_ms: 0.15,
+                copy_back_ms: 14.95,
+                copy_back_mb: 36.8,
+                mapped_wait_ms: 0.28,
+                draws: 8300,
+                ..Default::default()
+            });
+        }
+        let s1 = t1.snapshot((3840, 2160), relay_mem, SystemTelemetry::default());
+        assert!((s1.mem_sync_ms - 11.81).abs() < 1e-4, "got {}", s1.mem_sync_ms);
+        assert_eq!(s1.bottleneck, Bottleneck::CpuSubmitBound);
+        assert_eq!(s1.bottleneck_right_tag, "SUB 65%");
+
+        // 2. Steady `035439` median profile under async relay: Balanced CPU/GPU with
+        //    honest on-submit `Sync 32%` (never summing concurrent RelayBack to `Sync 72%`).
+        let mut t2 = MetricsTracker::new();
+        for _ in 0..25 {
+            t2.push(FrameSample {
+                frame_ms: 35.13,
+                submit_busy_ms: 28.17,
+                gpu_idle_ms: 0.26,
+                gpu_idle_behind_us_ms: 0.13,
+                title_copy_ms: 11.32,
+                copy_back_ms: 13.96,
+                ..Default::default()
+            });
+        }
+        let s2 = t2.snapshot((3840, 2160), relay_mem, SystemTelemetry::default());
+        assert_eq!(s2.bottleneck, Bottleneck::Balanced);
+        assert!(
+            s2.bottleneck_detail.contains("Sync 32%"),
+            "expected honest on-submit Sync 32% in {}",
+            s2.bottleneck_detail
+        );
+
+        // 3. Heavy on-submit Copy under async relay still triggers MemSyncBound, with
+        //    honest on-submit SYNC % and separated `| Relay` readout (never `Copy + Back`).
+        let mut t3 = MetricsTracker::new();
+        for _ in 0..15 {
+            t3.push(FrameSample {
+                frame_ms: 45.0,
+                submit_busy_ms: 32.0,
+                gpu_idle_ms: 7.0,
+                gpu_idle_behind_us_ms: 6.0,
+                title_copy_ms: 22.0,
+                title_copy_mb: 160.0,
+                copy_back_ms: 15.0,
+                copy_back_mb: 40.0,
+                ..Default::default()
+            });
+        }
+        let s3 = t3.snapshot((3840, 2160), relay_mem, SystemTelemetry::default());
+        assert_eq!(s3.bottleneck, Bottleneck::MemSyncBound);
+        assert_eq!(s3.bottleneck_right_tag, "SYNC 49%");
+        assert!(
+            s3.bottleneck_detail.contains("Copy 22.0ms")
+                && s3.bottleneck_detail.contains("Relay 15.0ms"),
+            "unexpected relay sync detail: {}",
+            s3.bottleneck_detail
+        );
+
+        // 4. Saturated async relay thread (>= 65% of frame, >= 8ms) with GPU not
+        //    saturated triggers MemSyncBound with dedicated `RELAY XX%` tag.
+        let mut t4 = MetricsTracker::new();
+        for _ in 0..15 {
+            t4.push(FrameSample {
+                frame_ms: 30.0,
+                submit_busy_ms: 14.0,
+                gpu_idle_ms: 6.0,
+                gpu_idle_behind_us_ms: 2.0,
+                title_copy_ms: 5.0,
+                copy_back_ms: 22.0,
+                copy_back_mb: 48.0,
+                ..Default::default()
+            });
+        }
+        let s4 = t4.snapshot((3840, 2160), relay_mem, SystemTelemetry::default());
+        assert_eq!(s4.bottleneck, Bottleneck::MemSyncBound);
+        assert_eq!(s4.bottleneck_right_tag, "RELAY 73%");
+        assert!(
+            s4.bottleneck_detail.contains("RelayBack 22.0ms"),
+            "unexpected relay-bound detail: {}",
+            s4.bottleneck_detail
+        );
     }
 }

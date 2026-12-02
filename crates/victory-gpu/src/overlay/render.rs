@@ -1175,6 +1175,7 @@ impl OverlayController {
             hwrt_active,
             bvh_sw,
             ambient_active,
+            relay_active: crate::host::relay(),
             pipelines_total_made: crate::pipeline::made(),
             mapped_wait_total_count: map_cnt,
             mapped_wait_total_ms: map_us as f64 / 1e3,

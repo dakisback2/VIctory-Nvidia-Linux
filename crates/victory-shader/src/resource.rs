@@ -23,7 +23,7 @@ pub type Site = (usize, usize);
 
 /// A byte address: a root parameter's, plus a constant and at most one
 /// value the program computes (an index times a stride, say).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Address {
     /// Index into the layout, or [`CODE`].
     pub param: usize,
@@ -99,14 +99,36 @@ pub enum Source {
 impl Source {
     /// The sources this one picks from (itself unless a phi).
     pub fn leaves(&self) -> Vec<&Source> {
+        let mut out = Vec::new();
+        self.visit_leaves(&mut |s| out.push(s));
+        out
+    }
+
+    /// Visits every leaf [`Source`] in exact DFS order without heap allocation.
+    pub fn visit_leaves<'a>(&'a self, f: &mut impl FnMut(&'a Source)) {
         match self {
             Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                args.iter().flat_map(Source::leaves).collect()
+                for a in args {
+                    a.visit_leaves(f);
+                }
             }
             Source::LanePhi { args, .. } => {
-                args.iter().flatten().flat_map(Source::leaves).collect()
+                for a in args.iter().flatten() {
+                    a.visit_leaves(f);
+                }
             }
-            s => vec![s],
+            s => f(s),
+        }
+    }
+
+    /// True iff `f` holds for every leaf [`Source`], short-circuiting with zero allocation.
+    pub fn all_leaves<'a>(&'a self, f: &mut impl FnMut(&'a Source) -> bool) -> bool {
+        match self {
+            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                args.iter().all(|a| a.all_leaves(f))
+            }
+            Source::LanePhi { args, .. } => args.iter().flatten().all(|a| a.all_leaves(f)),
+            s => f(s),
         }
     }
 }
@@ -2792,18 +2814,16 @@ pub fn written_uavs(program: &crate::NativeProgram) -> WrittenUavs {
                         out.all_image_uavs = true;
                         continue;
                     };
-                    for leaf in desc.source.leaves() {
-                        match leaf {
-                            Source::Loaded { load, first } | Source::Fetched { load, first } => {
-                                if let Some(&addr) = scalar_map.get(load) {
-                                    record_table_addr(addr, u32::from(*first), true, &mut out);
-                                } else {
-                                    out.all_image_uavs = true;
-                                }
+                    desc.source.visit_leaves(&mut |leaf| match leaf {
+                        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                            if let Some(&addr) = scalar_map.get(load) {
+                                record_table_addr(addr, u32::from(*first), true, &mut out);
+                            } else {
+                                out.all_image_uavs = true;
                             }
-                            _ => out.all_image_uavs = true,
                         }
-                    }
+                        _ => out.all_image_uavs = true,
+                    });
                 }
                 Encoding::Mubuf | Encoding::Mtbuf => {
                     if out.all_buffer_uavs || name.contains("scratch") {
@@ -2813,9 +2833,28 @@ pub fn written_uavs(program: &crate::NativeProgram) -> WrittenUavs {
                         out.all_buffer_uavs = true;
                         continue;
                     };
-                    for leaf in desc.source.leaves() {
-                        match leaf {
-                            Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                    desc.source.visit_leaves(&mut |leaf| match leaf {
+                        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                            if let Some(&addr) = scalar_map.get(load) {
+                                record_table_addr(addr, u32::from(*first), false, &mut out);
+                            } else {
+                                out.all_buffer_uavs = true;
+                            }
+                        }
+                        Source::Built { address, .. } => {
+                            record_root_addr(*address, &mut out);
+                        }
+                        _ => out.all_buffer_uavs = true,
+                    });
+                }
+                Encoding::Smem => {
+                    if out.all_buffer_uavs || name.contains("scratch") {
+                        continue;
+                    }
+                    if let Some(desc) = desc_map.get(&site) {
+                        desc.source.visit_leaves(&mut |leaf| match leaf {
+                            Source::Loaded { load, first }
+                            | Source::Fetched { load, first } => {
                                 if let Some(&addr) = scalar_map.get(load) {
                                     record_table_addr(addr, u32::from(*first), false, &mut out);
                                 } else {
@@ -2826,30 +2865,7 @@ pub fn written_uavs(program: &crate::NativeProgram) -> WrittenUavs {
                                 record_root_addr(*address, &mut out);
                             }
                             _ => out.all_buffer_uavs = true,
-                        }
-                    }
-                }
-                Encoding::Smem => {
-                    if out.all_buffer_uavs || name.contains("scratch") {
-                        continue;
-                    }
-                    if let Some(desc) = desc_map.get(&site) {
-                        for leaf in desc.source.leaves() {
-                            match leaf {
-                                Source::Loaded { load, first }
-                                | Source::Fetched { load, first } => {
-                                    if let Some(&addr) = scalar_map.get(load) {
-                                        record_table_addr(addr, u32::from(*first), false, &mut out);
-                                    } else {
-                                        out.all_buffer_uavs = true;
-                                    }
-                                }
-                                Source::Built { address, .. } => {
-                                    record_root_addr(*address, &mut out);
-                                }
-                                _ => out.all_buffer_uavs = true,
-                            }
-                        }
+                        });
                     } else if let Some(&addr) = scalar_map.get(&site) {
                         record_root_addr(addr, &mut out);
                     } else {

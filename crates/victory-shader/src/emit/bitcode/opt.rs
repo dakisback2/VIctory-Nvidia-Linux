@@ -31,6 +31,41 @@
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+/// Fast non-cryptographic hasher for integer/enum keys inside [`Module::merge`].
+#[derive(Default)]
+struct Fx(u64);
+
+impl Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -91,6 +126,50 @@ pub(crate) struct Usage {
     pub raytracing_tier_1_1: bool,
 }
 
+/// Inline small argument list for [`Key::Call`] and [`Key::Gep`]: avoids
+/// heap `Vec` allocation + clone on 99%+ of DXIL intrinsics and GEPs.
+#[derive(Debug, Clone)]
+enum SmallArgs {
+    Inline([V; 6], u8),
+    Heap(Box<[V]>),
+}
+
+impl SmallArgs {
+    fn from_slice(args: &[V]) -> Self {
+        if args.len() <= 6 {
+            let mut buf = [V::Inst(0); 6];
+            buf[..args.len()].copy_from_slice(args);
+            Self::Inline(buf, args.len() as u8)
+        } else {
+            Self::Heap(args.into())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[V] {
+        match self {
+            Self::Inline(buf, len) => &buf[..usize::from(*len)],
+            Self::Heap(boxed) => boxed,
+        }
+    }
+}
+
+impl PartialEq for SmallArgs {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallArgs {}
+
+impl Hash for SmallArgs {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -99,8 +178,8 @@ enum Key {
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
-    Call(u32, Vec<V>),
-    Gep(Ty, V, Vec<V>),
+    Call(u32, SmallArgs),
+    Gep(Ty, V, SmallArgs),
     Load(V),
 }
 
@@ -153,8 +232,8 @@ fn opposite(p: u8) -> u8 {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: FxMap<V, bool>,
+    compares: FxMap<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -959,6 +1038,110 @@ impl Module {
         p
     }
 
+    /// Exact strict positive normal lower bound (`Some(lb)` with `lb >= 2^-126`,
+    /// never negative, never `±0.0`, never subnormal under GPU FTZ, never `NaN`)
+    /// for `f32` value `v`. Strictly monotone in `fprops`.
+    /// Note: callers that require a finite upper bound must also check `F_FINITE`.
+    fn f32_min_pos(&self, v: V, fprops: &[u8], depth: u32) -> Option<f32> {
+        if let Some(bits) = self.float_k(v) {
+            // Normal finite positive constant: `2^-126` (`0x0080_0000`) .. `< +Inf` (`0x7F80_0000`).
+            if bits & 0x8000_0000 == 0 && (0x0080_0000..0x7F80_0000).contains(&bits) {
+                return Some(f32::from_bits(bits));
+            }
+            return None;
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(xi) = v else { return None };
+        let nf = F_NONNEG | F_FINITE;
+        match &self.insts[xi as usize].op {
+            Op::Call(fn_id, args) => {
+                let name = self.funcs[*fn_id as usize].name.as_str();
+                if name == "dx.op.binary.f32"
+                    && args.len() == 3
+                    && self.int_k(args[0]).is_some_and(|(_, k)| k == 35)
+                {
+                    // `FMax(a, b)` is `maxNum`: if either input is provably `>= lb > 0`
+                    // (hence non-NaN), the output is `>= lb` even if the other is `NaN`.
+                    match (
+                        self.f32_min_pos(args[1], fprops, depth - 1),
+                        self.f32_min_pos(args[2], fprops, depth - 1),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                } else if name == "dx.op.unary.f32" && args.len() == 2 {
+                    match self.int_k(args[0]).map(|(_, k)| k) {
+                        Some(24) => {
+                            // `Sqrt(x)` for `x >= lb >= 2^-126` yields `>= sqrt(lb) >= 2^-63`
+                            // (conservative 0.999 factor covers any 1-ULP GPU approximation).
+                            self.f32_min_pos(args[1], fprops, depth - 1)
+                                .map(|lb| (lb.sqrt() * 0.999).max(f32::MIN_POSITIVE))
+                        }
+                        Some(21) => {
+                            let px = self.f32_prop(args[1], fprops);
+                            if (px & nf) == nf {
+                                Some(1.0)
+                            } else if px & F_UNIT != 0 {
+                                Some(0.5)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else if name == "dx.op.tertiary.f32"
+                    && args.len() == 4
+                    && self.int_k(args[0]).is_some_and(|(_, k)| k == 46)
+                {
+                    // `FMad(a, b, c)` with `a, b >= 0` finite (or `a == b` finite -> `a*a >= 0`)
+                    // and `c >= lb > 0`: `a*b + c >= lb`.
+                    let (pa, pb) = (
+                        self.f32_prop(args[1], fprops),
+                        self.f32_prop(args[2], fprops),
+                    );
+                    if ((pa & nf) == nf && (pb & nf) == nf)
+                        || (args[1] == args[2] && (pa & F_FINITE) != 0)
+                    {
+                        self.f32_min_pos(args[3], fprops, depth - 1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let (pa, pb) = (self.f32_prop(*a, fprops), self.f32_prop(*b, fprops));
+                let lb_a = if (pb & nf) == nf {
+                    self.f32_min_pos(*a, fprops, depth - 1)
+                } else {
+                    None
+                };
+                let lb_b = if (pa & nf) == nf {
+                    self.f32_min_pos(*b, fprops, depth - 1)
+                } else {
+                    None
+                };
+                match (lb_a, lb_b) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(y),
+                    (None, None) => None,
+                }
+            }
+            Op::Select(_, t, f) => {
+                let lt = self.f32_min_pos(*t, fprops, depth - 1)?;
+                let lf = self.f32_min_pos(*f, fprops, depth - 1)?;
+                Some(lt.min(lf))
+            }
+            _ => None,
+        }
+    }
+
     /// Exact `f32` properties of an `i32` value interpreted as raw IEEE-754 bits
     /// (follows bitcasts from `f32`, integer bit-constants, `select` muxes, and
     /// sign-clearing `And` / non-zero `Or` bit operations). Strictly monotone in `fprops`.
@@ -1069,15 +1252,82 @@ impl Module {
                             }
                             p
                         }
-                        Some(21) if px & F_UNIT != 0 => {
-                            F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_NONZERO | F_BOUNDED | F_MEDIUM | F_SMALL
+                        Some(21) => {
+                            let is_neg_nonneg = if let V::Inst(si) = args[1]
+                                && let Op::Bin(Bin::Sub, z, x) = self.insts[si as usize].op
+                                && self.float_k(z) == Some(0x8000_0000)
+                            {
+                                (self.f32_prop(x, fprops) & (F_NONNEG | F_FINITE))
+                                    == (F_NONNEG | F_FINITE)
+                            } else {
+                                false
+                            };
+                            if is_neg_nonneg {
+                                // `exp2(-x)` for finite `x >= 0` is in `[+0.0, 1.0]`.
+                                F_NONNEG
+                                    | F_STRICT_NONNEG
+                                    | F_FINITE
+                                    | F_BOUNDED
+                                    | F_MEDIUM
+                                    | F_SMALL
+                                    | F_UNIT
+                            } else if px & F_UNIT != 0 {
+                                F_NONNEG
+                                    | F_STRICT_NONNEG
+                                    | F_FINITE
+                                    | F_NONZERO
+                                    | F_BOUNDED
+                                    | F_MEDIUM
+                                    | F_SMALL
+                            } else if (px & (F_NONNEG | F_FINITE)) == (F_NONNEG | F_FINITE) {
+                                F_NONNEG | F_STRICT_NONNEG | F_NONZERO
+                            } else if px & F_FINITE != 0 {
+                                F_NONNEG | F_STRICT_NONNEG
+                            } else {
+                                0
+                            }
                         }
-                        Some(21) if (px & (F_NONNEG | F_FINITE)) == (F_NONNEG | F_FINITE) => {
-                            F_NONNEG | F_STRICT_NONNEG | F_NONZERO
+                        Some(23) if px & F_FINITE != 0 => {
+                            // `log2(x)` for finite normal `x >= lb >= 2^-126`: in `[-126, 128]`.
+                            if let Some(lb) = self.f32_min_pos(args[1], fprops, 4) {
+                                let mut p = F_FINITE | F_BOUNDED | F_MEDIUM | F_SMALL;
+                                if lb >= 1.0 {
+                                    p |= F_NONNEG | F_STRICT_NONNEG;
+                                }
+                                p
+                            } else {
+                                0
+                            }
                         }
-                        Some(21) if px & F_FINITE != 0 => F_NONNEG | F_STRICT_NONNEG,
-                        Some(25) if (px & (F_NONNEG | F_FINITE)) == (F_NONNEG | F_FINITE) => {
-                            F_NONNEG | F_NONZERO | (px & F_STRICT_NONNEG)
+                        Some(25) => {
+                            let mut p = 0u8;
+                            if (px & (F_NONNEG | F_FINITE)) == (F_NONNEG | F_FINITE) {
+                                p |= F_NONNEG | F_NONZERO | (px & F_STRICT_NONNEG);
+                            }
+                            // FTZ-safe normal positive lower bound `x >= lb >= 2^-126`:
+                            // `rsqrt(x) <= 1 / sqrt(lb)` is finite (even if `x == +Inf` -> `+0.0`).
+                            if let Some(lb) = self.f32_min_pos(args[1], fprops, 4) {
+                                p |= F_NONNEG | F_STRICT_NONNEG | F_FINITE;
+                                if px & F_FINITE != 0 {
+                                    p |= F_NONZERO;
+                                }
+                                // 2^-116 -> rsqrt <= 2^58 < 2^59 (`F_BOUNDED`).
+                                if lb >= f32::from_bits(0x0580_0000) {
+                                    p |= F_BOUNDED;
+                                }
+                                // 2^-56 -> rsqrt <= 2^28 < 2^29 (`F_MEDIUM`).
+                                if lb >= f32::from_bits(0x2380_0000) {
+                                    p |= F_MEDIUM | F_BOUNDED;
+                                }
+                                // 2^-30 -> rsqrt <= 2^15 < 2^16 (`F_SMALL`).
+                                if lb >= f32::from_bits(0x3080_0000) {
+                                    p |= F_SMALL | F_MEDIUM | F_BOUNDED;
+                                }
+                                if lb >= 1.0 {
+                                    p |= F_UNIT | F_SMALL | F_MEDIUM | F_BOUNDED;
+                                }
+                            }
+                            p
                         }
                         Some(12 | 13) if px & F_FINITE != 0 => {
                             F_FINITE | F_BOUNDED | F_MEDIUM | F_SMALL | F_UNIT
@@ -1153,9 +1403,10 @@ impl Module {
                         }
                     }
                     let nf = F_NONNEG | F_FINITE;
-                    if (pa & nf) == nf && (pb & nf) == nf && (pc & nf) == nf {
+                    let sq = args[1] == args[2] && (pa & F_FINITE) != 0;
+                    if (sq || ((pa & nf) == nf && (pb & nf) == nf)) && (pc & nf) == nf {
                         p |= F_NONNEG;
-                        if (pa & pb & pc & F_STRICT_NONNEG) != 0 {
+                        if (pc & F_STRICT_NONNEG) != 0 && (sq || (pa & pb & F_STRICT_NONNEG) != 0) {
                             p |= F_STRICT_NONNEG;
                         }
                         if (pc & F_NONZERO) != 0 {
@@ -1258,7 +1509,7 @@ impl Module {
                 // Float `a / b`: finite constant `|a| >= 1e-18` divided by `F_BOUNDED`
                 // (`|b| <= 1e18`) yields `|a / b| >= 1e-36 > 2^-126` (non-zero even
                 // under GPU FTZ, or `±Inf` when `b == ±0.0`).
-                let pb = self.f32_prop(*b, fprops);
+                let (pa, pb) = (self.f32_prop(*a, fprops), self.f32_prop(*b, fprops));
                 let mut p = 0u8;
                 if let Some(bits) = self.float_k(*a) {
                     let mag = bits & 0x7FFF_FFFF;
@@ -1271,6 +1522,49 @@ impl Module {
                             && (pb & (F_NONNEG | F_FINITE)) == (F_NONNEG | F_FINITE)
                         {
                             p |= F_NONNEG | (pb & F_STRICT_NONNEG);
+                        }
+                    }
+                }
+                // FTZ-safe normal positive denominator `b >= lb >= 2^-126`:
+                // guarantees `a / b` cannot divide by zero (or subnormal flushed to zero).
+                if let Some(lb) = self.f32_min_pos(*b, fprops, 4) {
+                    if (pa & (F_NONNEG | F_FINITE)) == (F_NONNEG | F_FINITE) {
+                        p |= F_NONNEG | (pa & F_STRICT_NONNEG);
+                    }
+                    if pa & F_UNIT != 0 {
+                        // `|a| <= 1.0`: `|a / b| <= 1.0 / lb` (with 2x-16x ULP safety margin).
+                        if lb >= f32::from_bits(0x0180_0000) {
+                            // lb >= 2^-124 -> <= 2^124 < 2^128
+                            p |= F_FINITE;
+                        }
+                        if lb >= f32::from_bits(0x2280_0000) {
+                            // lb >= 2^-58 -> <= 2^58 < 2^59
+                            p |= F_BOUNDED | F_FINITE;
+                        }
+                        if lb >= f32::from_bits(0x3180_0000) {
+                            // lb >= 2^-28 -> <= 2^28 < 2^29
+                            p |= F_MEDIUM | F_BOUNDED | F_FINITE;
+                        }
+                        if lb >= f32::from_bits(0x3800_0000) {
+                            // lb >= 2^-15 -> <= 2^15 < 2^16
+                            p |= F_SMALL | F_MEDIUM | F_BOUNDED | F_FINITE;
+                        }
+                        if lb >= 1.0 {
+                            p |= F_UNIT | F_SMALL | F_MEDIUM | F_BOUNDED | F_FINITE;
+                        }
+                    } else if pa & F_BOUNDED != 0 && lb >= f32::from_bits(0x2200_0000) {
+                        // `|a| <= 2^59`, `lb >= 2^-59` -> `|a / b| <= 2^118 < 2^128`.
+                        p |= F_FINITE;
+                        if pa & F_SMALL != 0 && lb >= f32::from_bits(0x2A80_0000) {
+                            // `|a| <= 2^16`, `lb >= 2^-42` -> `|a / b| <= 2^58 < 2^59`.
+                            p |= F_BOUNDED;
+                            if lb >= f32::from_bits(0x3980_0000) {
+                                // `lb >= 2^-12` -> `|a / b| <= 2^28 < 2^29`.
+                                p |= F_MEDIUM;
+                            }
+                        } else if pa & F_MEDIUM != 0 && lb >= f32::from_bits(0x3100_0000) {
+                            // `|a| <= 2^29`, `lb >= 2^-29` -> `|a / b| <= 2^58 < 2^59`.
+                            p |= F_BOUNDED;
                         }
                     }
                 }
@@ -1290,6 +1584,12 @@ impl Module {
                             p |= F_FINITE;
                             if (pa & pb & F_BOUNDED) != 0 {
                                 p |= F_BOUNDED;
+                            }
+                            if (pa & pb & F_MEDIUM) != 0 {
+                                p |= F_MEDIUM;
+                            }
+                            if (pa & pb & F_SMALL) != 0 {
+                                p |= F_SMALL;
                             }
                             if (pa & pb & F_UNIT) != 0 {
                                 p |= F_UNIT;
@@ -1696,9 +1996,8 @@ impl Module {
             return false;
         };
         let n = self.insts.len();
-        let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut cand_idx = vec![u32::MAX; n];
         let mut in_term = vec![false; n];
-        let mut is_cand = vec![false; n];
         let mut cands = Vec::new();
         for &b in order {
             let blk = &self.blocks[b];
@@ -1708,28 +2007,18 @@ impl Module {
                     && let Op::Phi(inc) = &inst.op
                     && !inc.is_empty()
                 {
-                    is_cand[p as usize] = true;
+                    cand_idx[p as usize] = cands.len() as u32;
                     cands.push(p);
                 }
-                for_each_operand(&inst.op, |v| {
-                    if let V::Inst(u) = v {
-                        users[u as usize].push(p);
-                    }
-                });
             }
             for &i in &blk.body {
                 let inst = &self.insts[i as usize];
                 if self.types[inst.ty.0 as usize] == TypeDef::Int(32)
                     && matches!(inst.op, Op::Select(..))
                 {
-                    is_cand[i as usize] = true;
+                    cand_idx[i as usize] = cands.len() as u32;
                     cands.push(i);
                 }
-                for_each_operand(&inst.op, |v| {
-                    if let V::Inst(u) = v {
-                        users[u as usize].push(i);
-                    }
-                });
             }
             if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
                 in_term[c as usize] = true;
@@ -1738,6 +2027,51 @@ impl Module {
         if cands.is_empty() {
             return false;
         }
+        let nc = cands.len();
+        // Flat CSR of users for candidate instructions only (2 allocations total).
+        let mut user_off = vec![0u32; nc + 1];
+        for &b in order {
+            let blk = &self.blocks[b];
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        let ci = cand_idx[u as usize];
+                        if ci != u32::MAX {
+                            user_off[ci as usize + 1] += 1;
+                        }
+                    }
+                });
+            }
+        }
+        for i in 0..nc {
+            user_off[i + 1] += user_off[i];
+        }
+        let total_uses = user_off[nc] as usize;
+        let mut user_data = vec![0u32; total_uses];
+        let mut cur_off = user_off[..nc].to_vec();
+        for &b in order {
+            let blk = &self.blocks[b];
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        let ci = cand_idx[u as usize];
+                        if ci != u32::MAX {
+                            let pos = cur_off[ci as usize] as usize;
+                            user_data[pos] = id;
+                            cur_off[ci as usize] += 1;
+                        }
+                    }
+                });
+            }
+        }
+        let mut is_cand = vec![false; n];
+        for &p in &cands {
+            is_cand[p as usize] = true;
+        }
+        let users_of = |p: u32| -> &[u32] {
+            let ci = cand_idx[p as usize] as usize;
+            &user_data[user_off[ci] as usize..user_off[ci + 1] as usize]
+        };
         let operand_ok = |m: &Self, is_cand: &[bool], v: V| match v {
             V::Const(ci) => matches!(m.consts[ci as usize].1, Const::Int(_) | Const::Undef),
             V::Inst(vi) if is_cand[vi as usize] => true,
@@ -1759,7 +2093,7 @@ impl Module {
             if !inc_ok {
                 return false;
             }
-            users[p as usize].iter().all(|&u| {
+            users_of(p).iter().all(|&u| {
                 is_cand[u as usize]
                     || (matches!(m.insts[u as usize].op, Op::Cast(Cast::Bitcast, _))
                         && m.types[m.insts[u as usize].ty.0 as usize] == TypeDef::Float)
@@ -1773,7 +2107,7 @@ impl Module {
                 if !is_cand[p as usize] {
                     continue;
                 }
-                if in_term[p as usize] || users[p as usize].is_empty() || !check_cand(self, &is_cand, p)
+                if in_term[p as usize] || users_of(p).is_empty() || !check_cand(self, &is_cand, p)
                 {
                     is_cand[p as usize] = false;
                     dropped = true;
@@ -1787,7 +2121,7 @@ impl Module {
         // dead phi cycles and pure-integer constant selects).
         let mut reaches_use = vec![false; n];
         for &p in &cands {
-            if is_cand[p as usize] && users[p as usize].iter().any(|&u| !is_cand[u as usize]) {
+            if is_cand[p as usize] && users_of(p).iter().any(|&u| !is_cand[u as usize]) {
                 reaches_use[p as usize] = true;
             }
         }
@@ -1796,7 +2130,7 @@ impl Module {
             for &p in &cands {
                 if is_cand[p as usize]
                     && !reaches_use[p as usize]
-                    && users[p as usize].iter().any(|&u| reaches_use[u as usize])
+                    && users_of(p).iter().any(|&u| reaches_use[u as usize])
                 {
                     reaches_use[p as usize] = true;
                     ch = true;
@@ -2846,8 +3180,8 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
+            Op::Call(f, args) => Key::Call(*f, SmallArgs::from_slice(args)),
+            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, SmallArgs::from_slice(idx)),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
         })
@@ -2956,39 +3290,44 @@ impl Module {
         };
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: FxMap<Key, V> = FxMap::default();
         // The reads of the block being walked since the last aliasing write,
         // split by memory domain (global memory, LDS, active-lane queries).
-        let mut read_mem: HashMap<Key, V> = HashMap::new();
-        let mut read_lds: HashMap<Key, V> = HashMap::new();
-        let mut read_lanes: HashMap<Key, V> = HashMap::new();
+        let mut read_mem: FxMap<Key, V> = FxMap::default();
+        let mut read_lds: FxMap<Key, V> = FxMap::default();
+        let mut read_lanes: FxMap<Key, V> = FxMap::default();
+        let mut joins: FxMap<Vec<(usize, V)>, V> = FxMap::default();
+        let mut join_key: Vec<(usize, V)> = Vec::new();
         let mut facts = Facts::default();
+        let mut added_keys: Vec<Key> = Vec::new();
+        let mut learned = Learned::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
+                Step::Leave(k0, b0, c0) => {
+                    for k in added_keys.drain(k0..) {
                         known.remove(&k);
                     }
-                    for v in learned.bits {
+                    for v in learned.bits.drain(b0..) {
                         facts.bits.remove(&v);
                     }
-                    for k in learned.compares {
+                    for k in learned.compares.drain(c0..) {
                         facts.compares.remove(&k);
                     }
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let k0 = added_keys.len();
+            let b0 = learned.bits.len();
+            let c0 = learned.compares.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
-            let mut learned = Learned::default();
             if passes & FACTS != 0
                 && let [p] = tree.preds[b][..]
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
@@ -3006,7 +3345,7 @@ impl Module {
             read_lanes.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -3015,28 +3354,27 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = incoming
-                        .iter()
-                        .map(|&(v, from)| (from, resolve(&repl, v)))
-                        .collect();
-                    key.sort();
+                    join_key.clear();
+                    join_key.extend(incoming.iter().map(|&(v, from)| (from, resolve(&repl, v))));
+                    join_key.sort();
                     // The type too: an undefined value of one type is not
                     // that of another.
-                    key.push((ty.0 as usize, V::Global(u32::MAX)));
-                    match joins.get(&key) {
+                    join_key.push((ty.0 as usize, V::Global(u32::MAX)));
+                    match joins.get(&join_key) {
                         Some(&first) => {
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
                         None => {
-                            joins.insert(key, V::Inst(p));
+                            joins.insert(join_key.clone(), V::Inst(p));
                         }
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = 0usize;
+            for idx in 0..body.len() {
+                let i = body[idx];
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -3069,7 +3407,7 @@ impl Module {
                         continue;
                     }
                     known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    added_keys.push(key);
                 }
                 // Reads of memory, LDS, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one while no aliasing
@@ -3129,9 +3467,11 @@ impl Module {
                         }
                     }
                 }
-                kept.push(i);
+                body[kept] = i;
+                kept += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(kept);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, mut t, mut f)) = self.blocks[b].term {
                 let mut c = known_bit(&facts, resolve(&repl, c));
                 if passes & FOLD != 0
@@ -3146,7 +3486,7 @@ impl Module {
                 }
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(k0, b0, c0));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -7268,6 +7608,163 @@ mod tests {
         );
         m.optimise(FOLD | REUSE | DEAD);
         let _ = m.write();
+    }
+
+    #[test]
+    fn wave4_f32_min_pos_rsqrt_log_exp_sdiv_and_fmad_sq_props() {
+        let mut m = Module::default();
+        let f32_t = m.float();
+        let i32_t = m.int(32);
+        let void = m.void();
+        let ty_rd_f = m.func_ty(f32_t, vec![]);
+        let ty_rd_i = m.func_ty(i32_t, vec![]);
+        let ty_un_f = m.func_ty(f32_t, vec![i32_t, f32_t]);
+        let ty_bin_f = m.func_ty(f32_t, vec![i32_t, f32_t, f32_t]);
+        let ty_ter_f = m.func_ty(f32_t, vec![i32_t, f32_t, f32_t, f32_t]);
+        let ty_wr_f = m.func_ty(void, vec![f32_t]);
+
+        let rd_f = m.function("rd_f", ty_rd_f, None, false);
+        let rd_i = m.function("rd_i", ty_rd_i, None, false);
+        let un_f = m.function("dx.op.unary.f32", ty_un_f, Some(Attr::ReadNone), false);
+        let bin_f = m.function("dx.op.binary.f32", ty_bin_f, Some(Attr::ReadNone), false);
+        let ter_f = m.function("dx.op.tertiary.f32", ty_ter_f, Some(Attr::ReadNone), false);
+        let wr_f = m.function("wr_f", ty_wr_f, None, false);
+
+        let b0 = m.new_block();
+        let x = m.call(b0, rd_f, vec![]);
+        let y = m.call(b0, rd_f, vec![]);
+        let raw_i = m.call(b0, rd_i, vec![]);
+
+        let (op_sat, op_exp, op_log, op_rsqrt) = (m.i32(7), m.i32(21), m.i32(23), m.i32(25));
+        let (op_fmax, op_fmad) = (m.i32(35), m.i32(46));
+        let k_one = m.f32(1.0_f32.to_bits());
+        let k_nzero = m.f32(0x8000_0000);
+        let k_eps = m.f32(1e-6_f32.to_bits());
+        let k_tiny = m.f32(1e-25_f32.to_bits());
+        let k_100 = m.f32(100.0_f32.to_bits());
+        let k_big = m.f32(1e15_f32.to_bits());
+
+        // Signed bounded/small inputs via `sat(x) - sat(y)` (in `[-1, 1]`, `F_SMALL | F_MEDIUM | F_BOUNDED | F_FINITE`).
+        let sx = m.call(b0, un_f, vec![op_sat, x]);
+        let sy = m.call(b0, un_f, vec![op_sat, y]);
+        let signed_small = m.bin(b0, Bin::Sub, sx, sy);
+
+        // 1. `FMad(signed_small, signed_small, 1e-6)` -> `F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_NONZERO` and `>= 1e-6`.
+        let dot_eps = m.call(b0, ter_f, vec![op_fmad, signed_small, signed_small, k_eps]);
+        let rsq_safe = m.call(b0, un_f, vec![op_rsqrt, dot_eps]);
+
+        // 2. `log2(FMax(sat(x), 1e-6))` -> `F_FINITE | F_BOUNDED | F_MEDIUM | F_SMALL`.
+        let clamped_pos = m.call(b0, bin_f, vec![op_fmax, sx, k_eps]);
+        let log_safe = m.call(b0, un_f, vec![op_log, clamped_pos]);
+
+        // 3. `exp2(-sat(x))` -> `F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_UNIT`.
+        let neg_sx = m.bin(b0, Bin::Sub, k_nzero, sx);
+        let exp_neg_safe = m.call(b0, un_f, vec![op_exp, neg_sx]);
+
+        // 4. `1.0 / FMax(sat(x), 1e-6)` -> `F_FINITE | F_NONNEG | F_STRICT_NONNEG | F_NONZERO | F_MEDIUM`.
+        let rcp_safe = m.bin(b0, Bin::SDiv, k_one, clamped_pos);
+
+        // 5. NEGATIVE: `rsqrt(sat(x))` can divide by 0 (+Inf) -> must NOT be `F_FINITE`!
+        let rsq_zero_unsafe = m.call(b0, un_f, vec![op_rsqrt, sx]);
+
+        // 6. NEGATIVE: `rsqrt(bitcast(raw_i | 1))` has `F_NONZERO` via subnormal bit ->
+        //    under GPU FTZ subnormal flushes to 0 -> must NOT be `F_FINITE`!
+        let one_i = m.i32(1);
+        let mask_fin = m.i32(0x3FFF_FFFF);
+        let sub_i = m.bin(b0, Bin::And, raw_i, mask_fin);
+        let sub_nz = m.bin(b0, Bin::Or, sub_i, one_i);
+        let sub_f = m.cast(b0, Cast::Bitcast, sub_nz, f32_t);
+        let rsq_subnormal_unsafe = m.call(b0, un_f, vec![op_rsqrt, sub_f]);
+
+        // 7. NEGATIVE: `log2(sat(x))` can be `-Inf` -> must NOT be `F_FINITE`!
+        let log_zero_unsafe = m.call(b0, un_f, vec![op_log, sx]);
+
+        // 8. NEGATIVE: `exp2(-raw_f)` can be `+Inf` (for raw_f = -1000) -> must NOT be `F_FINITE`!
+        let neg_raw = m.bin(b0, Bin::Sub, k_nzero, x);
+        let exp_neg_unsafe = m.call(b0, un_f, vec![op_exp, neg_raw]);
+
+        // 9. NEGATIVE: `F_BOUNDED / 1e-25` (`1e15 / 1e-25 = 1e40 = +Inf`!) -> must NOT be `F_FINITE`!
+        let big_bounded = m.bin(b0, Bin::Mul, sx, k_big);
+        let div_overflow_unsafe = m.bin(b0, Bin::SDiv, big_bounded, k_tiny);
+
+        // 10. POSITIVE: `100.0 / (sat(x) + 1e-6)` (`F_SMALL / >=1e-6`) -> `F_FINITE | F_BOUNDED`!
+        let add_eps = m.bin(b0, Bin::Add, sx, k_eps);
+        let div_small_safe = m.bin(b0, Bin::SDiv, k_100, add_eps);
+
+        for v in [
+            dot_eps,
+            rsq_safe,
+            log_safe,
+            exp_neg_safe,
+            rcp_safe,
+            rsq_zero_unsafe,
+            rsq_subnormal_unsafe,
+            log_zero_unsafe,
+            exp_neg_unsafe,
+            div_overflow_unsafe,
+            div_small_safe,
+        ] {
+            m.call(b0, wr_f, vec![v]);
+        }
+        m.terminate(b0, Term::Ret);
+
+        let tree = m.dominator_tree();
+        let repl = vec![None; m.insts.len()];
+        let fprops = m.compute_f32_props(&tree.order, &repl);
+        let prop = |v: V| m.f32_prop(v, &fprops);
+
+        assert_eq!(
+            prop(dot_eps) & (F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_NONZERO),
+            F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_NONZERO,
+            "FMad(x, x, 1e-6) must be strictly positive finite"
+        );
+        assert_eq!(
+            prop(rsq_safe)
+                & (F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_NONZERO | F_BOUNDED | F_MEDIUM | F_SMALL),
+            F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_NONZERO | F_BOUNDED | F_MEDIUM | F_SMALL,
+            "rsqrt(FMad(x, x, 1e-6)) must be finite small positive"
+        );
+        assert_eq!(
+            prop(log_safe) & (F_FINITE | F_BOUNDED | F_MEDIUM | F_SMALL),
+            F_FINITE | F_BOUNDED | F_MEDIUM | F_SMALL,
+            "log2(FMax(sat(x), 1e-6)) must be finite small"
+        );
+        assert_eq!(
+            prop(exp_neg_safe) & (F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_UNIT),
+            F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_UNIT,
+            "exp2(-sat(x)) must be in [0, 1] finite nonneg"
+        );
+        assert_eq!(
+            prop(exp_neg_safe) & F_NONZERO,
+            0,
+            "exp2(-nonneg) can underflow to +0.0 for large x, must not claim F_NONZERO"
+        );
+        assert_eq!(
+            prop(rcp_safe)
+                & (F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_NONZERO | F_BOUNDED | F_MEDIUM),
+            F_NONNEG | F_STRICT_NONNEG | F_FINITE | F_NONZERO | F_BOUNDED | F_MEDIUM,
+            "1.0 / FMax(sat(x), 1e-6) must be finite medium positive"
+        );
+        assert_eq!(
+            prop(div_small_safe) & (F_FINITE | F_BOUNDED),
+            F_FINITE | F_BOUNDED,
+            "100.0 / (sat(x) + 1e-6) must be finite bounded"
+        );
+
+        // Negative soundness assertions:
+        assert_eq!(prop(rsq_zero_unsafe) & F_FINITE, 0, "rsqrt(sat(x)) can be +Inf");
+        assert_eq!(
+            prop(rsq_subnormal_unsafe) & F_FINITE,
+            0,
+            "rsqrt(subnormal) can flush to +Inf under GPU FTZ"
+        );
+        assert_eq!(prop(log_zero_unsafe) & F_FINITE, 0, "log2(sat(x)) can be -Inf");
+        assert_eq!(prop(exp_neg_unsafe) & F_FINITE, 0, "exp2(-raw_f) can be +Inf");
+        assert_eq!(
+            prop(div_overflow_unsafe) & F_FINITE,
+            0,
+            "F_BOUNDED / 1e-25 can overflow to +Inf"
+        );
     }
 
     #[test]

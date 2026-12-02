@@ -227,6 +227,32 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    if has_demand_in(at, len) {
+        // Post-write notification on an armed demand range: only disarm
+        // wholly-overwritten 64 KiB blocks (preventing a later pull from
+        // clobbering freshly written bytes); materialize partial leading /
+        // trailing edge blocks via `materialize_demand_block` so GPU writes in
+        // the untouched part of a shared 64 KiB page are preserved while
+        // `safecopy::merge` leaves newly written bytes intact on non-GPU dwords.
+        let end = at.saturating_add(len);
+        let first_block = at / BLOCK;
+        let last_block = end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+        let full_first = at.div_ceil(BLOCK).min(last_block);
+        let full_last = (end / BLOCK).min(last_block);
+        let lead_partial = first_block < full_first;
+        if lead_partial && DEMAND.any(first_block, first_block + 1) {
+            let _ = materialize_demand_block(first_block, true, true);
+        }
+        if full_first < full_last {
+            disarm_demand_range(full_first * BLOCK, (full_last - full_first) * BLOCK);
+        }
+        if full_last < last_block {
+            let trail = last_block - 1;
+            if !(lead_partial && trail == first_block) && DEMAND.any(trail, trail + 1) {
+                let _ = materialize_demand_block(trail, true, true);
+            }
+        }
+    }
     let mode = page_writes();
     let notice = stream_notice();
     let end = at.saturating_add(len);
@@ -1043,15 +1069,41 @@ pub(crate) fn install() {
         {
             // A thread that trapped on a hardware READ of a `PAGE_NOACCESS`
             // demand block right before another thread restored `PAGE_READWRITE`
-            // and dropped `DEMAND_ACTIVE` to `0` must resume cleanly ahead of
-            // `safecopy`'s failing exit or `EXCEPTION_CONTINUE_SEARCH`.
+            // and dropped `DEMAND_ACTIVE` to `0` (or re-armed `block` between
+            // the top-level `demand_active()` check and `readable(at)`) must
+            // materialize or resume cleanly ahead of `safecopy`'s failing exit
+            // or `EXCEPTION_CONTINUE_SEARCH`.
             if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                 && r.NumberParameters >= 2
                 && r.ExceptionInformation[0] == READ
                 && demand_ever_armed()
-                && readable(r.ExceptionInformation[1])
             {
-                return EXCEPTION_CONTINUE_EXECUTION;
+                let at = r.ExceptionInformation[1];
+                let block = at / BLOCK;
+                for _ in 0..8 {
+                    if DEMAND.any(block, block + 1)
+                        && materialize_demand_block(block, false, false)
+                    {
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    if readable(at) {
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    if !DEMAND.any(block, block + 1) {
+                        // A concurrent disarm restores `PAGE_READWRITE` before
+                        // clearing `DEMAND`; re-check `readable` once before
+                        // breaking so an unmapped address pays no extra retries.
+                        if readable(at) {
+                            return EXCEPTION_CONTINUE_EXECUTION;
+                        }
+                        if !DEMAND.any(block, block + 1) {
+                            break;
+                        }
+                    }
+                }
+                if readable(at) {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
             }
             return match ours {
                 Some(exit) => fail(exit),
@@ -1070,8 +1122,14 @@ pub(crate) fn install() {
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
-        // other reason).
-        for _ in 0..3 {
+        // other reason) — or re-armed it `PAGE_NOACCESS` for Stage C demand.
+        for _ in 0..8 {
+            if demand_ever_armed()
+                && DEMAND.any(block, block + 1)
+                && materialize_demand_block(block, true, false)
+            {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -1079,6 +1137,18 @@ pub(crate) fn install() {
             // guards to end a change.)
             if open_fault_block(at) {
                 return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if !PROTECTED.any(block, block + 1)
+                && !(demand_ever_armed() && DEMAND.any(block, block + 1))
+            {
+                if writable(at) {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                if !PROTECTED.any(block, block + 1)
+                    && !(demand_ever_armed() && DEMAND.any(block, block + 1))
+                {
+                    break;
+                }
             }
         }
         if writable(at) {

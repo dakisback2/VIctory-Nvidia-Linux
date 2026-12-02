@@ -6,7 +6,7 @@ use super::*;
 /// `host_pipeline` lookup right after every draw or mesh dispatch.
 #[derive(Clone, Copy)]
 pub(super) struct Prepared {
-    pub(super) stores: bool,
+    pub(super) wrote_batch: bool,
     pub(super) rects: bool,
 }
 
@@ -603,7 +603,7 @@ impl State {
             crate::list::ensure_states(list, &target_states[..target_count]);
         }
         Some(Prepared {
-            stores: p.stages.iter().any(|stage| stage.translated().stores),
+            wrote_batch: self.bind_wrote_batch,
             rects: p.rects,
         })
     }
@@ -616,6 +616,8 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _compute_uav = compute.then(|| list.compute_uav_scope());
+        self.bind_wrote_batch = false;
         if list.take_plane_clobbered() {
             self.replay(list);
         }
@@ -729,6 +731,7 @@ impl State {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                    self.note_any_buffer_write();
                     crate::memory::Use::Builds { back: writes }
                 } else {
                     crate::memory::Use::Reads
@@ -795,6 +798,9 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
+                        if writes && (t.written_uavs.all_buffer_uavs || !write_skip()) {
+                            self.note_any_buffer_write();
+                        }
                         match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
@@ -951,7 +957,11 @@ impl State {
             let t = stage.translated();
             t.stores || t.image_stores
         }) {
-            list.note_uav_dirty();
+            if compute {
+                list.note_compute_uav_dirty();
+            } else {
+                list.note_uav_dirty();
+            }
         }
         true
     }
@@ -1010,6 +1020,9 @@ impl State {
                 return false;
             };
             ready(a, &s);
+            if writes {
+                self.note_buffer_write(s.id());
+            }
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -1062,6 +1075,9 @@ impl State {
         };
         if let Some((a, s)) = &shadow {
             ready(*a, s);
+            if writes {
+                self.note_buffer_write(s.id());
+            }
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.

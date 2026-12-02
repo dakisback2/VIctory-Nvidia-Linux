@@ -359,12 +359,22 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         let removed_as: Vec<Arc<HostAs>> = {
             let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<u64> = map.range(lo..hi).map(|(&va, _)| va).collect();
-            keys.into_iter().filter_map(|va| map.remove(&va)).collect()
+            let removed: Vec<Arc<HostAs>> = keys
+                .into_iter()
+                .filter_map(|va| map.remove(&va))
+                .collect();
+            if removed.iter().any(|e| e.kind == AsKind::Blas) {
+                mgr.table_delta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_evict();
+                mgr.as_map_version.fetch_add(1, Ordering::Release);
+            }
+            removed
         };
         let removed = removed_as.len();
         drop(removed_as);
         if removed > 0 {
-            mgr.as_map_version.fetch_add(1, Ordering::Release);
             STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
         }
     }

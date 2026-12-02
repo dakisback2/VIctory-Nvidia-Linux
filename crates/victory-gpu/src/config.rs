@@ -83,6 +83,12 @@ pub(crate) struct GpuConfig {
     /// `033323` showed neutral `gpuB` at `32.01 vs 32.08 ms`).
     #[cfg(windows)]
     pub(crate) async_upload: bool,
+    /// Stage C lazy demand-readback (`VICTORY_LAZY_LAND=1`, default `false` —
+    /// opt-in for RTX 5080 A/B verification): defers eager Copy-Queue DMA +
+    /// 16-thread CPU merge on cold interior 64 KiB blocks of `>= 16 MiB` carded
+    /// shadows by arming them `PAGE_NOACCESS` until actually touched on CPU.
+    #[cfg(windows)]
+    pub(crate) lazy_land: bool,
     /// Multi-threaded shadow copy-back scanning (`VICTORY_WIDE_BACK`, default `true`).
     #[cfg(windows)]
     pub(crate) wide_back: bool,
@@ -188,6 +194,8 @@ impl GpuConfig {
             async_compare: parse_bool(env("VICTORY_ASYNC_COMPARE").as_deref(), false),
             #[cfg(windows)]
             async_upload: parse_bool(env("VICTORY_ASYNC_UPLOAD").as_deref(), false),
+            #[cfg(windows)]
+            lazy_land: parse_bool(env("VICTORY_LAZY_LAND").as_deref(), false),
             #[cfg(windows)]
             wide_back: parse_bool(env("VICTORY_WIDE_BACK").as_deref(), true),
             #[cfg(windows)]

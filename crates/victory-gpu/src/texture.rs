@@ -78,6 +78,12 @@ pub(crate) struct Staging {
     /// How many bytes of the texture's memory were mapped when a list last
     /// recorded an upload of it ([`fill_unlocked`]; 0: not asked).
     expected: std::sync::atomic::AtomicU64,
+    /// Whether the staging buffer has ever been populated by [`Staging::detile`].
+    /// False when a table-sampled [`Staging`] is seeded from `copy.holds` (the
+    /// GPU texture already holds those bytes, so `upload_from` skips recording
+    /// a duplicate copy). Any path that records a copy from `self.buffer` calls
+    /// [`Staging::require_fill`] first so an unfilled buffer is never copied.
+    buffer_filled: std::sync::atomic::AtomicBool,
     /// Recorded for a one-shot decoration bake (`BAKING`): submission-time
     /// refresh must wait for title memory to stop remapping
     /// (`title_memory_reading`) instead of taking `no_wait()` /
@@ -216,11 +222,16 @@ fn cached_footprints(
 /// `(dimension, width, height, depth_and_mips, format, sample_count, layout, flags & 3)`.
 type LayoutKey = (u32, u64, u32, u32, u32, u32, u32, u32);
 
-/// Caches plane-0 console texture layouts across repeated `unchanged`,
-/// `title_span`, and `staging` lookups (~900k+ calls per 120 s run, only
-/// ~300–600 distinct texture shapes).
-static LAYOUT_CACHE: RwLock<Option<HashMap<LayoutKey, Arc<victory_formats::texture::Layout>>>> =
-    RwLock::new(None);
+struct CachedLayout {
+    plane0: Arc<victory_formats::texture::Layout>,
+    single_plane: bool,
+    size: u64,
+}
+
+/// Caches plane-0 console texture layouts (and single-plane size for `texback`)
+/// across repeated `unchanged`, `title_span`, `staging`, and `texback::Target::new`
+/// lookups (~900k+ calls per 120 s run, only ~300–600 distinct texture shapes).
+static LAYOUT_CACHE: RwLock<Option<HashMap<LayoutKey, CachedLayout>>> = RwLock::new(None);
 
 fn layout_key(desc: &crate::resource::ResourceDesc) -> LayoutKey {
     const _: () = assert!(size_of::<crate::resource::ResourceDesc>() == 56);
@@ -250,18 +261,52 @@ fn cached_layout(desc: &crate::resource::ResourceDesc) -> Option<Arc<victory_for
     let key = layout_key(desc);
     {
         let map = LAYOUT_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(layout) = map.as_ref().and_then(|m| m.get(&key)) {
-            return Some(layout.clone());
+        if let Some(entry) = map.as_ref().and_then(|m| m.get(&key)) {
+            return Some(entry.plane0.clone());
         }
     }
     let texture = crate::resource::texture_layout(desc)?;
-    let layout = Arc::new(texture.planes.into_iter().next()?.layout);
+    let single_plane = texture.planes.len() == 1;
+    let size = texture.size;
+    let plane0 = Arc::new(texture.planes.into_iter().next()?.layout);
     let mut map = LAYOUT_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if map.len() >= 8192 {
-        return Some(layout);
+        return Some(plane0);
     }
-    Some(map.entry(key).or_insert(layout).clone())
+    let entry = map.entry(key).or_insert(CachedLayout { plane0, single_plane, size });
+    Some(entry.plane0.clone())
+}
+
+/// Returns a cached single-plane console layout and total texture byte size
+/// without recomputing `texture_layout` (used by `texback::Target::new`).
+pub(crate) fn cached_single_plane_layout(
+    desc: &crate::resource::ResourceDesc,
+) -> Option<(Arc<victory_formats::texture::Layout>, u64)> {
+    let key = layout_key(desc);
+    let map = LAYOUT_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let entry = map.as_ref()?.get(&key)?;
+    entry.single_plane.then(|| (entry.plane0.clone(), entry.size))
+}
+
+/// Inserts a single-plane layout already computed by `resource::title_texture`
+/// into `LAYOUT_CACHE` and returns its shared `Arc`.
+pub(crate) fn remember_single_plane_layout(
+    desc: &crate::resource::ResourceDesc,
+    layout: victory_formats::texture::Layout,
+    size: u64,
+) -> Arc<victory_formats::texture::Layout> {
+    let key = layout_key(desc);
+    let plane0 = Arc::new(layout);
+    let mut map = LAYOUT_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if map.len() >= 8192 {
+        return plane0;
+    }
+    map.entry(key)
+        .or_insert(CachedLayout { plane0, single_plane: true, size })
+        .plane0
+        .clone()
 }
 
 #[inline]
@@ -1351,6 +1396,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_texture(staging);
         return;
     }
+    // Guarantee `staging.buffer` is detiled at submission before the GPU copy
+    // runs if this `Staging` was seeded from `copy.holds` without filling yet.
+    staging.require_fill();
     if no_wait() && fill_unlocked() {
         let there = match picking {
             Some(there) if there != u64::MAX => there,
@@ -1538,6 +1586,21 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
+    /// Ensures `self.buffer` will be detiled on the next [`Staging::refresh`]
+    /// before a newly recorded `CopyTextureRegion` executes on the GPU.
+    /// No-op once `self.buffer` has been populated at least once.
+    fn require_fill(&self) {
+        if self.buffer_filled.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.buffer_filled.load(AtomicOrdering::Acquire) {
+            last.hash = None;
+            last.asked = 0;
+            last.partial = None;
+        }
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
@@ -1602,17 +1665,21 @@ impl Staging {
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
         if !alone
-            && let Some((now, written, via_guard)) =
-                waited(1, || crate::watch::writes_with_kind(start, start + size, use_guard))
+            && let Some((now, written_after, via_guard)) =
+                waited(1, || crate::watch::any_written_since(start, start + size, last.asked, use_guard))
         {
             if !via_guard {
-                if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                if !exact && !written_after {
                     return 0;
                 }
                 last.asked = now;
+                if size > 0 && crate::watch::has_demand_in(start, size) {
+                    crate::watch::pull_demand_range(start, size);
+                }
                 if !through_copy()
                     && !by_query()
                     && crate::safecopy::on()
+                    && !crate::watch::has_demand_in(start, size)
                     && let Some(_mapped) = crate::watch::title_memory_reading_now()
                     && committed(self.memory, size)
                 {
@@ -1630,7 +1697,7 @@ impl Staging {
                 return size;
             }
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = !written_after;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -1663,7 +1730,14 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() && !exact {
+        // Materialize any Stage C (`VICTORY_LAZY_LAND=1`) demand-readback
+        // blocks outside `MAPPING.read()` so neither `views::beside` (which
+        // bypasses `PAGE_NOACCESS`) reads stale pre-GPU bytes nor direct reads
+        // fault while holding `MAPPING.read()`.
+        if size > 0 && crate::watch::has_demand_in(start, size) {
+            crate::watch::pull_demand_range(start, size);
+        }
+        let mapped = if no_wait() && !exact {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
@@ -1674,6 +1748,32 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
+        // Fast path for contiguous physical-page views: grab an `Arc<WholeView>`
+        // under `MAPPING.read()` (~50 ns), then release `MAPPING.read()`
+        // immediately so multi-ms VAES512 hashing and detiling never stall
+        // concurrent `title_memory_remapping()` (`MAPPING.write()`) calls.
+        if size > 0
+            && !through_copy()
+            && by_views()
+            && !crate::watch::has_demand_in(start, size)
+            && let Some((beside_addr, _whole)) = crate::views::beside(start, size)
+        {
+            drop(mapped);
+            let frame = crate::frame::current();
+            last.hashed_frame = frame;
+            // SAFETY: `[beside_addr, beside_addr + size)` is a committed run in
+            // `_whole`'s section kept mapped until `_whole` drops.
+            let tiled = unsafe { std::slice::from_raw_parts(beside_addr as *const u8, size) };
+            let hash = digest(tiled);
+            if last.hash == Some(hash) {
+                return size;
+            }
+            last.hash = Some(hash);
+            found_blind(last);
+            self.detile(tiled);
+            return size;
+        }
+        let _mapped = mapped;
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
@@ -1695,7 +1795,7 @@ impl Staging {
                     return false;
                 }
                 last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                if read.iter().all(|&b| b == 0) && self.buffer_filled.load(AtomicOrdering::Acquire) {
                     return false;
                 }
                 self.detile(read);
@@ -1708,7 +1808,11 @@ impl Staging {
         }
         let frame = crate::frame::current();
         last.hashed_frame = frame;
-        if through_copy() {
+        if through_copy() || (size > 0 && crate::watch::has_demand_in(start, size)) {
+            drop(_mapped);
+            if size > 0 && crate::watch::has_demand_in(start, size) {
+                crate::watch::pull_demand_range(start, size);
+            }
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 if last.hash == Some(hash) {
@@ -1852,6 +1956,7 @@ impl Staging {
                 return;
             }
         }
+        self.buffer_filled.store(true, AtomicOrdering::Release);
     }
 }
 
@@ -1965,15 +2070,27 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len_usize = len as usize;
+    if len_usize > 0 && crate::watch::has_demand_in(at as usize, len_usize) {
+        crate::watch::pull_demand_range(at as usize, len_usize);
+    }
     if len_usize > 0
         && !through_copy()
         && by_views()
-        && let Some(_mapped) = crate::watch::title_memory_reading_now()
-        && crate::views::shown_bytes(at as usize, len_usize) == Some(len)
+        && let Some(mapped) = crate::watch::title_memory_reading_now()
+        && !crate::watch::has_demand_in(at as usize, len_usize)
     {
-        // SAFETY: all `len_usize` bytes are active physical-page views, pinned while `_mapped` is held.
-        let slice = unsafe { std::slice::from_raw_parts(at as *const u8, len_usize) };
-        return fingerprint_slice(slice);
+        if let Some((beside_addr, _whole)) = crate::views::beside(at as usize, len_usize) {
+            drop(mapped);
+            // SAFETY: `[beside_addr, beside_addr + len_usize)` is a committed
+            // run in `_whole`'s section kept mapped until `_whole` drops.
+            let slice = unsafe { std::slice::from_raw_parts(beside_addr as *const u8, len_usize) };
+            return fingerprint_slice(slice);
+        }
+        if crate::views::shown_bytes(at as usize, len_usize) == Some(len) {
+            // SAFETY: all `len_usize` bytes are active physical-page views, pinned while `mapped` is held.
+            let slice = unsafe { std::slice::from_raw_parts(at as *const u8, len_usize) };
+            return fingerprint_slice(slice);
+        }
     }
     let mut print = 0u128;
     READ.with(|read| {
@@ -2052,40 +2169,22 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let size = layout.bytes_from(from) as usize;
     let handoff = !BAKING.get();
     let frame = if handoff { crate::frame::current() } else { 0 };
+    if size > 0 && crate::watch::has_demand_in(memory as usize, size) {
+        crate::watch::pull_demand_range(memory as usize, size);
+    }
     if size > 0
         && !through_copy()
         && by_views()
-        && let Some(_mapped) = crate::watch::title_memory_reading_now()
-        && crate::views::shown_bytes(memory as usize, size) == Some(size as u64)
+        && let Some(mapped) = crate::watch::title_memory_reading_now()
+        && !crate::watch::has_demand_in(memory as usize, size)
     {
-        // SAFETY: all `size` bytes are active physical-page views, pinned while `_mapped` is held.
-        let slice = unsafe { std::slice::from_raw_parts(memory, size) };
-        let same = digest(slice) == held;
-        if same && handoff {
-            let print = if size <= 3 * FINGERPRINT_WINDOW {
-                digest_to_fingerprint(held)
-            } else {
-                fingerprint_slice(slice)
-            };
-            LAST_UNCHANGED_PRINT.set(UnchangedPrint::Pending {
-                at: memory as u64,
-                len: size as u64,
-                frame,
-                print,
-            });
-        }
-        same
-    } else {
-        with_read(size, |read| {
-            if size > 0 && !crate::host::read_into(memory, read) && crate::host::read_there(memory, read) == 0 {
-                return false;
-            }
-            let same = digest(read) == held;
+        let check = |slice: &[u8]| {
+            let same = digest(slice) == held;
             if same && handoff {
                 let print = if size <= 3 * FINGERPRINT_WINDOW {
                     digest_to_fingerprint(held)
                 } else {
-                    fingerprint_slice(read)
+                    fingerprint_slice(slice)
                 };
                 LAST_UNCHANGED_PRINT.set(UnchangedPrint::Pending {
                     at: memory as u64,
@@ -2095,8 +2194,40 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
                 });
             }
             same
-        })
+        };
+        if let Some((beside_addr, _whole)) = crate::views::beside(memory as usize, size) {
+            drop(mapped);
+            // SAFETY: `[beside_addr, beside_addr + size)` is a committed run in
+            // `_whole`'s section kept mapped until `_whole` drops.
+            let slice = unsafe { std::slice::from_raw_parts(beside_addr as *const u8, size) };
+            return check(slice);
+        }
+        if crate::views::shown_bytes(memory as usize, size) == Some(size as u64) {
+            // SAFETY: all `size` bytes are active physical-page views, pinned while `mapped` is held.
+            let slice = unsafe { std::slice::from_raw_parts(memory, size) };
+            return check(slice);
+        }
     }
+    with_read(size, |read| {
+        if size > 0 && !crate::host::read_into(memory, read) && crate::host::read_there(memory, read) == 0 {
+            return false;
+        }
+        let same = digest(read) == held;
+        if same && handoff {
+            let print = if size <= 3 * FINGERPRINT_WINDOW {
+                digest_to_fingerprint(held)
+            } else {
+                fingerprint_slice(read)
+            };
+            LAST_UNCHANGED_PRINT.set(UnchangedPrint::Pending {
+                at: memory as u64,
+                len: size as u64,
+                frame,
+                print,
+            });
+        }
+        same
+    })
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -2460,6 +2591,24 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
+    // When a table-sampled draw (`!PICKING && !BAKING`) creates staging for a
+    // host copy that `ahead` or an earlier upload already filled for the exact
+    // same mip span `first`, seed `last.hash` + `uploaded = true, dirty = false`
+    // so `upload_from` skips recording a duplicate GPU copy and `refresh()`
+    // skips re-detiling unchanged bytes. `buffer_filled = false` guarantees
+    // `require_fill()` forces a detile before any future `CopyTextureRegion`.
+    let seeded_held = if read > 0
+        && PICKING.get().is_none()
+        && !BAKING.get()
+        && !copy.grown.load(AtomicOrdering::Relaxed)
+    {
+        match *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((held_from, held_digest)) if held_from == first => Some(held_digest),
+            _ => None,
+        }
+    } else {
+        None
+    };
     // Always increment `STAGED` 1-to-1 with `Staging` construction so `Drop`
     // balances even if a concurrent staging race discards `candidate`.
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2482,11 +2631,12 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         once: std::sync::atomic::AtomicBool::new(once() && PICKING.get().is_some()),
         bytes: total,
         memory,
-        last: Mutex::default(),
-        dirty: std::sync::atomic::AtomicBool::new(true),
-        uploaded: std::sync::atomic::AtomicBool::new(false),
+        last: Mutex::new(Last { hash: seeded_held, ..Last::default() }),
+        dirty: std::sync::atomic::AtomicBool::new(seeded_held.is_none()),
+        uploaded: std::sync::atomic::AtomicBool::new(seeded_held.is_some()),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
+        buffer_filled: std::sync::atomic::AtomicBool::new(false),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
     let (winner, dropped, won) = {
@@ -2910,6 +3060,21 @@ mod allocation_costs {
         assert!(std::sync::Arc::ptr_eq(&la1, &la2));
         assert!(!std::sync::Arc::ptr_eq(&la1, &lb));
         assert_ne!(la1.size, lb.size);
+        let (sp_a, sp_size) = super::cached_single_plane_layout(&desc_a).expect("single-plane BC7 hit");
+        assert!(std::sync::Arc::ptr_eq(&la1, &sp_a));
+        assert_eq!(sp_size, la1.size);
+        let remembered = super::remember_single_plane_layout(&desc_a, (*la1).clone(), la1.size);
+        assert!(std::sync::Arc::ptr_eq(&la1, &remembered));
+        // Multi-plane depth+stencil format (`DXGI_FORMAT_D24_UNORM_S8_UINT` = 45)
+        // must populate `cached_layout` (plane 0) yet return `None` from `cached_single_plane_layout`.
+        let mut raw_ds = raw_a;
+        raw_ds[8] = 45;
+        // SAFETY: `ResourceDesc` is `#[repr(C)]` 56 bytes matching `[u32; 14]`.
+        let desc_ds: crate::resource::ResourceDesc =
+            unsafe { std::ptr::from_ref(&raw_ds).cast::<crate::resource::ResourceDesc>().read_unaligned() };
+        if super::cached_layout(&desc_ds).is_some() {
+            assert!(super::cached_single_plane_layout(&desc_ds).is_none());
+        }
     }
 
     /// What a texture met for the first time costs, by step, in

@@ -199,7 +199,20 @@ fn heap_ptr(apu: u32, len: usize) -> Option<*mut u8> {
     let heap = heap_read();
     let (&start, &(host, size)) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= size).then_some((host + offset) as *mut u8)
+    offset
+        .checked_add(len)
+        .is_some_and(|end| end <= size)
+        .then_some((host + offset) as *mut u8)
+}
+
+/// Read-only slice of `len` bytes of title memory at a device address, if one
+/// heap block holds them all (avoids creating `&mut [u8]` over shared input buffers).
+#[cfg(feature = "diagnostics")]
+fn heap_slice<'a>(apu: u32, len: usize) -> Option<&'a [u8]> {
+    let ptr = heap_ptr(apu, len)?;
+    // SAFETY: inside a live heap block, which the title and the audio
+    // hardware share like on the console.
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast_const(), len) })
 }
 
 /// `len` bytes of title memory at a device address, if one heap block holds
@@ -789,6 +802,31 @@ fn xma_pool() -> &'static XmaPool {
     POOL.get_or_init(XmaPool::new)
 }
 
+/// Per-pass input buffer mapping cache so decoding multiple frames from the
+/// same XMA input buffer skips repeated `HEAP.read()` + `BTreeMap` lookups.
+#[derive(Default)]
+struct InputMap {
+    apu: u32,
+    len: usize,
+    ptr: *const u8,
+}
+
+impl InputMap {
+    fn resolve(&mut self, apu: u32, len: usize) -> Option<&[u8]> {
+        if !self.ptr.is_null() && self.apu == apu && self.len == len {
+            // SAFETY: validated within this `pump()` pass while the title
+            // keeps the enabled voice's input buffer live.
+            return Some(unsafe { std::slice::from_raw_parts(self.ptr, len) });
+        }
+        let ptr = heap_ptr(apu, len)?.cast_const();
+        self.apu = apu;
+        self.len = len;
+        self.ptr = ptr;
+        // SAFETY: `heap_ptr` validated `len` bytes inside a live APU heap block.
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+}
+
 fn pump(context: Context, voice: &mut Voice) {
     let size = context.field(0, 22, 5);
     if size == 0 {
@@ -799,13 +837,16 @@ fn pump(context: Context, voice: &mut Voice) {
     // could alias blocks the title's audio thread concurrently reads).
     let ring_base = context.get(7);
     let ring_ptr = heap_ptr(ring_base, size as usize * BLOCK_BYTES);
+    let mut input_map = InputMap::default();
     while context.field(1, 31, 1) == 1 {
         // A skipped frame or an input boundary can advance the decoder without
         // producing samples. Publish only complete blocks, except the final
         // padded tail. Limit empty steps so a broken looping voice cannot hold
         // its lock or stall other voices for the whole decoding pass.
         for _ in 0..8 {
-            if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
+            if voice.pcm.len() >= SAMPLES_PER_BLOCK
+                || !decode_with_cache(context, voice, &mut input_map)
+            {
                 break;
             }
         }
@@ -869,7 +910,13 @@ fn pump(context: Context, voice: &mut Voice) {
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
+#[cfg(test)]
 fn decode(context: Context, voice: &mut Voice) -> bool {
+    let mut input_map = InputMap::default();
+    decode_with_cache(context, voice, &mut input_map)
+}
+
+fn decode_with_cache(context: Context, voice: &mut Voice, input_map: &mut InputMap) -> bool {
     let valid = context.field(0, 20, 2);
     if voice.ended {
         // The title can refill either input while the context stays enabled.
@@ -909,7 +956,8 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(data) = input_map.resolve(address & !0x7ff, packets as usize * xma::PACKET_BYTES)
+    else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -999,7 +1047,7 @@ fn dump_input(index: u32, context: Context) {
     }
     let dir = std::path::PathBuf::from(dir);
     let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
-    let input = heap_bytes(
+    let input = heap_slice(
         context.get(5) & !0x7ff,
         context.field(0, 0, 12) as usize * xma::PACKET_BYTES,
     );

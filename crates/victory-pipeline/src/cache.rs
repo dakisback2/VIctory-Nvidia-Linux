@@ -15,6 +15,12 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::new_with_salt(converter, &[], input)
+    }
+
+    /// Computes the identical key as [`CacheKey::new`] over `[salt, input].concat()`
+    /// without allocating a combined buffer.
+    pub fn new_with_salt(converter: &dyn Converter, salt: &[u8], input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         let id = converter.id().as_bytes();
         let ver = converter.version().to_le_bytes();
@@ -28,6 +34,9 @@ impl CacheKey {
             h.update(id);
             h.update(&[0]);
             h.update(&ver);
+        }
+        if !salt.is_empty() {
+            h.update(salt);
         }
         h.update(input);
         CacheKey(h.finalize())
@@ -335,7 +344,20 @@ impl Cache {
         converter: &dyn Converter,
         input: &[u8],
     ) -> Result<(PathBuf, Arc<[u8]>)> {
-        let key = CacheKey::new(converter, input);
+        self.get_or_convert_bytes_salted(converter, &[], input)
+    }
+
+    /// Like [`Cache::get_or_convert_bytes`], hashing `[salt, input]` for the
+    /// cache key (bit-identical to passing `[salt, input].concat()` to
+    /// [`Cache::get_or_convert`]) while passing `input` directly to `converter`
+    /// with zero intermediate concatenation allocation.
+    pub fn get_or_convert_bytes_salted(
+        &self,
+        converter: &dyn Converter,
+        salt: &[u8],
+        input: &[u8],
+    ) -> Result<(PathBuf, Arc<[u8]>)> {
+        let key = CacheKey::new_with_salt(converter, salt, input);
         let shard = self.inner.shard(&key);
         if let Some(bytes) = shard
             .mem
@@ -812,5 +834,32 @@ mod tests {
         }
         assert_eq!(conv.runs.load(Ordering::SeqCst), 1);
         assert_eq!(cache.memory_bytes(), b"SHARED_DXIL_BLOB".len());
+    }
+
+    #[test]
+    fn salted_key_matches_concat_and_shares_disk_cache_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let salt = [0x5Au8; 32];
+        let payload = b"shader_body_bytes";
+        let concat = [&salt[..], payload].concat();
+        assert_eq!(
+            CacheKey::new_with_salt(&conv, &salt, payload),
+            CacheKey::new(&conv, &concat)
+        );
+
+        let (p_salted, bytes) = cache
+            .get_or_convert_bytes_salted(&conv, &salt, payload)
+            .unwrap();
+        assert_eq!(&*bytes, b"SHADER_BODY_BYTES");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+        // Existing `get_or_convert` with concatenated input hits the exact same file.
+        let p_concat = cache.get_or_convert(&conv, &concat).unwrap();
+        assert_eq!(p_concat, p_salted);
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
     }
 }

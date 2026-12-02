@@ -214,11 +214,40 @@ impl Detached {
         &self.host
     }
 
-    /// Releases this list's dynamic descriptor slots once its GPU submission
-    /// has completed, without waiting for the full `bury_lag` allocator delay.
-    pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+    /// Drains this list's dynamic descriptor slots into `out` so a relay wave
+    /// can coalesce and release all completed lists' slots overlapped with
+    /// Copy-Queue DMA.
+    pub(crate) fn take_tables(&mut self, out: &mut Vec<(usize, u32, u32)>) {
+        self._state.take_tables(out);
     }
+}
+
+/// Sorts `(heap, first, count)` dynamic descriptor releases and merges strictly
+/// adjacent spans on the same heap so `HostHeap::release` acquires
+/// `SHADER_HEAPS`, `retire_resources`, and `HostHeap::next` once per contiguous
+/// run instead of once per slab/list.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn coalesce_dynamic_ranges(ranges: &mut Vec<(usize, u32, u32)>) {
+    ranges.retain(|&(_, _, n)| n > 0);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(heap, first, _)| (heap, first));
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (heap, first, n) = ranges[read];
+        let (p_heap, p_first, p_n) = ranges[write];
+        if p_heap == heap
+            && p_first.checked_add(p_n) == Some(first)
+            && let Some(merged) = p_n.checked_add(n)
+        {
+            ranges[write].2 = merged;
+        } else {
+            write += 1;
+            ranges[write] = (heap, first, n);
+        }
+    }
+    ranges.truncate(write + 1);
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -2212,6 +2241,13 @@ impl ValueWait {
             {
                 return true;
             }
+            // Stage C (`VICTORY_LAZY_LAND=1`): pull any armed demand block
+            // covering the waited-on address before reading so GPU-written
+            // wait values are visible even when `VICTORY_SAFE_COPY=0`.
+            let addr = self.address as usize;
+            if crate::watch::has_demand_in(addr, bytes) {
+                crate::watch::pull_demand_range(addr, bytes);
+            }
             // The low `bytes` bytes; the rest stays zero.
             let mut raw = [0u8; 8];
             if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
@@ -2655,5 +2691,39 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn coalesce_dynamic_ranges_merges_adjacent_and_drops_empty() {
+        let mut ranges = vec![
+            (0x2000, 128, 64),
+            (0x1000, 64, 64),
+            (0x1000, 128, 0),
+            (0x1000, 0, 64),
+            (0x1000, 256, 32),
+            (0x2000, 192, 32),
+            (0x1000, 128, 128),
+        ];
+        coalesce_dynamic_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(0x1000, 0, 288), (0x2000, 128, 96)]);
+
+        // Does not merge across distinct heaps or non-adjacent gaps or u32 overflow.
+        let mut edge = vec![
+            (0x1000, u32::MAX - 10, 10),
+            (0x1000, 0, 0),
+            (0x1000, 10, 5),
+            (0x1000, 16, 4),
+            (0x2000, 10, 5),
+        ];
+        coalesce_dynamic_ranges(&mut edge);
+        assert_eq!(
+            edge,
+            vec![
+                (0x1000, 10, 5),
+                (0x1000, 16, 4),
+                (0x1000, u32::MAX - 10, 10),
+                (0x2000, 10, 5),
+            ]
+        );
     }
 }

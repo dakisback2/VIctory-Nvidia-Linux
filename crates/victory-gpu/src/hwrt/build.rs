@@ -405,7 +405,6 @@ impl HwRtManager {
                     }
                 }
             }
-            let geom_keys = geom_keys_from_descs(&host_geoms);
             // If the title requested PERFORM_UPDATE, ensure ALLOW_UPDATE is set
             // so even a first-time fallback rebuild is refittable on subsequent frames.
             let mut cur_base_flags = pb.flags.0 & !PERFORM_UPDATE;
@@ -415,7 +414,7 @@ impl HwRtManager {
 
             // Attempt a spec-compliant DXR 1.1 BLAS PERFORM_UPDATE refit when
             // source exists with ALLOW_UPDATE, identical base flags, and exact
-            // geometry topology parity (no PrebuildInfo COM call needed!).
+            // geometry topology parity (zero-allocation check, no PrebuildInfo COM call).
             let refit_match: Option<(Arc<HostAs>, Arc<HostAs>, i32, u64)> = if pb.was_update_req
                 && refit_on
                 && pb.source_va != 0
@@ -433,7 +432,7 @@ impl HwRtManager {
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
                             == (src_entry.base_flags & !ALLOW_COMPACT)
-                        && src_entry.geom_keys == geom_keys
+                        && geom_keys_match(&src_entry.geom_keys, &host_geoms)
                     {
                         let uf = src_entry.base_flags | PERFORM_UPDATE;
                         let us = src_entry.update_scratch;
@@ -503,6 +502,7 @@ impl HwRtManager {
                         true,
                     )
                 } else {
+                    let geom_keys = geom_keys_from_descs(&host_geoms);
                     let build_flags =
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(cur_base_flags);
                     let allow_update = (cur_base_flags & ALLOW_UPDATE) != 0;
@@ -637,10 +637,10 @@ impl HwRtManager {
         }
 
         // Parallelize pure CPU geometry decoding/validation across worker threads
-        // for multi-BLAS world-load bursts and large multi-geometry BLASes.
+        // for multi-BLAS batches and multi-geometry BLASes (threshold 2).
         let mut jobs: Vec<DecodeJob> = Vec::new();
         let mut outputs: Vec<Mutex<Option<DecodeOut>>> = Vec::new();
-        if builds.len() >= 4 || builds.iter().any(|b| b.geometries.len() >= 4) {
+        if builds.len() >= 2 || builds.iter().any(|b| b.geometries.len() >= 2) {
             for (build_i, b) in builds.iter().enumerate() {
                 if b.dest_va == 0 || b.is_tlas {
                     continue;
@@ -707,7 +707,7 @@ impl HwRtManager {
                     }
                 }
             }
-            if jobs.len() >= 4 {
+            if jobs.len() >= 2 {
                 outputs = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
                 crate::land::each_under(jobs.len(), &|j| {
                     let res = match jobs[j] {
@@ -1209,19 +1209,9 @@ impl HwRtManager {
             // `as_map` or emitting any GPU barriers/dispatches on shared buffers
             // (`dst_inst_buf` / `pool.stats`), so an early return can neither expose
             // an unbuilt TLAS to trace shaders nor leave a shared buffer in a non-UAV state.
-            let prebuild_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                Flags: flags,
-                NumDescs: if has_instances { n } else { 0 },
-                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                    InstanceDescs: 0,
-                },
-            };
-            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-            // SAFETY: valid inputs and out pointer (`InstanceDescs` is ignored by prebuild query).
-            unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&prebuild_inputs, &mut info) };
-            let Some(scratch) = self.ensure_scratch(list, info.ScratchDataSizeInBytes) else {
+            let num_descs = if has_instances { n } else { 0 };
+            let (result_bytes, scratch_bytes) = self.tlas_prebuild_info(flags, num_descs);
+            let Some(scratch) = self.ensure_scratch(list, scratch_bytes) else {
                 return;
             };
 
@@ -1318,13 +1308,13 @@ impl HwRtManager {
             let Some(dest_as) = self.alloc_or_reuse_as(
                 b.dest_va,
                 AsKind::Tlas,
-                info.ResultDataMaxSizeInBytes,
+                result_bytes,
                 256,
                 allow_update,
                 flags.0,
                 0,
                 Vec::new(),
-                prebuild_inputs.NumDescs,
+                num_descs,
                 false,
             ) else {
                 if remap_ready
@@ -1949,16 +1939,29 @@ impl HwRtManager {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
-        let mut is_blas = false;
         let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
                 existing.last_used_ms.store(crate::host::coarse_ms(), Ordering::Relaxed);
-                is_blas = existing.kind == AsKind::Blas;
+                let is_blas = existing.kind == AsKind::Blas;
+                let gpu_va = existing.gpu_va;
                 // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
                 // so a future build/update at `src` allocates a fresh buffer without
                 // mutating `dest`!
                 let old = map.insert(dest, existing);
+                if is_blas {
+                    self.table_delta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note_insert(dest, gpu_va);
+                    self.as_map_version.fetch_add(1, Ordering::Release);
+                } else if old.as_ref().is_some_and(|o| o.kind == AsKind::Blas) {
+                    self.table_delta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note_evict();
+                    self.as_map_version.fetch_add(1, Ordering::Release);
+                }
                 STATS[4].fetch_add(1, Ordering::Relaxed);
                 old
             } else {
@@ -1966,8 +1969,5 @@ impl HwRtManager {
             }
         };
         drop(replaced);
-        if is_blas {
-            self.as_map_version.fetch_add(1, Ordering::Release);
-        }
     }
 }

@@ -105,39 +105,83 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
-/// Memory a submission's sends come from, mapped.
+/// Memory a submission's sends come from, mapped (either SysRAM `UPLOAD` or
+/// device-local ReBAR `GPU_UPLOAD` when `on_card` is true).
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    on_card: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if self.on_card {
+            BAR_SEND_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+        }
+    }
+}
 
-/// At most this much is kept (of the card's memory, with [`on_card`], or
-/// system RAM otherwise). Keeping 768 MiB on >32 GiB hosts prevents per-frame
-/// upload-buffer thrashing across 16+ in-flight submissions (`landed_lag`).
+/// What submissions that have run gave back (SysRAM `UPLOAD` heap).
+static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+/// What submissions that have run gave back (`GPU_UPLOAD` ReBAR VRAM heap).
+static SPARE_BAR: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+/// Live VRAM bytes across all active and pooled `GPU_UPLOAD` BAR send buffers.
+static BAR_SEND_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const BAR_POOL_MOST: u64 = 384 << 20;
+const BAR_POOL_PRESSURED: u64 = 192 << 20;
+
+/// Live VRAM bytes currently held by `VICTORY_SEND_BAR=1` send buffers.
+pub(super) fn bar_vram_bytes() -> u64 {
+    BAR_SEND_BYTES.load(Ordering::Relaxed)
+}
+
+/// At most this much SysRAM upload memory is kept. Keeping 768 MiB on >32 GiB
+/// hosts prevents per-frame upload-buffer thrashing across 16+ in-flight
+/// submissions (`landed_lag`).
 fn kept() -> u64 {
-    if on_card() || crate::residency::limited_host_ram() {
+    if crate::residency::limited_host_ram() {
         256 << 20
     } else {
         768 << 20
     }
 }
 
-/// Drops idle upload buffers kept in [`SPARE`] and idle VRAM staging buffers
-/// kept in [`VRAM_STAGES`] when host/card memory is pressured.
+/// Drops idle upload buffers kept in [`SPARE`], idle BAR upload buffers kept
+/// in [`SPARE_BAR`], and idle VRAM staging buffers kept in [`VRAM_STAGES`]
+/// when host/card memory is pressured.
 pub(super) fn trim_spare() {
     let freed = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *spare)
     };
     drop(freed);
+    trim_bar_spare_to(0);
     trim_vram_stages_to(0);
+}
+
+/// Trims idle pooled `GPU_UPLOAD` BAR send buffers in [`SPARE_BAR`] down to at
+/// most `max_bytes` outside the lock.
+pub(crate) fn trim_bar_spare_to(max_bytes: u64) {
+    let mut evicted = Vec::new();
+    {
+        let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+        if max_bytes == 0 {
+            evicted = std::mem::take(&mut *spare);
+        } else {
+            let mut total: u64 = spare.iter().map(|m| m.size).sum();
+            while total > max_bytes && !spare.is_empty() {
+                let old = spare.remove(0);
+                total = total.saturating_sub(old.size);
+                evicted.push(old);
+            }
+        }
+    }
+    drop(evicted);
 }
 
 /// Private device-local `DEFAULT` staging buffer used by async Copy-Queue H2D
@@ -247,10 +291,68 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+fn bar_room_available(host: &Host, alloc: u64) -> bool {
+    if crate::residency::pressured() {
+        return false;
+    }
+    if BAR_SEND_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_POOL_MOST {
+        return false;
+    }
+    host.video_memory()
+        .is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used + alloc) * 100 < u128::from(budget) * 82)
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    if on_card() {
+        // Power-of-two BAR buckets starting at 1 MiB (instead of 8 MiB) let 20+
+        // in-flight submissions fit in ~64–128 MiB of VRAM with zero churn.
+        let alloc = size.max(1 << 20).next_power_of_two();
+        let max_reuse = alloc.saturating_mul(4);
+        {
+            let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+            let fit = spare
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.size >= size && m.size <= max_reuse)
+                .min_by_key(|(_, m)| m.size)
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    (BAR_SEND_BYTES.load(Ordering::Relaxed).saturating_add(alloc) > BAR_POOL_MOST)
+                        .then(|| {
+                            spare
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, m)| m.size >= size)
+                                .min_by_key(|(_, m)| m.size)
+                                .map(|(i, _)| i)
+                        })
+                        .flatten()
+                });
+            if let Some(i) = fit {
+                return Some(spare.swap_remove(i));
+            }
+        }
+        if bar_room_available(host, alloc)
+            && let Some((buffer, data)) = host.mapped_card_buffer_local(alloc, false)
+        {
+            BAR_SEND_BYTES.fetch_add(alloc, Ordering::Relaxed);
+            name(&buffer, || format!("bytes a submission sends up (BAR {alloc:#x})"));
+            return Some(Memory {
+                buffer,
+                data: data as usize,
+                size: alloc,
+                on_card: true,
+            });
+        }
+    }
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.size >= size)
+            .min_by_key(|(_, m)| m.size)
+            .map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
@@ -258,22 +360,44 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
-    };
+    let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        on_card: false,
     })
 }
 
-/// The submission has run: keep recently used upload buffers up to [`kept`],
-/// evicting the oldest entries first and dropping COM resources outside the lock.
+/// The submission has run: keep recently used upload/BAR buffers up to their
+/// respective caps, evicting the oldest entries first and dropping COM resources
+/// outside the lock.
 pub(super) fn give_back(memory: Memory) {
+    if memory.on_card {
+        if crate::residency::pressured() {
+            drop(memory);
+            return;
+        }
+        let limit = if keep_freed() {
+            BAR_POOL_MOST
+        } else {
+            BAR_POOL_PRESSURED
+        };
+        let mut evicted = Vec::new();
+        {
+            let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+            spare.push(memory);
+            let mut total: u64 = spare.iter().map(|m| m.size).sum();
+            while total > limit && !spare.is_empty() {
+                let old = spare.remove(0);
+                total = total.saturating_sub(old.size);
+                evicted.push(old);
+            }
+        }
+        drop(evicted);
+        return;
+    }
     let limit = kept();
     let mut evicted = Vec::new();
     {
@@ -310,6 +434,46 @@ pub(super) struct Own {
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
+
+/// Packs short dirty ranges (`short(a, b - a)`) from CPU-side mapping `from`
+/// into Write-Combined `UPLOAD`/`GPU_UPLOAD` memory `to` via a 64-byte-aligned
+/// 4 KiB L1 stack staging buffer so WC memory receives full cache-line streaming
+/// writes instead of 8-byte scalar stores.
+///
+/// # Safety
+/// - `from + offset` must be readable for every 4-byte word in every short range of `ranges`.
+/// - `to` must point to writable non-overlapping memory with exact room for every
+///   `[offset, word]` pair produced by `ranges`.
+unsafe fn pack_short_pairs_wc(from: usize, ranges: &[(usize, usize)], mut to: *mut [u32; 2]) {
+    #[repr(align(64))]
+    struct PairStage([[u32; 2]; 512]);
+    let mut stage = PairStage([[0u32; 2]; 512]);
+    let mut staged = 0usize;
+    for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
+        let mut offset = a;
+        while offset < b {
+            // SAFETY: caller guarantees `from + offset` is readable for 4 bytes.
+            let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+            stage.0[staged] = [offset as u32, word];
+            staged += 1;
+            if staged == stage.0.len() {
+                // SAFETY: caller guarantees `to` has room for every staged pair.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stage.0.as_ptr(), to, staged);
+                    to = to.add(staged);
+                }
+                staged = 0;
+            }
+            offset += 4;
+        }
+    }
+    if staged > 0 {
+        // SAFETY: caller guarantees `to` has room for the final `staged` pairs.
+        unsafe {
+            std::ptr::copy_nonoverlapping(stage.0.as_ptr(), to, staged);
+        }
+    }
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)]) -> Option<Own> {
@@ -354,7 +518,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
         return None;
     }
     let memory = memory(host, at)?;
-    const COPY_CHUNK: usize = 256 << 10;
+    const COPY_CHUNK: usize = 128 << 10;
     let mut move_jobs: Vec<(usize, usize, usize)> = Vec::new();
     for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
@@ -395,23 +559,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
     let total_jobs = n_work + move_batches.len();
     // Run scatter-pair packing and bulk copies together in one parallel wave on
     // the `victory-under` pool (eliminates the second thread-pool barrier).
+    // Stage scatter pairs in a 64-byte-aligned 4 KiB L1 stack buffer and flush
+    // in sequential bursts so Write-Combined `UPLOAD`/`GPU_UPLOAD` BAR memory
+    // receives full cache-line streaming writes instead of 8-byte scalar stores.
     let run_job = |i: usize| {
         if i < n_work {
             let (from, ranges, to) = work[i];
-            let mut to = to as *mut [u32; 2];
-            for &(a, b) in ranges.iter().filter(|r| short(r)) {
-                for offset in (a..b).step_by(4) {
-                    // SAFETY: inside the copy's mapping (its CPU side, which
-                    // the thread that asked, and waits, alone writes in these
-                    // ranges) and inside the memory, which has room for every
-                    // pair, a piece of work's behind the last one's.
-                    unsafe {
-                        let word = ((from + offset) as *const u32).read_unaligned();
-                        to.write([offset as u32, word]);
-                        to = to.add(1);
-                    }
-                }
-            }
+            // SAFETY: `from` is inside the copy's CPU-side mapping (exclusively
+            // read here) and `to` points inside `memory.data` with exact room
+            // reserved for every pair in `ranges`, disjoint across jobs.
+            unsafe { pack_short_pairs_wc(from, ranges, to as *mut [u32; 2]) };
         } else {
             for &(src, dst, len) in &move_jobs[move_batches[i - n_work].clone()] {
                 // SAFETY: non-overlapping CPU-side mapping and submission upload buffer.
@@ -461,9 +618,10 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
         rehashed: &[*mut std::ffi::c_void],
     ) {
-        // SAFETY: `self.memory.buffer` is an UPLOAD heap (`GENERIC_READ`), so
-        // no `COPY_SOURCE -> NON_PIXEL_SHADER_RESOURCE` transition is needed.
-        unsafe { self.record_from(host, list, dirty, rehashed, &self.memory.buffer, false) };
+        // SAFETY: `self.memory.buffer` is either an `UPLOAD` heap (`GENERIC_READ`,
+        // no transition needed) or a `GPU_UPLOAD` BAR buffer (`COMMON`, transitions
+        // `COPY_SOURCE -> NON_PIXEL_SHADER_RESOURCE` when both runs and pairs exist).
+        unsafe { self.record_from(host, list, dirty, rehashed, &self.memory.buffer, self.memory.on_card) };
     }
 
     /// As [`Self::record`], reading bulk runs and `SCATTER` word pairs from
@@ -570,6 +728,55 @@ mod tests {
             give_vram_stage(reused);
         }
         trim_vram_stages_to(0);
+        // SAFETY: plain device-removed query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn bar_send_pool_accounts_bytes_and_stages_pairs() {
+        // 1. Pure check of 64-byte-aligned 4 KiB L1 PairStage packing across >512 pairs
+        //    (multiple full-stage flushes + partial tail flush + skipping long runs).
+        let src_words: Vec<u32> = (0..1200u32).map(|i| 0xA500_0000 ^ i.wrapping_mul(2654435761)).collect();
+        let src_bytes: Vec<u8> = src_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Mix short ranges (1..4 words = 4..16 B) totaling 600 words with one long 1024 B run (skipped).
+        let mut ranges = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..300usize {
+            let off = i * 8; // 2 words = 8 B (short)
+            ranges.push((off, off + 8));
+            expected.push([off as u32, src_words[i * 2]]);
+            expected.push([(off + 4) as u32, src_words[i * 2 + 1]]);
+        }
+        // Long range >= 256 B must be skipped by `pack_short_pairs_wc`.
+        ranges.push((2400, 3424));
+        // Tail words past the 512-pair flush boundary.
+        for i in 0..50usize {
+            let off = 3424 + i * 4;
+            ranges.push((off, off + 4));
+            expected.push([off as u32, src_words[off / 4]]);
+        }
+        let mut dst = vec![[0u32; 2]; expected.len()];
+        // SAFETY: `src_bytes` covers all offsets in `ranges` and `dst` has exact capacity.
+        unsafe { pack_short_pairs_wc(src_bytes.as_ptr() as usize, &ranges, dst.as_mut_ptr()) };
+        assert_eq!(dst, expected);
+
+        // 2. Live RTX 5080 D3D12 HW check: `mapped_card_buffer_local` + `BAR_SEND_BYTES`
+        //    + `give_back` + `trim_bar_spare_to(0)` accounting.
+        let Some(host) = host() else { return };
+        const TEST_BAR_BYTES: u64 = 1 << 20;
+        let Some((buf, data)) = host.mapped_card_buffer_local(TEST_BAR_BYTES, true) else {
+            return;
+        };
+        BAR_SEND_BYTES.fetch_add(TEST_BAR_BYTES, Ordering::Relaxed);
+        let mem = Memory {
+            buffer: buf,
+            data: data as usize,
+            size: TEST_BAR_BYTES,
+            on_card: true,
+        };
+        assert!(bar_vram_bytes() >= TEST_BAR_BYTES);
+        give_back(mem);
+        trim_bar_spare_to(0);
         // SAFETY: plain device-removed query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }

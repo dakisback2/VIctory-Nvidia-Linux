@@ -1325,3 +1325,161 @@ fn dpp_guards_inactive_source_lane() {
         lowered.safe_lane_guards
     );
 }
+
+#[test]
+fn wave64_readlane_uniform_fast_path_and_wave32_ballot_trim() {
+    let lower_cs = |words: &[u32], wave64: bool, threads: [u32; 3], host_wave: u32| {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (2 << 1),
+                threads,
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, wave64, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let prev = super::TEST_HOST_WAVE.replace(Some(host_wave));
+        let lowered = lower(&parts).unwrap();
+        super::TEST_HOST_WAVE.set(prev);
+        lowered
+    };
+
+    // 1. Wave64-on-wave32: reading lane 63 of a uniform VGPR (`v1 = s6`, with `v_readlane v0, 31`
+    //    only to trigger exchange mode) must bypass LDS exchange completely (no extra barrier/LDS).
+    let single_div = [
+        (0xD5u32 << 24) | (0x360u32 << 16) | 6,
+        256 | (159u32 << 9), // v_readlane_b32 s6, v0, 31
+        0x7E04_0206,         // v_mov_b32 v2, s6
+        0xD834_0000,
+        0x0000_0200,
+        S_ENDPGM,
+    ];
+    let with_uniform_readlane = [
+        (0xD5u32 << 24) | (0x360u32 << 16) | 6,
+        256 | (159u32 << 9), // v_readlane_b32 s6, v0, 31 (divergent -> 1 exchange)
+        0x7E02_0206,         // v_mov_b32 v1, s6 (uniform across all 64 lanes!)
+        (0xD5u32 << 24) | (0x360u32 << 16) | 7,
+        257 | (191u32 << 9), // v_readlane_b32 s7, v1, 63 (uniform VGPR -> 0 extra exchanges!)
+        0x7E04_0207,
+        0xD834_0000,
+        0x0000_0200,
+        S_ENDPGM,
+    ];
+    let base_out = lower_cs(&single_div, true, [64, 1, 1], 32);
+    let uni_out = lower_cs(&with_uniform_readlane, true, [64, 1, 1], 32);
+    assert_eq!(
+        uni_out.dxil.len(),
+        base_out.dxil.len(),
+        "uniform VGPR v_readlane_b32 must bypass LDS exchange completely"
+    );
+
+    // 2. Wave32 host trims dead upper-half ballot extract/select while preserving safe_lane_guards.
+    let w32_words = [
+        (0xD5u32 << 24) | (0x360u32 << 16) | 4,
+        256 | (133u32 << 9), // v_readlane_b32 s4, v0, 5
+        0x7E02_0204,
+        0xD834_0000,
+        0x0000_0100,
+        S_ENDPGM,
+    ];
+    let w32_on_32 = lower_cs(&w32_words, false, [32, 1, 1], 32);
+    let w32_on_64 = lower_cs(&w32_words, false, [32, 1, 1], 64);
+    assert!(w32_on_32.safe_lane_guards > 0);
+    assert!(
+        w32_on_32.dxil.len() <= w32_on_64.dxil.len(),
+        "wave32 host ballot trim should not grow DXIL (w32={} B vs w64={} B)",
+        w32_on_32.dxil.len(),
+        w32_on_64.dxil.len()
+    );
+}
+
+#[test]
+fn v_perm_b32_constant_sgpr_folds_to_static_permute() {
+    let lower_perm = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap()
+    };
+
+    // Constant selector held in SGPR s4 (`s_mov_b32 s4, 0x05040100; v_perm_b32 v3, v1, v2, s4`)
+    // vs truly dynamic VGPR selector (`v_perm_b32 v3, v1, v2, v0`).
+    let const_sgpr = [
+        0xBE84_03FFu32,
+        0x0504_0100, // s_mov_b32 s4, 0x05040100
+        0x7E02_02FF,
+        0x817F_34AB, // v_mov_b32 v1, 0x817F34AB
+        0x7E04_02FF,
+        0xFE01_56CD, // v_mov_b32 v2, 0xFE0156CD
+        0xD744_0003,
+        257 | (258 << 9) | (4 << 18), // v_perm_b32 v3, v1, v2, s4
+        0x3408_0082,
+        0xD834_0000,
+        0x0000_0304,
+        S_ENDPGM,
+    ];
+    let dyn_vgpr = [
+        0x7E02_02FFu32,
+        0x817F_34AB,
+        0x7E04_02FF,
+        0xFE01_56CD,
+        0xD744_0003,
+        257 | (258 << 9) | (256 << 18), // v_perm_b32 v3, v1, v2, v0
+        0x3408_0082,
+        0xD834_0000,
+        0x0000_0304,
+        S_ENDPGM,
+    ];
+    let k_out = lower_perm(&const_sgpr);
+    let d_out = lower_perm(&dyn_vgpr);
+    assert!(
+        k_out.dxil.len() + 200 < d_out.dxil.len(),
+        "constant SGPR selector must fold to static permute (const={} B vs dynamic={} B)",
+        k_out.dxil.len(),
+        d_out.dxil.len()
+    );
+}

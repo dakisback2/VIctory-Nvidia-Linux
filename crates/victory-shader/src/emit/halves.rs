@@ -25,18 +25,12 @@ impl<'a> Lower<'a> {
         let mut seen = HashSet::from([value]);
         let mut todo = vec![value];
         while let Some(value) = todo.pop() {
-            let k = value.0 as usize;
-            if let Some(puses) = idx.phi_uses.get(k) {
-                for &pv in puses {
-                    if seen.insert(pv) {
-                        todo.push(pv);
-                    }
+            for &pv in idx.phi_uses(value) {
+                if seen.insert(pv) {
+                    todo.push(pv);
                 }
             }
-            let Some(iuses) = idx.inst_uses.get(k) else {
-                continue;
-            };
-            for &(bi, ii) in iuses {
+            for &(bi, ii) in idx.inst_uses(value) {
                 let i = &p.blocks[bi as usize].insts[ii as usize];
                 let operands = crate::ir::operand_reads(p, i);
                 let regs: Vec<Reg> = i
@@ -123,12 +117,12 @@ impl<'a> Lower<'a> {
                     (i.name().starts_with("buffer_") && i.name().contains("_format_d16_"))
                         || self.format_load_read_as_halves(i)
                 });
-            for leaf in d.source.leaves() {
+            d.source.visit_leaves(&mut |leaf| {
                 let Source::Loaded { load, .. } = leaf else {
-                    continue;
+                    return;
                 };
                 let Some(a) = self.scalar.get(load) else {
-                    continue;
+                    return;
                 };
                 if a.dynamic.is_some() {
                     if let Some(rp) = self.x.native.layout.get(a.param)
@@ -143,7 +137,7 @@ impl<'a> Lower<'a> {
                         other.insert(place);
                     }
                 }
-            }
+            });
         }
         halves.retain(|p| !other.contains(p) && !picked.contains(&p.0));
         halves

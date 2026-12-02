@@ -1257,7 +1257,18 @@ fn mapped(from: usize, to: usize, known: &mut MappedPages) -> bool {
             known.last = page;
             return true;
         }
-        let src = (page * PAGE).max(from) as *const u8;
+        let page_va = page * PAGE;
+        // Stage C (`VICTORY_LAZY_LAND=1`): an armed `PAGE_NOACCESS` demand
+        // block is guaranteed mapped (and unmap disarms it); report mapped
+        // lock-free without probing so we neither trigger spurious VRAM pulls
+        // nor misclassify it as unmapped under `ReadProcessMemory`.
+        if crate::watch::has_demand_in(page_va, PAGE) {
+            known.ring[slot] = page;
+            known.pages.insert(page);
+            known.last = page;
+            return true;
+        }
+        let src = page_va.max(from) as *const u8;
         let mut byte = 0u8;
         let there = if known.safe_copy {
             // SAFETY: 1-byte destination on stack; unmapped source returns false via VEH.

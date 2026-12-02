@@ -529,12 +529,44 @@ struct Lower<'a> {
     /// `computed_with`, and `sized_view` so large shaders never scan `p.blocks`
     /// quadratically per `s_load`.
     val_uses: std::cell::OnceCell<ValUses>,
+    /// Lazily-built O(D + S) index of descriptor load uses, same-address scalar
+    /// twins, and sampler loads so `descriptor_data` never scans `descriptors`
+    /// quadratically per `s_load`.
+    desc_uses: std::cell::OnceCell<DescUseIndex>,
 }
 
 pub(super) struct ValUses {
     pub(super) phi_used: Vec<bool>,
-    pub(super) phi_uses: Vec<Vec<Value>>,
-    pub(super) inst_uses: Vec<Vec<(u32, u32)>>,
+    phi_off: Vec<u32>,
+    phi_data: Vec<Value>,
+    inst_off: Vec<u32>,
+    inst_data: Vec<(u32, u32)>,
+}
+
+impl ValUses {
+    #[inline]
+    pub(super) fn phi_uses(&self, v: Value) -> &[Value] {
+        let k = v.0 as usize;
+        if k + 1 >= self.phi_off.len() {
+            return &[];
+        }
+        &self.phi_data[self.phi_off[k] as usize..self.phi_off[k + 1] as usize]
+    }
+
+    #[inline]
+    pub(super) fn inst_uses(&self, v: Value) -> &[(u32, u32)] {
+        let k = v.0 as usize;
+        if k + 1 >= self.inst_off.len() {
+            return &[];
+        }
+        &self.inst_data[self.inst_off[k] as usize..self.inst_off[k + 1] as usize]
+    }
+}
+
+pub(super) struct DescUseIndex {
+    pub(super) load_use: HashMap<Site, (Site, u8)>,
+    pub(super) twin_use: HashMap<(crate::resource::Address, &'static str), (Site, u8)>,
+    pub(super) sampler_loads: HashSet<Site>,
 }
 
 /// Whether lanes entering a pixel-shader IR block have already executed a
@@ -1529,6 +1561,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             val_uses: std::cell::OnceCell::new(),
+            desc_uses: std::cell::OnceCell::new(),
         }
     }
 
@@ -2229,33 +2262,118 @@ impl<'a> Lower<'a> {
                 }
             }
             let mut phi_used = vec![false; max_id];
-            let mut phi_uses: Vec<Vec<Value>> = vec![Vec::new(); max_id];
-            let mut inst_uses: Vec<Vec<(u32, u32)>> = vec![Vec::new(); max_id];
-            for (bi, b) in self.x.p.blocks.iter().enumerate() {
+            let mut phi_off = vec![0u32; max_id + 1];
+            let mut inst_off = vec![0u32; max_id + 1];
+            for b in &self.x.p.blocks {
                 for p in &b.phis {
-                    for &a in &p.args {
+                    for (ai, &a) in p.args.iter().enumerate() {
                         let k = a.0 as usize;
                         phi_used[k] = true;
-                        let list = &mut phi_uses[k];
-                        if list.last().copied() != Some(p.value) {
-                            list.push(p.value);
+                        if !p.args[..ai].contains(&a) {
+                            phi_off[k + 1] += 1;
+                        }
+                    }
+                }
+                for i in &b.insts {
+                    for (ri, &(_, r)) in i.reads.iter().enumerate() {
+                        if !i.reads[..ri].iter().any(|&(_, prev)| prev == r) {
+                            inst_off[r.0 as usize + 1] += 1;
+                        }
+                    }
+                }
+            }
+            for k in 0..max_id {
+                phi_off[k + 1] += phi_off[k];
+                inst_off[k + 1] += inst_off[k];
+            }
+            let mut phi_data = vec![Value(0); phi_off[max_id] as usize];
+            let mut inst_data = vec![(0u32, 0u32); inst_off[max_id] as usize];
+            let mut phi_cur = phi_off[..max_id].to_vec();
+            let mut inst_cur = inst_off[..max_id].to_vec();
+            for (bi, b) in self.x.p.blocks.iter().enumerate() {
+                for p in &b.phis {
+                    for (ai, &a) in p.args.iter().enumerate() {
+                        if !p.args[..ai].contains(&a) {
+                            let k = a.0 as usize;
+                            let pos = phi_cur[k] as usize;
+                            phi_data[pos] = p.value;
+                            phi_cur[k] += 1;
                         }
                     }
                 }
                 for (ii, i) in b.insts.iter().enumerate() {
                     let site = (bi as u32, ii as u32);
-                    for &(_, r) in &i.reads {
-                        let list = &mut inst_uses[r.0 as usize];
-                        if list.last().copied() != Some(site) {
-                            list.push(site);
+                    for (ri, &(_, r)) in i.reads.iter().enumerate() {
+                        if !i.reads[..ri].iter().any(|&(_, prev)| prev == r) {
+                            let k = r.0 as usize;
+                            let pos = inst_cur[k] as usize;
+                            inst_data[pos] = site;
+                            inst_cur[k] += 1;
                         }
                     }
                 }
             }
             ValUses {
                 phi_used,
-                phi_uses,
-                inst_uses,
+                phi_off,
+                phi_data,
+                inst_off,
+                inst_data,
+            }
+        })
+    }
+
+    /// Lazily-built O(D + S) lookup tables for `descriptor_data` and
+    /// `unused_descriptor_kind`.
+    pub(super) fn desc_uses(&self) -> &DescUseIndex {
+        self.desc_uses.get_or_init(|| {
+            use std::collections::hash_map::Entry;
+            let x = self.x;
+            let mut raw_use: HashMap<Site, ((Site, u8), bool)> = HashMap::new();
+            let mut sampler_loads: HashSet<Site> = HashSet::new();
+            for d in &x.res.descriptors {
+                match d.role {
+                    Role::Resource => {
+                        let non_smem =
+                            !matches!(x.p.blocks[d.site.0].insts[d.site.1].fields, Fields::Smem { .. });
+                        d.source.visit_leaves(&mut |l| {
+                            if let Source::Loaded { load, first } = *l {
+                                match raw_use.entry(load) {
+                                    Entry::Vacant(e) => {
+                                        e.insert(((d.site, first), non_smem));
+                                    }
+                                    Entry::Occupied(mut e) => {
+                                        if non_smem && !e.get().1 {
+                                            e.insert(((d.site, first), true));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Role::Sampler => {
+                        d.source.visit_leaves(&mut |l| {
+                            if let Source::Loaded { load, .. } = *l {
+                                sampler_loads.insert(load);
+                            }
+                        });
+                    }
+                }
+            }
+            let load_use: HashMap<Site, (Site, u8)> =
+                raw_use.into_iter().map(|(k, (v, _))| (k, v)).collect();
+            let mut twin_use: HashMap<(crate::resource::Address, &'static str), (Site, u8)> =
+                HashMap::new();
+            for &(s, a) in &x.res.scalar {
+                if let Some(&u) = load_use.get(&s) {
+                    let name = x.p.blocks[s.0].insts[s.1].name();
+                    twin_use.entry((a, name)).or_insert(u);
+                }
+            }
+            DescUseIndex {
+                load_use,
+                twin_use,
+                sampler_loads,
             }
         })
     }
@@ -2268,11 +2386,9 @@ impl<'a> Lower<'a> {
         if idx.phi_used.get(k).copied().unwrap_or(false) {
             return true;
         }
-        idx.inst_uses.get(k).is_some_and(|uses| {
-            uses.iter().any(|&(bi, ii)| {
-                let i = &self.x.p.blocks[bi as usize].insts[ii as usize];
-                matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-            })
+        idx.inst_uses(v).iter().any(|&(bi, ii)| {
+            let i = &self.x.p.blocks[bi as usize].insts[ii as usize];
+            matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
         })
     }
 
@@ -2292,10 +2408,7 @@ impl<'a> Lower<'a> {
         }
         seen.insert(v, depth);
         let idx = self.val_uses();
-        let Some(uses) = idx.inst_uses.get(v.0 as usize) else {
-            return false;
-        };
-        uses.iter().any(|&(bi, ii)| {
+        idx.inst_uses(v).iter().any(|&(bi, ii)| {
             let i = &self.x.p.blocks[bi as usize].insts[ii as usize];
             let name = i.name();
             let moves = matches!(
@@ -2396,8 +2509,7 @@ impl<'a> Lower<'a> {
         let dword = |k: u8| inst.write(Reg::S(code + k));
         let read = |v: Value| {
             let k = v.0 as usize;
-            idx.phi_used.get(k).copied().unwrap_or(false)
-                || idx.inst_uses.get(k).is_some_and(|u| !u.is_empty())
+            idx.phi_used.get(k).copied().unwrap_or(false) || !idx.inst_uses(v).is_empty()
         };
         let only = |allowed: &[u8]| {
             (0..count as u8).all(|k| allowed.contains(&k) || !dword(k).is_some_and(read))
@@ -2406,13 +2518,11 @@ impl<'a> Lower<'a> {
             8 => {
                 const HEIGHT: u32 = 16 << 16 | 14;
                 let v = dword(2)?;
-                let height = idx.inst_uses.get(v.0 as usize).is_some_and(|uses| {
-                    uses.iter().any(|&(bi, ii)| {
-                        let i = &self.x.p.blocks[bi as usize].insts[ii as usize];
-                        i.name() == "s_bfe_u32"
-                            && matches!(&i.fields, Fields::Sop { src, .. }
-                                if matches!(src.get(1), Some(Operand::Literal(HEIGHT))))
-                    })
+                let height = idx.inst_uses(v).iter().any(|&(bi, ii)| {
+                    let i = &self.x.p.blocks[bi as usize].insts[ii as usize];
+                    i.name() == "s_bfe_u32"
+                        && matches!(&i.fields, Fields::Sop { src, .. }
+                            if matches!(src.get(1), Some(Operand::Literal(HEIGHT))))
                 });
                 (height && only(&[1, 2, 3])).then_some(true)
             }

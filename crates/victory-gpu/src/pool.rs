@@ -86,18 +86,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(limit, Ordering::Relaxed);
     SPARES_LARGE.store(large_limit, Ordering::Relaxed);
     SPARES_BUF.store(buf_limit, Ordering::Relaxed);
-    // Trim host-side cached local UAV and send VRAM-stage pools outside any
-    // pool mutex BEFORE reclaiming `BUFFERS`, so excess buffers return to
-    // `BUFFERS` and empty 16 MiB heaps release cleanly under VRAM pressure.
-    let (local_uav_cap, send_stage_cap) = if limit == 0 {
-        (0u64, 0u64)
+    // Trim host-side cached local UAV, send VRAM-stage, and send BAR pools
+    // outside any pool mutex BEFORE reclaiming `BUFFERS`, so excess buffers
+    // return to `BUFFERS` and empty 16 MiB heaps release cleanly under VRAM pressure.
+    let (local_uav_cap, send_stage_cap, send_bar_cap) = if limit == 0 {
+        (0u64, 0u64, 0u64)
     } else if limit >= SPARE_KEPT {
-        (128 << 20, 256 << 20)
+        (128 << 20, 256 << 20, 384 << 20)
     } else {
-        (32 << 20, 192 << 20)
+        (32 << 20, 192 << 20, 192 << 20)
     };
     crate::host::trim_spare_local_uavs_to(local_uav_cap);
     crate::host::trim_vram_stages_to(send_stage_cap);
+    crate::host::trim_bar_spare_to(send_bar_cap);
     let tick = now();
     // Collect freed heaps/buffers under the pool lock and retire/drop them
     // outside the lock so reclamation never stalls concurrent allocations or

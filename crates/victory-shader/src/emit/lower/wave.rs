@@ -938,22 +938,35 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
+        let host = super::host_max_wave();
+        let wave32_host = host > 0 && host <= 32;
         // the lanes that are here, when not all are
         let here = (!every).then(|| {
             self.s.flags |= flags::WAVE_OPS;
             let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
             let yes = self.s.m.bool(true);
             let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
-            (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1))
+            let lo = self.s.m.extract(c, r, 0);
+            let hi = if wave32_host {
+                None
+            } else {
+                Some(self.s.m.extract(c, r, 1))
+            };
+            (lo, hi)
         });
         // `v` of the first lane here of the `n` (a power of two) lanes from `base`: +0 of none
         let first_of = |l: &mut Self, v: V, base: V, n: u32| {
             let Some((lo, hi)) = here else {
                 return l.read_lane(v, base);
             };
-            let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
-            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
-            let word = l.s.m.select(c, lower, lo, hi);
+            let k31 = l.s.m.i32(31);
+            let word = if let Some(hi) = hi {
+                let k32 = l.s.m.i32(32);
+                let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+                l.s.m.select(c, lower, lo, hi)
+            } else {
+                lo
+            };
             let shift = l.s.m.bin(c, Bin::And, base, k31);
             let word = l.s.m.bin(c, Bin::LShr, word, shift);
             let run = l.s.m.i32(u32::MAX >> (32 - n));
@@ -1788,16 +1801,24 @@ impl<'a> Lower<'a> {
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let lo = self.s.m.extract(c, r, 0);
+        let z = self.s.m.i32(0);
         // FirstbitLo (dx.op 32): the lowest set bit
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
-        let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
-        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
         let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
-        let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
-        let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
-        let lane = self.s.m.select(c, in_lo, flo, fhi);
+        let host = super::host_max_wave();
+        let (any, lane) = if host > 0 && host <= 32 {
+            (in_lo, flo)
+        } else {
+            let hi = self.s.m.extract(c, r, 1);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
+            let lane = self.s.m.select(c, in_lo, flo, fhi);
+            (any, lane)
+        };
         // no lane in EXEC: read this lane (one that is here); the read is not used
         let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let lane = self.s.m.select(c, any, lane, me);
@@ -1834,7 +1855,6 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let k31 = self.s.m.i32(31);
         let k32 = self.s.m.i32(32);
-        let k64 = self.s.m.i32(64);
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let yes = self.s.m.bool(true);
         let mask = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
@@ -1843,13 +1863,21 @@ impl<'a> Lower<'a> {
             self.safe_lane_guards += 1;
         }
         let lo = self.s.m.extract(c, mask, 0);
-        let hi = self.s.m.extract(c, mask, 1);
-        let lower = self.s.m.cmp(c, pred::IULT, lane, k32);
-        let word = self.s.m.select(c, lower, lo, hi);
+        let host = super::host_max_wave();
+        let (word, in_range) = if host > 0 && host <= 32 {
+            (lo, self.s.m.cmp(c, pred::IULT, lane, k32))
+        } else {
+            let k64 = self.s.m.i32(64);
+            let hi = self.s.m.extract(c, mask, 1);
+            let lower = self.s.m.cmp(c, pred::IULT, lane, k32);
+            (
+                self.s.m.select(c, lower, lo, hi),
+                self.s.m.cmp(c, pred::IULT, lane, k64),
+            )
+        };
         let shift = self.s.m.bin(c, Bin::And, lane, k31);
         let bit = self.s.m.bin(c, Bin::LShr, word, shift);
         let bit = self.s.m.bin(c, Bin::And, bit, one);
-        let in_range = self.s.m.cmp(c, pred::IULT, lane, k64);
         let has_bit = self.s.m.cmp(c, pred::NE, bit, zero);
         let active = self.s.m.bin(c, Bin::And, in_range, has_bit);
         let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);

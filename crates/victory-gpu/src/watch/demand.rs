@@ -88,6 +88,72 @@ pub(super) fn demand_active() -> bool {
     DEMAND_ACTIVE.load(Ordering::SeqCst) != 0
 }
 
+/// Public lock-free fast check for `victory-hle` (`xmem.rs`) whether any Stage C
+/// `PAGE_NOACCESS` demand block is currently armed (`DEMAND_ACTIVE != 0`).
+#[inline]
+pub fn title_memory_demand_active() -> bool {
+    demand_active()
+}
+
+/// Proactively materializes every Stage C `PAGE_NOACCESS` demand-guarded block
+/// overlapping any `(at, len)` range in `ranges`. Call OUTSIDE `xmem::PHYSICAL`
+/// and `title_memory_remapping()` (`MAPPING.write()`) to avoid AB-BA deadlocks.
+pub fn title_memory_pull_demand_ranges(ranges: &[(usize, usize)]) {
+    if !demand_active() {
+        return;
+    }
+    for &(at, len) in ranges {
+        materialize_demand_range(at, len, false, true);
+    }
+}
+
+/// Lock-free check whether any `(at, len)` range in `ranges` overlaps an armed
+/// Stage C `DEMAND` block. Safe to call while holding `MAPPING.write()` so
+/// `xmem` can drop locks, pull, and retry if a block was armed concurrently.
+pub fn title_memory_has_demand_ranges(ranges: &[(usize, usize)]) -> bool {
+    if !demand_active() {
+        return false;
+    }
+    ranges.iter().any(|&(at, len)| has_demand_in(at, len))
+}
+
+/// Proactively materializes every Stage C `PAGE_NOACCESS` demand-guarded block
+/// currently showing any physical section range `(section, offset, len)` in
+/// `sections`. Call OUTSIDE `xmem::PHYSICAL` and `title_memory_remapping()`.
+pub fn title_memory_pull_demand_sections(sections: &[(usize, u64, usize)]) {
+    if !demand_active() {
+        return;
+    }
+    for &(section, offset, len) in sections {
+        if len == 0 {
+            continue;
+        }
+        for (at, n) in crate::views::views_of_section(section, offset, len) {
+            materialize_demand_range(at, n, false, true);
+        }
+    }
+}
+
+/// Check whether any existing view of any `(section, offset, len)` in `sections`
+/// currently overlaps an armed Stage C `DEMAND` block (never acquires
+/// `DEMAND_LOCKS` or invokes `pull`; safe under `MAPPING.write()`).
+pub fn title_memory_has_demand_sections(sections: &[(usize, u64, usize)]) -> bool {
+    if !demand_active() {
+        return false;
+    }
+    for &(section, offset, len) in sections {
+        if len == 0 {
+            continue;
+        }
+        for (at, n) in crate::views::views_of_section(section, offset, len) {
+            if has_demand_in(at, n) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Sticky lock-free check whether any Stage C `PAGE_NOACCESS` block has ever
 /// been armed in this process.
 #[inline]
@@ -184,12 +250,18 @@ pub(crate) fn arm_demand_blocks(blocks: &[usize]) -> usize {
         let _d = demand_lock(block);
         let s = guard_shard(block);
         let mut g = guard_lock(s);
+        // Physical-page view blocks whose `g.clean` bit is clear may hold a
+        // pending CPU write not yet scanned by `watch::writes()`; arming them
+        // `PAGE_NOACCESS` would hide that write from `guard_with_publishable`.
+        let is_view_block = VIEW_BLOCKS.any(block, block + 1)
+            || crate::views::mapped_blocks_state(block, block + 1).0;
         if DEMAND.any(block, block + 1)
             || crate::views::any_aliased_spans(&[(va, BLOCK)])
             || g.absent.contains(block)
             || g.foreign.contains(&block)
             || g.left_alone(block)
             || g.aliased.contains(block)
+            || (is_view_block && !g.clean.contains(block))
         {
             continue;
         }
@@ -373,7 +445,7 @@ pub(super) fn materialize_demand_block(block: usize, is_write: bool, is_kernel: 
         return !is_kernel && if is_write { writable(va) } else { readable(va) };
     }
     let handler = HANDLER.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let beside_view = crate::views::beside(va, BLOCK);
+    let beside_view = crate::views::beside_raw(va, BLOCK);
     let beside_addr = beside_view.as_ref().map(|&(addr, _)| addr);
 
     let ok = if let Some(addr) = beside_addr {

@@ -518,6 +518,10 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// Set during [`State::bind`] when any bound shader stage may write a buffer
+    /// that aliases one of the active indirect clamp batch's argument sources
+    /// (or can write arbitrary buffers via raw address / bindless heap indexing).
+    bind_wrote_batch: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
@@ -525,14 +529,41 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        self.trim_dynamic_slab();
-        for &(heap, first, n) in &self.dynamic {
+        let mut tables = std::mem::take(&mut self.dynamic);
+        if let Some((heap, next, rem)) = self.dynamic_slab.take()
+            && rem > 0
+        {
+            tables.push((heap, next, rem));
+        }
+        crate::list::coalesce_dynamic_ranges(&mut tables);
+        for (heap, first, n) in tables {
             crate::descriptor::release_dynamic(heap, first, n);
         }
     }
 }
 
 impl State {
+    /// Notes that the draw/dispatch currently being bound may write buffer
+    /// shadow `shadow_id`; flags `bind_wrote_batch` only when `shadow_id` is an
+    /// argument source of the open indirect clamp batch.
+    #[inline]
+    pub(super) fn note_buffer_write(&mut self, shadow_id: u64) {
+        if !self.bind_wrote_batch
+            && self.batch.as_ref().is_some_and(|b| !b.wrote && b.table.has_source(shadow_id))
+        {
+            self.bind_wrote_batch = true;
+        }
+    }
+
+    /// Notes that the draw/dispatch currently being bound can write arbitrary
+    /// buffers (e.g. raw title-address stores or bindless heap UAV stores).
+    #[inline]
+    pub(super) fn note_any_buffer_write(&mut self) {
+        if self.batch.as_ref().is_some_and(|b| !b.wrote) {
+            self.bind_wrote_batch = true;
+        }
+    }
+
     /// Allocates `n` contiguous dynamic descriptor slots from `host` for this
     /// list, using a per-list 256-slot bump slab after the list's first
     /// allocation so concurrent `victory-thin` workers neither contend on
@@ -598,6 +629,31 @@ impl State {
         }
     }
 
+    /// Drains this list's dynamic descriptor slots (including any remaining
+    /// active slab tail) into `out` without releasing them yet, so `relay_land`
+    /// can coalesce and return all completed flights' slots overlapped with
+    /// Copy-Queue DMA.
+    pub(crate) fn take_tables(&mut self, out: &mut Vec<(usize, u32, u32)>) {
+        if let Some((heap, next, rem)) = self.dynamic_slab.take()
+            && rem > 0
+        {
+            out.push((heap, next, rem));
+        }
+        if self.tables_gone && self.dynamic.is_empty() {
+            return;
+        }
+        if self.tables_gone {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        out.append(&mut self.dynamic);
+        self.fresh_tables.clear();
+        self.recording = 0;
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = true;
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -606,22 +662,12 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        self.trim_dynamic_slab();
-        if self.tables_gone && self.dynamic.is_empty() {
-            return;
-        }
-        if self.tables_gone {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
-        }
-        for (heap, first, n) in self.dynamic.drain(..) {
+        let mut tables = Vec::new();
+        self.take_tables(&mut tables);
+        crate::list::coalesce_dynamic_ranges(&mut tables);
+        for (heap, first, n) in tables {
             crate::descriptor::release_dynamic(heap, first, n);
         }
-        self.fresh_tables.clear();
-        self.recording = 0;
-        self.root_srv_slots.clear();
-        self.root_uav_slots.clear();
-        self.tables_gone = true;
     }
 }
 

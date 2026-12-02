@@ -314,6 +314,17 @@ vkd3d_pipeline_key() {
   printf 'config=%s|ext=%s|quirks=%s\n' "$cfg_norm" "$ext_norm" "${VKD3D_SHADER_QUIRKS:-}"
 }
 
+# Filter environment to switches that affect shader translation or warm PSOs so
+# pure-runtime A/B knobs (e.g. VICTORY_LAZY_LAND, VICTORY_SEND_BAR, async queue
+# flags, affinity, overlay/capture/timing) never trigger 6-min shader prebuilds.
+prebuild_switches_key() {
+  local vkd3d_key="${1:-}"
+  env | grep -E '^VICTORY_' \
+    | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD|SYS_TELEMETRY|OVERLAY(_[A-Z0-9_]+)?|LOG(_[A-Z0-9_]+)?|TITLE_AFFINITY|CPU_TOPOLOGY|GAME_PERFORMANCE|FPS|LAZY_LAND(_[A-Z0-9_]+)?|SEND_BAR(_[A-Z0-9_]+)?|ASYNC_UPLOAD|ASYNC_COMPARE|LAND_SKIP|RELAY|RELAY_COPY|LATE_WAIT(_[A-Z0-9_]+)?|WINDOWS_BAR_MB|CARD_WINDOWS_MB|CARD_STEPS|CARD_AWAKE|CARD_BUFFERS_MIN_KB|CARD_BUFFERS_MIN_MB|CARD_REHASH_RUNS|GPU_TIMING|CAPTURE(_[A-Z0-9_]+)?|TEXTURE_STAGE_MS|TEXTURE_NO_WAIT|THIN|THIN_THREADS|DISPLAY_MODE|UPLOAD_AHEAD|WIDE_BACK|SETTLE_PRESENT|SHOW_AFTER)=' \
+    | LC_ALL=C sort || true
+  printf 'VKD3D_PIPELINE_KEY=%s\n' "$vkd3d_key"
+}
+
 # Options that apply to every command, taken out first.
 profile=release console="${VICTORY_CONSOLE:-series-x}" bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 hw_rt="${VICTORY_HW_RT:-1}" title_affinity="${VICTORY_TITLE_AFFINITY:-}" cpu_topology="${VICTORY_CPU_TOPOLOGY:-}" wayland=0 game_perf="${VICTORY_GAME_PERFORMANCE:-0}" args=()
 while (( $# )); do
@@ -468,6 +479,9 @@ done
 # - Do NOT enable VICTORY_WINDOWS_BAR_MB=1024 / VICTORY_CARD_WINDOWS_MB=0 by default:
 #   moving loose windows to CPU-mapped ReBAR GPU_UPLOAD caused 172 ranges/f PCIe
 #   readback stalls (gpuB 51.5 ms, -49% FPS in run 20261202-015021).
+# - Keep VICTORY_SEND_BAR=0 by default until send.rs BAR pooling + WC burst staging
+#   lands (run 20261202-040034 cut gpuB -1.54 ms / cb -1.31 ms with 0 Xids, but BAR
+#   alloc churn + scalar WC writes regressed submit/p99).
 export VKD3D_CONFIG="${VKD3D_CONFIG-no_descriptor_heap,no_upload_hvv}"
 export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS-VK_NV_raw_access_chains}"
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/victory/vkd3d}"
@@ -559,12 +573,7 @@ elif [[ "$vkd3d_prev" != "$vkd3d_key" ]]; then
   printf '%s\n' "$vkd3d_key" > "$vkd3d_stamp"
 fi
 if [[ "${VICTORY_PREBUILD:-1}" != 0 ]]; then
-  switches=$(
-    env | grep -E '^VICTORY_' \
-      | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD|SYS_TELEMETRY|OVERLAY(_[A-Z0-9_]+)?|LOG|LOG_SYNC|LOG_ANSI|TITLE_AFFINITY|CPU_TOPOLOGY|GAME_PERFORMANCE|FPS)=' \
-      | sort
-    printf 'VKD3D_PIPELINE_KEY=%s\n' "$vkd3d_key"
-  )
+  switches="$(prebuild_switches_key "$vkd3d_key")"
   stamp="$(sha256sum "$exe" | cut -c1-16) $(printf '%s' "$switches" | sha256sum | cut -c1-16)"
   stamp_file="$cache/prebuilt"
   if [[ "$(cat "$stamp_file" 2>/dev/null)" != "$stamp" ]]; then

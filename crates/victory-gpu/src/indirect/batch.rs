@@ -58,9 +58,11 @@ static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[1024];
 groupshared uint sum_costs[16];
+#if STATS
 groupshared uint max_cost[16];
 groupshared uint mesh_max[16];
 groupshared uint mesh_sum[16];
+#endif
 groupshared uint fits_bits[32];
 groupshared uint fast_all_fit;
 uint load1(uint source, uint at) {
@@ -117,8 +119,7 @@ uint4 load4(uint source, uint at) {
 uint add_sat_budget(uint a, uint b) {
     return (a > BUDGET || b > BUDGET || (BUDGET + 1u - a) <= b) ? (BUDGET + 1u) : (a + b);
 }
-uint clamp_job(uint slot, out uint out_kind, out uint out_words, out uint out_dst, out uint out_asked) {
-    uint4 job = jobs.Load4(16 + slot * 16);
+uint clamp_job_loaded(uint4 job, out uint out_kind, out uint out_words, out uint out_dst, out uint out_asked) {
     uint src_id = job.x & 15u;
     uint kind = (job.x >> 4) & 15u;
     uint words = min((job.x >> 8) & 15u, 5u);
@@ -185,10 +186,19 @@ uint clamp_job(uint slot, out uint out_kind, out uint out_words, out uint out_ds
     }
     return cost * (job.x >> 16);
 }
+uint clamp_job(uint slot, out uint out_kind, out uint out_words, out uint out_dst, out uint out_asked) {
+    return clamp_job_loaded(jobs.Load4(16u + slot * 16u), out_kind, out_words, out_dst, out_asked);
+}
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint count = min(jobs.Load(0), 1024u);
+    // Issue both the job count and wave 0's job descriptors in flight in the
+    // same PCIe upload-memory burst before branching on `count` (`jobs` is
+    // always `TABLE = 16 + 16 * 1024` bytes, so `16 + gi * 16` is in bounds
+    // for all `gi < 32` and lanes >= `count` never consume `prefetched_job`).
+    uint count_raw = jobs.Load(0);
+    uint4 prefetched_job = (gi < 32u) ? jobs.Load4(16u + gi * 16u) : uint4(0, 0, 0, 0);
+    uint count = min(count_raw, 1024u);
     if (count == 0u) {
         return;
     }
@@ -206,7 +216,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint asked = 0u;
         uint cost = 0u;
         if (gi < count) {
-            cost = clamp_job(gi, kind, words, job_z, asked);
+            cost = clamp_job_loaded(prefetched_job, kind, words, job_z, asked);
         }
         uint lo = WaveActiveSum(cost & 0xFFFFu);
         uint hi = WaveActiveSum(cost >> 16u) + (lo >> 16u);
@@ -214,35 +224,41 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (total > BUDGET) {
             total = BUDGET + 1u;
         }
+#if STATS
         uint biggest_all = WaveActiveMax(cost);
         uint m_max = WaveActiveMax(asked);
         uint m_sum = WaveActiveSum(min(asked, 1u << 24));
+#endif
         uint all_ok = 0u;
         uint before = 0u;
         if (gi == 0u) {
+#if STATS
             if (m_sum > 0u) {
                 uint was;
                 budget.InterlockedMax(4, m_max, was);
                 budget.InterlockedAdd(8, m_sum, was);
             }
+#endif
             if (total == 0u) {
                 all_ok = 1u;
             } else {
-                // `budget[0]` is updated solely via L2-coherent atomics across
-                // overlapping clamp batches; read with `InterlockedOr(0, 0)` so
-                // concurrent dispatches need no inter-batch `COMPUTE -> COMPUTE`
-                // barrier on `budget`.
-                budget.InterlockedOr(0, 0, before);
+                // `budget` is `globallycoherent` and monotonically non-decreasing
+                // from 0: a plain coherent load + single CAS succeeds in 1 L2
+                // atomic on the common path and receives the exact value in `prev`
+                // on concurrent batch contention.
+                before = budget.Load(0);
                 for (uint attempt = 0u; attempt < 2u; attempt++) {
                     if (before < BUDGET && total <= BUDGET - before) {
                         uint prev;
                         budget.InterlockedCompareExchange(0, before, before + total, prev);
                         if (prev == before) {
                             all_ok = 1u;
+#if STATS
                             if (biggest_all >= (1u << 22)) {
                                 uint told;
                                 budget.InterlockedMax(16, biggest_all, told);
                             }
+#endif
                             break;
                         }
                         before = prev;
@@ -279,21 +295,26 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         uint at = before;
         uint my_fit = 1u;
+#if STATS
         uint refused = 0u;
         uint biggest = 0u;
+#endif
         for (uint k = 0u; k < count; k++) {
             uint c = WaveReadLaneAt(cost, k);
             uint fit = 1u;
             if (c > 0u) {
                 fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
                 at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+#if STATS
                 refused += 1u - fit;
                 biggest = max(biggest, c);
+#endif
             }
             if (k == gi) {
                 my_fit = fit;
             }
         }
+#if STATS
         if (gi == 0u) {
             uint told;
             if (refused > 0u) {
@@ -303,6 +324,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 budget.InterlockedMax(16, biggest, told);
             }
         }
+#endif
         if (gi < count && my_fit == 0u) {
             uint zero_words = min(words, kind > 1u ? 3u : 2u);
             for (uint s = 0u; s < zero_words; s++) {
@@ -312,9 +334,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     uint local_sum = 0u;
+#if STATS
     uint local_max = 0u;
     uint local_mesh_max = 0u;
     uint local_mesh_sum = 0u;
+#endif
     // Clamp up to 1024 jobs in strided passes of 64 threads and store
     // optimistically; budget overflow (rare slow path) zeroes rejected slots.
     for (uint slot = gi; slot < count; slot += 64u) {
@@ -322,14 +346,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint words;
         uint job_z;
         uint asked;
-        uint cost = clamp_job(slot, kind, words, job_z, asked);
+        uint cost = (slot < 32u)
+            ? clamp_job_loaded(prefetched_job, kind, words, job_z, asked)
+            : clamp_job(slot, kind, words, job_z, asked);
         costs[slot] = cost;
         local_sum = add_sat_budget(local_sum, cost);
+#if STATS
         local_max = max(local_max, cost);
         if (kind > 2u) {
             local_mesh_max = max(local_mesh_max, asked);
             local_mesh_sum += min(asked, 1u << 24);
         }
+#endif
     }
     // SM 6.0 wave-level reduction (split-16-bit exact saturating sum prevents
     // u32 overflow for up to 128-lane waves), collapsing tree barriers to 1.
@@ -343,34 +371,41 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (w_sum > BUDGET) {
             w_sum = BUDGET + 1u;
         }
+#if STATS
         uint w_max = WaveActiveMax(local_max);
         uint w_mesh_max = WaveActiveMax(local_mesh_max);
         uint w_mesh_sum = WaveActiveSum(local_mesh_sum);
+#endif
         if (WaveIsFirstLane()) {
             sum_costs[wave_id] = w_sum;
+#if STATS
             max_cost[wave_id] = w_max;
             mesh_max[wave_id] = w_mesh_max;
             mesh_sum[wave_id] = w_mesh_sum;
+#endif
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0u) {
         uint total = 0u;
+#if STATS
         uint biggest_all = 0u;
         uint m_max = 0u;
         uint m_sum = 0u;
+#endif
         for (uint w = 0u; w < active_waves; w++) {
             total = add_sat_budget(total, sum_costs[w]);
+#if STATS
             biggest_all = max(biggest_all, max_cost[w]);
             m_max = max(m_max, mesh_max[w]);
             m_sum += mesh_sum[w];
+#endif
         }
         uint all_ok = 0u;
         if (total == 0u) {
             all_ok = 1u;
         } else {
-            uint before;
-            budget.InterlockedOr(0, 0, before);
+            uint before = budget.Load(0);
             // Common fast path: entire batch fits within remaining budget in one atomic.
             for (uint attempt = 0u; attempt < 2u; attempt++) {
                 if (before < BUDGET && total <= BUDGET - before) {
@@ -378,10 +413,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     budget.InterlockedCompareExchange(0, before, before + total, prev);
                     if (prev == before) {
                         all_ok = 1u;
+#if STATS
                         if (biggest_all >= (1u << 22)) {
                             uint told;
                             budget.InterlockedMax(16, biggest_all, told);
                         }
+#endif
                         break;
                     }
                     before = prev;
@@ -406,8 +443,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     before = prev;
                 }
                 uint at = before;
+#if STATS
                 uint refused = 0;
                 uint biggest = 0;
+#endif
                 uint words_n = (count + 31u) >> 5u;
                 for (uint w = 0u; w < words_n; w++) {
                     uint mask = 0u;
@@ -419,8 +458,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                         if (c > 0u) {
                             fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
                             at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+#if STATS
                             refused += 1u - fit;
                             biggest = max(biggest, c);
+#endif
                         }
                         if (fit != 0u) {
                             mask |= (1u << (k - base));
@@ -428,6 +469,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     }
                     fits_bits[w] = mask;
                 }
+#if STATS
                 uint told;
                 if (refused > 0) {
                     budget.InterlockedAdd(12, refused, told);
@@ -435,14 +477,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 if (biggest >= (1u << 22)) {
                     budget.InterlockedMax(16, biggest, told);
                 }
+#endif
             }
         }
         fast_all_fit = all_ok;
+#if STATS
         if (m_sum > 0u) {
             uint was;
             budget.InterlockedMax(4, m_max, was);
             budget.InterlockedAdd(8, m_sum, was);
         }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     if (fast_all_fit != 0u) {
@@ -527,6 +572,18 @@ impl Table {
     /// Whether this batch reads argument records from host copy `id`.
     pub(crate) fn has_source(&self, id: u64) -> bool {
         id != 0 && self.sources.contains(&id)
+    }
+
+    /// Whether this batch reads argument records from any non-zero host copy in `ids`.
+    #[allow(dead_code)]
+    pub(crate) fn has_any_source(&self, ids: &[u64]) -> bool {
+        ids.iter().any(|&id| id != 0 && self.sources.contains(&id))
+    }
+
+    /// The bound argument host-copy IDs (`0` for unused slots).
+    #[allow(dead_code)]
+    pub(crate) fn sources(&self) -> &[u64; SOURCES] {
+        &self.sources
     }
 
     #[inline]
@@ -661,11 +718,11 @@ pub(super) fn record(
 /// `unsynced_sources` in `COMMON`, replacing legacy global `UAV` +
 /// `UAV -> INDIRECT_ARGUMENT` full-pipeline drains with stage-scoped
 /// `D3D12_BUFFER_BARRIER` calls (`COMPUTE_SHADING/UAV -> EXECUTE_INDIRECT/INDIRECT_ARGUMENT`
-/// on `dst`, and `ALL_SHADING|COPY -> COMPUTE_SHADING/SRV` only on source
-/// buffers not yet synchronized at the list's current UAV-dirty generation).
+/// on `dst`, `ALL_SHADING|COPY -> COMPUTE_SHADING/SRV` only on source buffers
+/// not yet synchronized at the list's current UAV-dirty generation, and fused
+/// `COPY -> COMPUTE_SHADING/UAV` on `budget` right after `zero_card_budget`).
 /// Because `budget` is `globallycoherent` and accessed exclusively through
-/// L2-coherent atomics between `zero_card_budget` (`COPY -> COMPUTE`) and
-/// `card_budget_out` (`COMPUTE -> COPY`), consecutive batches need no
+/// L2-coherent atomics after `zero_card_budget`, consecutive batches need no
 /// inter-batch `COMPUTE -> COMPUTE` drain on `budget`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_enhanced(
@@ -673,15 +730,17 @@ pub(super) fn record_enhanced(
     l: &ID3D12GraphicsCommandList,
     list7: &ID3D12GraphicsCommandList7,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    (budget_raw, budget_gpu): (*mut std::ffi::c_void, u64),
+    (budget_buf, budget_gpu, budget_needs_copy_barrier): (&ID3D12Resource, u64, bool),
     sources: [u64; SOURCES],
     unsynced_sources: &[&ID3D12Resource],
+    source_sync_before: D3D12_BARRIER_SYNC,
     jobs: u64,
 ) {
-    let mut pre: [D3D12_BUFFER_BARRIER; SOURCES + 1] =
+    let mut pre: [D3D12_BUFFER_BARRIER; SOURCES + 2] =
         std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
     let mut pre_n = 0usize;
     let dst_raw = dst.as_raw();
+    let budget_raw = budget_buf.as_raw();
     for &src_buf in unsynced_sources {
         let raw = src_buf.as_raw();
         if raw == dst_raw || raw == budget_raw {
@@ -690,7 +749,7 @@ pub(super) fn record_enhanced(
         // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
         let p_res = unsafe { std::mem::transmute_copy(src_buf) };
         pre[pre_n] = D3D12_BUFFER_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+            SyncBefore: source_sync_before,
             SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
                 | D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -708,6 +767,20 @@ pub(super) fn record_enhanced(
             SyncBefore: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
             SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             AccessBefore: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            pResource: p_res,
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        pre_n += 1;
+    }
+    if budget_needs_copy_barrier {
+        // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
+        let p_res = unsafe { std::mem::transmute_copy(budget_buf) };
+        pre[pre_n] = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
             AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             pResource: p_res,
             Offset: 0,

@@ -11,20 +11,23 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let addresses: Vec<&crate::resource::Address> = self
+                let mut addresses: Vec<&crate::resource::Address> = self
                     .x
                     .res
                     .scalar
                     .iter()
                     .map(|s| &s.1)
-                    .chain(self.x.res.descriptors.iter().flat_map(|d| {
-                        d.source.leaves().into_iter().filter_map(|l| match l {
-                            Source::Built { address, .. } => Some(address),
-                            _ => None,
-                        })
-                    }))
                     .filter(|a| a.param == CODE)
                     .collect();
+                for d in &self.x.res.descriptors {
+                    d.source.visit_leaves(&mut |l| {
+                        if let Source::Built { address, .. } = l
+                            && address.param == CODE
+                        {
+                            addresses.push(address);
+                        }
+                    });
+                }
                 let lowest = addresses.iter().map(|a| a.offset & !3).min().ok_or("a code table")?;
                 let first = code_table_start(self.x.p, &addresses, lowest);
                 let code = &self.x.native.code;
@@ -1403,23 +1406,6 @@ impl<'a> Lower<'a> {
         };
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
-        let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
-        let by_scalar_load = |u: &(Site, u8)| {
-            matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
-        };
-        let use_of = |of: Site| uses(of).find(|u| !by_scalar_load(u)).or_else(|| uses(of).next());
         // The console compiler loads a descriptor again wherever it needs it, and for a
         // size it reads the dwords of a load that nothing uses as a descriptor (a texture
         // picked from the heap by an index held per lane: one load for its width, one for
@@ -1428,16 +1414,12 @@ impl<'a> Lower<'a> {
         // this one's kind. The handle is still made from this load's own operands, which
         // hold here.
         let address = self.scalar.get(&site).copied();
-        let twin = || {
-            let a = address?;
-            let same = |s: Site| x.p.blocks[s.0].insts[s.1].name() == inst.name();
-            x.res
-                .scalar
-                .iter()
-                .filter(|(s, b)| *s != site && *b == a && same(*s))
-                .find_map(|(s, _)| use_of(*s))
-        };
-        let use_at = use_of(site).or_else(twin);
+        let du = self.desc_uses();
+        let use_at = du
+            .load_use
+            .get(&site)
+            .copied()
+            .or_else(|| address.and_then(|a| du.twin_use.get(&(a, inst.name())).copied()));
         // A view whose kind no use tells, but what is read of it does.
         let sized = match use_at {
             Some(_) => None,
@@ -1475,13 +1457,7 @@ impl<'a> Lower<'a> {
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
-            let sampler = x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            });
-            if sampler {
+            if self.desc_uses().sampler_loads.contains(&site) {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
             }
@@ -1715,14 +1691,7 @@ impl<'a> Lower<'a> {
     ) -> Option<(u8, (u32, u32), Option<u32>, bool, Option<&'a UsedResource>)> {
         // Kept per lane and compared (`Resources::lane_copied`), or a sampler's: the cases
         // `descriptor_data` handles on their own.
-        if self.x.res.lane_copied.contains(&site)
-            || self.x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            })
-        {
+        if self.x.res.lane_copied.contains(&site) || self.desc_uses().sampler_loads.contains(&site) {
             return None;
         }
         let used = self.used_kind(&Source::Loaded {
@@ -1732,15 +1701,10 @@ impl<'a> Lower<'a> {
         if used.is_some_and(|u| !matches!(u.kind, ResourceType::Srv | ResourceType::Uav)) {
             return None;
         }
+        let vu = self.val_uses();
         let read = |k: u32| {
-            inst.write(Reg::S(code + k as u8)).is_some_and(|v| {
-                self.x
-                    .p
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.insts)
-                    .any(|i| i.reads.iter().any(|r| r.1 == v))
-            })
+            inst.write(Reg::S(code + k as u8))
+                .is_some_and(|v| !vu.inst_uses(v).is_empty())
         };
         let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
@@ -2455,7 +2419,7 @@ impl<'a> Lower<'a> {
         const RAW: u32 = 11;
         const CONSTANT: u32 = 13;
         let first = crate::emit::shader::raw_views();
-        let picked = |leaf: &&Source| {
+        let mut picked = |leaf: &Source| {
             let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
                 return false;
             };
@@ -2466,7 +2430,7 @@ impl<'a> Lower<'a> {
                     p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
                 })
         };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
+        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.all_leaves(&mut picked) {
             return (index, false);
         }
         let c = self.cur;

@@ -115,6 +115,29 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+#[cfg(any(windows, test))]
+fn fallback_vks(vks: &[u8]) -> PadState {
+    let on = |vk: u8| {
+        if vks.contains(&vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    PadState {
+        buttons: FALLBACK_BUTTONS
+            .iter()
+            .filter(|(vk, _)| on(*vk) != 0.0)
+            .fold(0, |all, (_, bit)| all | bit),
+        left_trigger: on(b'Z'),
+        right_trigger: on(b'C'),
+        left_x: on(b'D') - on(b'A'),
+        left_y: on(b'W') - on(b'S'),
+        right_x: on(b'L') - on(b'J'),
+        right_y: on(b'I') - on(b'K'),
+    }
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -489,7 +512,14 @@ impl Hub {
                 .as_ref()
                 .is_some_and(|(last_pads, last_keys)| *last_pads == pads && *last_keys == keys);
             if !unchanged {
-                poll_src.last_poll = Some((pads, keys.clone()));
+                match &mut poll_src.last_poll {
+                    Some((last_pads, last_keys)) => {
+                        *last_pads = pads;
+                        last_keys.clear();
+                        last_keys.extend_from_slice(&keys);
+                    }
+                    None => poll_src.last_poll = Some((pads, keys.clone())),
+                }
             }
             (pads, keys, unchanged)
         };
@@ -1295,6 +1325,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        scripted_buf: Vec<u8>,
     }
 
     impl Source for Host {
@@ -1312,31 +1343,22 @@ mod host {
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
-            // pad's buttons, by the stand-in pad's table: with a real pad
-            // connected the stand-in is not there, and a title that listens
-            // to the pad (the title's start screen) saw nothing.
+            // pad's buttons, sticks, and triggers by the stand-in pad's table
+            // so an unattended run can walk even with a real pad connected.
             if slot == 0 {
-                let held = scripted();
-                for &vk in &held {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
-                }
-                // Perso: the scripted keys move the sticks and triggers too
-                // (W/A/S/D, I/J/K/L, Z/C), so an unattended run can walk.
-                if !held.is_empty() {
-                    let keys: Vec<super::KeyState> =
-                        held.iter().map(|&vk| super::KeyState { virtual_key: vk, ..Default::default() }).collect();
-                    pad = super::merged(pad, super::fallback(&keys));
+                fill_scripted(&mut self.scripted_buf);
+                if !self.scripted_buf.is_empty() {
+                    pad = super::merged(pad, super::fallback_vks(&self.scripted_buf));
                 }
             }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            let down = scripted();
+            fill_scripted(&mut self.scripted_buf);
+            let down = &self.scripted_buf;
             let mut out = Vec::with_capacity(down.len());
-            for &vk in &down {
+            for &vk in down {
                 out.push(KeyState {
                     scan_code: scan_code(vk),
                     virtual_key: vk,
@@ -1395,7 +1417,8 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    fn scripted() -> Vec<u8> {
+    fn fill_scripted(out: &mut Vec<u8>) {
+        out.clear();
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
@@ -1425,13 +1448,14 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         if keys.is_empty() {
-            return Vec::new();
+            return;
         }
         let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect()
+        out.extend(
+            keys.iter()
+                .filter(|&&(from, to, _)| (from..to).contains(&now))
+                .map(|&(_, _, vk)| vk),
+        );
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1942,5 +1966,16 @@ mod tests {
         hub.poll();
         assert_eq!(FIRED.load(Ordering::SeqCst), 1);
         stop_callback(&hub.object, token);
+
+        // Zero-alloc `fallback_vks` matches `fallback(&[KeyState])` bit-for-bit.
+        let vks = [b'W', b'L', b'Z', 0x0D];
+        let keys: Vec<KeyState> = vks
+            .iter()
+            .map(|&vk| KeyState {
+                virtual_key: vk,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(fallback_vks(&vks), fallback(&keys));
     }
 }

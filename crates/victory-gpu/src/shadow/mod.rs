@@ -24,12 +24,14 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod lazy;
 mod lookup;
 mod merge;
 mod ops;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use lazy::{lazy_stats, lazy_try_defer_piece};
 #[cfg(feature = "diagnostics")]
 pub(crate) use lookup::extent;
 pub(crate) use lookup::{
@@ -92,6 +94,13 @@ pub(crate) struct Shadow {
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
     /// takes `before`'s lock too. Taken ahead of that one.
     merging: RwLock<()>,
+    /// Serializes Stage C `lazy_try_defer_piece` (`try_read`, non-blocking)
+    /// against `Shadow::merge_under_writes` / `Shadow::placed_copy` (`write`,
+    /// taken strictly ahead of `merging.write()` and never touched by
+    /// `pull_demand_block`), preventing `PAGE_NOACCESS` arming while
+    /// `merging.write()` is held without creating a `merging <-> DEMAND_LOCKS`
+    /// cycle.
+    arm_gate: RwLock<()>,
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -818,6 +827,7 @@ fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, u
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        lazy::on_shadow_drop(self.id);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -859,6 +869,7 @@ impl Drop for Shadow {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    lazy::lazy_sweep();
     lookup::sweep_exact(crate::residency::pressured());
     // Prune dead Weak references so CARDED stays bounded over long sessions.
     CARDED
@@ -891,11 +902,7 @@ pub(crate) fn let_go_idle() {
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
-    }
-    for shadow in gone {
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
+        lookup::recycle_loose_windows(gone);
     }
 }
 

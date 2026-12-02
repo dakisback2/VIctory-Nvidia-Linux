@@ -484,6 +484,15 @@ fn scan_sync_chunk(
         static SYNC_PAGE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         static SYNC_CHANGED_BUF: std::cell::RefCell<Vec<(u32, [u32; 3])>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    // Pre-pull any armed Stage C demand blocks strictly outside `MAPPING.read()`
+    // so live title-memory reads never trigger VEH re-entry under the read lock.
+    if heap_guarded && direct_step_ok {
+        let min_from = chunk.first().map_or(0, |&(f, _)| f);
+        let max_to = chunk.last().map_or(0, |&(_, t)| t);
+        if max_to > min_from && crate::watch::has_demand_in(min_from, max_to - min_from) {
+            crate::watch::pull_demand_range(min_from, max_to - min_from);
+        }
+    }
     // Pin title mappings ONCE per chunk (up to `SYNC_PAGES` pages) instead of
     // hammering `MAPPING`'s global RwLock once per 64 KiB page across CCDs.
     let mapped = (heap_guarded && direct_step_ok)
@@ -505,6 +514,7 @@ fn scan_sync_chunk(
                 }
                 let run_len = run_end - run_start;
                 let run_shown = mapped.is_some()
+                    && !crate::watch::has_demand_in(run_start, run_len)
                     && crate::views::shown_bytes(run_start, run_len) == Some(run_len as u64);
 
                 for &(from, to) in &chunk[idx..end_idx] {
@@ -521,7 +531,9 @@ fn scan_sync_chunk(
                     changed.clear();
                     let direct = if mapped.is_some()
                         && first_addr.is_multiple_of(4)
-                        && (run_shown || crate::views::shown_bytes(from, len) == Some(len as u64))
+                        && (run_shown
+                            || (!crate::watch::has_demand_in(from, len)
+                                && crate::views::shown_bytes(from, len) == Some(len as u64)))
                     {
                         if count > 0 {
                             // SAFETY: `[from, from + len)` is an active physical-page
@@ -661,6 +673,7 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
         let mirrored_end = (start + u64::from(mirrored_count) * step).min(end);
+        let quick_on = host.quick_enabled();
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index. For a decoration bake,
         // flush all pending `PLACED` records immediately so bindless texture
@@ -680,6 +693,16 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
                     let handle = start + u64::from(index) * step;
                     // SAFETY: `index < mirrored_count`, so `handle` lies inside the live heap.
                     let rec = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    if rec[0] != VIEW_TAG {
+                        if host.shows_none(index) {
+                            continue;
+                        }
+                    } else if quick_on
+                        && host.quick_key_raw(index) == (u64::from(rec[2]) << 32 | u64::from(rec[1]))
+                        && view_alive(rec[1], rec[2])
+                    {
+                        continue;
+                    }
                     scratch.before_items.push((index, handle, rec));
                 }
             }
@@ -702,7 +725,7 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
                     });
                 }
             }
-            let before_mirrored = before.len() as u64 - of_tables;
+            let before_mirrored = before_items.len() as u64;
             tabled += of_tables;
             mirrored += before_mirrored;
             kinds[4] += before_mirrored;
@@ -741,7 +764,6 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
-        let quick_on = host.quick_enabled();
         let waits = host.copied_waits();
         let direct_step_ok = (step as usize) >= 12 && (step as usize).is_multiple_of(4);
         if scratch.parts.len() <= SYNC_PAGES {
@@ -895,16 +917,17 @@ struct SyncPart {
     kinds: [u64; 5],
 }
 
-/// Pages [`sync_heaps`] gives a thread at a time (8 pages run inline in <20 us
-/// with zero `Pool::each` futex wakeups and one chunk-wide `MAPPING` read lock).
+/// Pages [`sync_heaps`] gives a thread at a time (up to 4 pages run inline in
+/// <14 us with zero `Pool::each` wakeups; larger bursts fan out across idle
+/// `victory-records` workers with one chunk-wide `MAPPING` read lock).
 #[cfg(windows)]
-const SYNC_PAGES: usize = 8;
+const SYNC_PAGES: usize = 4;
 
-/// Records [`sync_heaps`] gives a thread at a time (keeps typical <=128-slot
-/// submissions inline on the submitting thread's warm `SyncSrvCache` with
-/// batched `CopyDescriptors` while fanning out large bursts across workers).
+/// Records [`sync_heaps`] gives a thread at a time (fans out typical ~90-slot
+/// submissions and large frame-start bursts across `victory-records` workers
+/// with single-stripe `Made` locking and the 16-shard shared `SharedSrvCache`).
 #[cfg(windows)]
-const SYNC_AT_A_TIME: usize = 128;
+const SYNC_AT_A_TIME: usize = 32;
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was

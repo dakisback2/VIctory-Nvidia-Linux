@@ -338,6 +338,19 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                let lazy = crate::shadow::lazy_stats();
+                if lazy[0] > 0 || lazy[1] > 0 || lazy[3] > 0 {
+                    tracing::info!(
+                        "stage-c lazy land (VICTORY_LAZY_LAND=1): {} blocks armed now; per frame: \
+                         {:.0} pieces deferred, {:.0} arm calls, {:.1} demand pulls; {} hot blocks, {} demoted shadows",
+                        lazy[0],
+                        lazy[1] as f64 / frames,
+                        lazy[2] as f64 / frames,
+                        lazy[3] as f64 / frames,
+                        lazy[4],
+                        lazy[5]
+                    );
+                }
             }
             {
                 let [dxgi_budget, dxgi_used, _, shared_used] = host().and_then(|h| h.video_memory()).unwrap_or([0; 4]);
@@ -366,6 +379,7 @@ impl Meter {
                 let retired_len = crate::host::retired_len();
                 let replaced_len = crate::resource::replaced_len();
                 let send_stage_bytes = send::vram_stage_bytes();
+                let send_bar_bytes = send::bar_vram_bytes();
                 let lists_alive = ALIVE[0].load(Ordering::Relaxed);
                 let lists_made = LISTS[0].load(Ordering::Relaxed);
                 let made_up_cnt = MADE[0].load(Ordering::Relaxed);
@@ -380,6 +394,7 @@ impl Meter {
                     .saturating_add(pool_total)
                     .saturating_add(buf_total)
                     .saturating_add(send_stage_bytes)
+                    .saturating_add(send_bar_bytes)
                     .saturating_add(card[8])
                     .saturating_add(card[9])
                     .saturating_add(bvh_bytes)
@@ -389,7 +404,7 @@ impl Meter {
                     "vram breakdown: dxgi {}/{} MB (shared {} MB, unacct {} MB), targets {} MB, \
                      tex_filled {} MB, committed_tex {} MB, \
                      tex_pool {}/{} MB ({} MB free, {}/{} empty [S:{}/{} L:{}/{}], {} resting), \
-                     buf_pool {}/{} MB ({}/{} empty, {} hits), send_stage {} MB, \
+                     buf_pool {}/{} MB ({}/{} empty, {} hits), send_stage {} MB, send_bar {} MB, \
                      card_shadows {} MB (win {} MB, by_addr {} MB), \
                      hwrt_bvh {} MB (pool {} MB, scratch {} MB, {} MB upload IBs), \
                      lists {}/{}, retired {} replaced {}, made_def {}/{} MB made_up {}/{} MB made_sh {}/{} MB",
@@ -416,6 +431,7 @@ impl Meter {
                     buf_blks,
                     buf_hits,
                     send_stage_bytes >> 20,
+                    send_bar_bytes >> 20,
                     card[8] >> 20,
                     window_card_mb,
                     by_address_mb,
@@ -1204,6 +1220,18 @@ impl Host {
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_card_buffer_inner(size, written, true)
+    }
+
+    /// As [`Self::mapped_card_buffer`], for non-bindless per-submission upload
+    /// buffers (`send::Own` with `VICTORY_SEND_BAR=1`) that are only referenced
+    /// by command lists submitted *after* creation (skips `CREATE_NOT_RESIDENT`
+    /// and synchronous `resident()` / `mapped()` Copy-queue fence stalls).
+    pub(crate) fn mapped_card_buffer_local(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_card_buffer_inner(size, written, false)
+    }
+
+    fn mapped_card_buffer_inner(&self, size: u64, written: bool, wait_mapped: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
             return None;
         }
@@ -1233,12 +1261,13 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        let heap_flags = if wait_mapped { not_resident() } else { D3D12_HEAP_FLAG_NONE };
+        // SAFETY: plain creation and mapping of a CPU-visible GPU_UPLOAD buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    heap_flags,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -1246,8 +1275,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if wait_mapped {
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -1377,6 +1408,140 @@ impl Host {
             }
         }
     }
+}
+
+/// Private high-priority Copy-queue DMA puller for Stage C (`VICTORY_LAZY_LAND=1`)
+/// single-64 KiB on-demand GPU-to-CPU reads. Owns its own queue, allocator, list,
+/// fence, event, and persistently mapped 64 KiB `READBACK` buffer behind a leaf
+/// mutex so VEH demand faults never touch `host.submitted`, `CARD_WORK`,
+/// `QUEUE_ORDER`, or `LINE`.
+struct DemandPuller {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    sent: u64,
+    readback: ID3D12Resource,
+    ptr: *const u8,
+}
+
+// SAFETY: D3D12 COM objects are free-threaded; `event`, `sent`, `allocator`,
+// `list`, and `ptr` are exclusively serialized under `DEMAND_PULLER`.
+unsafe impl Send for DemandPuller {}
+
+impl DemandPuller {
+    const MAX_BYTES: usize = 64 << 10;
+
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: plain creation of a private HIGH-priority Copy queue,
+        // allocator, list, fence, event, and 64 KiB READBACK buffer.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                ..Default::default()
+            })?;
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            list.Close()?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let event = CreateEventW(None, false, false, None)?;
+            let mut readback: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_READBACK,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: Self::MAX_BYTES as u64,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut readback,
+            )?;
+            let readback = readback.ok_or_else(windows::core::Error::empty)?;
+            let mut ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr))?;
+            if ptr.is_null() {
+                return Err(windows::core::Error::empty());
+            }
+            name(&readback, || "stage-c demand pull readback 64k".into());
+            Ok(Self {
+                queue,
+                allocator,
+                list,
+                fence,
+                event,
+                sent: 0,
+                readback,
+                ptr: ptr.cast::<u8>().cast_const(),
+            })
+        }
+    }
+}
+
+/// Synchronously pulls `dst.len()` bytes (`1..=65536`) from device-local buffer
+/// `buffer` at `offset` into `dst` over the private high-priority `DemandPuller`
+/// Copy queue. Safe to invoke from a VEH demand-fault handler: never acquires
+/// `host.submitted`, `CARD_WORK`, `QUEUE_ORDER`, or `LINE`.
+pub(crate) fn pull_card_slice(buffer: &ID3D12Resource, offset: u64, dst: &mut [u8]) -> bool {
+    if dst.is_empty() || dst.len() > DemandPuller::MAX_BYTES {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    static DEMAND_PULLER: Mutex<Option<DemandPuller>> = Mutex::new(None);
+    let mut guard = DEMAND_PULLER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        match DemandPuller::new(&host.device) {
+            Ok(puller) => *guard = Some(puller),
+            Err(e) => {
+                tracing::warn!(error = %e, "stage-c demand puller could not be created");
+                return false;
+            }
+        }
+    }
+    let Some(p) = guard.as_mut() else {
+        return false;
+    };
+    // SAFETY: `p` is exclusively held under `DEMAND_PULLER`, its previous Copy
+    // command has completed, `buffer` is live in `COMMON` (implicitly promotes
+    // to `COPY_SOURCE` on Copy queue), and `dst.len() <= MAX_BYTES`.
+    let ok = unsafe {
+        (|| -> windows::core::Result<()> {
+            p.allocator.Reset()?;
+            p.list.Reset(&p.allocator, None)?;
+            p.list.CopyBufferRegion(&p.readback, 0, buffer, offset, dst.len() as u64);
+            p.list.Close()?;
+            let cmd: ID3D12CommandList = p.list.cast()?;
+            p.queue.ExecuteCommandLists(&[Some(cmd)]);
+            p.sent += 1;
+            p.queue.Signal(&p.fence, p.sent)?;
+            if p.fence.GetCompletedValue() < p.sent {
+                p.fence.SetEventOnCompletion(p.sent, p.event)?;
+                WaitForSingleObject(p.event, INFINITE);
+            }
+            std::ptr::copy_nonoverlapping(p.ptr, dst.as_mut_ptr(), dst.len());
+            Ok(())
+        })()
+    };
+    if let Err(e) = ok {
+        tracing::warn!(error = %e, offset, len = dst.len(), "stage-c demand pull failed");
+        return false;
+    }
+    true
 }
 
 /// GPU-side `WriteBufferImmediate` breadcrumb summary across `runs`

@@ -1551,20 +1551,19 @@ impl Layout {
                         let macro_base = (rel_by * blocks_x + bx as usize) << align_sh;
                         for my in 0..my_end {
                             let y = y0 + ((my as u32) << micro_h_sh);
-                            // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
-                            let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
-                            let lin_base = y as usize * row_pitch + ((x0 as usize) << elem_sh);
-                            for mx in 0..mx_end {
-                                // SAFETY: `mx < max_mx <= 16`, and caller validated all bounds.
-                                unsafe {
-                                    let t_off = macro_base + row_off + *col_offs.get_unchecked(mx);
-                                    let l_off = lin_base + mx * micro_row_bytes;
-                                    tile_micro_avx512_const::<$k>(
-                                        linear.as_ptr().add(l_off),
-                                        tiled_chunk.as_mut_ptr().add(t_off),
-                                        row_pitch,
-                                    );
-                                }
+                            // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()` and caller validated all bounds.
+                            unsafe {
+                                let row_off = *pat_y.get_unchecked(my << micro_h_sh) as usize;
+                                let lin_base =
+                                    y as usize * row_pitch + ((x0 as usize) << elem_sh);
+                                tile_micro_row_avx512_const::<$k>(
+                                    linear.as_ptr().add(lin_base),
+                                    tiled_chunk.as_mut_ptr().add(macro_base + row_off),
+                                    &col_offs,
+                                    row_pitch,
+                                    micro_row_bytes,
+                                    mx_end,
+                                );
                             }
                         }
                     }
@@ -1630,25 +1629,27 @@ impl Layout {
                         let y = (my << micro_h_sh) as u32;
                         let row_off = pat_y[ty + (my << micro_h_sh)] as usize;
                         let lin_base = lin_z + (y - lin_y_origin) as usize * row_pitch;
-                        for mx in 0..mx_end {
-                            // SAFETY: `walk` validated tiled and linear buffer lengths for this mip,
-                            // and every full micro-tile occupies 256 contiguous bytes inside the block.
-                            unsafe {
-                                let t_off = base + row_off + *col_offs.get_unchecked(mx);
-                                let l_off = lin_base + mx * micro_row_bytes;
-                                if DETILE {
-                                    detile_micro_avx512_const::<$k>(
-                                        src.as_ptr().add(t_off),
-                                        dst.as_mut_ptr().add(l_off),
-                                        row_pitch,
-                                    );
-                                } else {
-                                    tile_micro_avx512_const::<$k>(
-                                        src.as_ptr().add(l_off),
-                                        dst.as_mut_ptr().add(t_off),
-                                        row_pitch,
-                                    );
-                                }
+                        // SAFETY: `walk` validated tiled and linear buffer lengths for this mip,
+                        // and every full micro-tile occupies 256 contiguous bytes inside the block.
+                        unsafe {
+                            if DETILE {
+                                detile_micro_row_avx512_const::<$k>(
+                                    src.as_ptr().add(base + row_off),
+                                    &col_offs,
+                                    dst.as_mut_ptr().add(lin_base),
+                                    row_pitch,
+                                    micro_row_bytes,
+                                    mx_end,
+                                );
+                            } else {
+                                tile_micro_row_avx512_const::<$k>(
+                                    src.as_ptr().add(lin_base),
+                                    dst.as_mut_ptr().add(base + row_off),
+                                    &col_offs,
+                                    row_pitch,
+                                    micro_row_bytes,
+                                    mx_end,
+                                );
                             }
                         }
                     }
@@ -1699,17 +1700,16 @@ impl Layout {
                                 let macro_row_off =
                                     row_macro_base + ((bx as usize) << align_sh) + row_off;
                                 let lin_base = lin_row_base + ((x0 as usize) << elem_sh);
-                                for mx in 0..mx_end {
-                                    // SAFETY: `mx < max_mx <= 16`, and all tile/linear offsets are in-bounds.
-                                    unsafe {
-                                        let t_off = macro_row_off + *col_offs.get_unchecked(mx);
-                                        let l_off = lin_base + mx * micro_row_bytes;
-                                        detile_micro_avx512_const::<$k>(
-                                            src.as_ptr().add(t_off),
-                                            dst.as_mut_ptr().add(l_off),
-                                            row_pitch,
-                                        );
-                                    }
+                                // SAFETY: `mx_end <= max_mx <= 16`, and all tile/linear offsets are in-bounds.
+                                unsafe {
+                                    detile_micro_row_avx512_const::<$k>(
+                                        src.as_ptr().add(macro_row_off),
+                                        &col_offs,
+                                        dst.as_mut_ptr().add(lin_base),
+                                        row_pitch,
+                                        micro_row_bytes,
+                                        mx_end,
+                                    );
                                 }
                             }
                         }
@@ -1725,22 +1725,20 @@ impl Layout {
                                 base + ((by as usize * blocks_x + bx as usize) << align_sh);
                             for my in 0..my_end {
                                 let y = y0 + ((my as u32) << micro_h_sh);
-                                // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
-                                let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
-                                let lin_base = lin_z
-                                    + (y - lin_y_origin) as usize * row_pitch
-                                    + ((x0 as usize) << elem_sh);
-                                for mx in 0..mx_end {
-                                    // SAFETY: `mx < max_mx <= 16`, and all tile/linear offsets are in-bounds.
-                                    unsafe {
-                                        let t_off = macro_base + row_off + *col_offs.get_unchecked(mx);
-                                        let l_off = lin_base + mx * micro_row_bytes;
-                                        tile_micro_avx512_const::<$k>(
-                                            src.as_ptr().add(l_off),
-                                            dst.as_mut_ptr().add(t_off),
-                                            row_pitch,
-                                        );
-                                    }
+                                // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()` and all offsets are in-bounds.
+                                unsafe {
+                                    let row_off = *pat_y.get_unchecked(my << micro_h_sh) as usize;
+                                    let lin_base = lin_z
+                                        + (y - lin_y_origin) as usize * row_pitch
+                                        + ((x0 as usize) << elem_sh);
+                                    tile_micro_row_avx512_const::<$k>(
+                                        src.as_ptr().add(lin_base),
+                                        dst.as_mut_ptr().add(macro_base + row_off),
+                                        &col_offs,
+                                        row_pitch,
+                                        micro_row_bytes,
+                                        mx_end,
+                                    );
                                 }
                             }
                         }
@@ -2710,18 +2708,17 @@ impl Layout {
                                         let mx_end = ((full_w - x0).min(bw) >> micro_w_sh) as usize;
                                         let t_base = macro_row_z + ((bx as usize) << align_sh);
                                         let l_base = lin_row_base + ((x0 as usize) << elem_sh);
-                                        for mx in 0..mx_end {
-                                            // SAFETY: `mx < max_mx <= 16` and caller validated all bounds.
-                                            unsafe {
-                                                let t_off = t_base + *col_offs.get_unchecked(mx);
-                                                let l_off = l_base + mx * micro_row_bytes;
-                                                detile_thick_micro_avx512_const::<$k>(
-                                                    src.as_ptr().add(t_off),
-                                                    dst.as_mut_ptr().add(l_off),
-                                                    row_pitch,
-                                                    depth_pitch,
-                                                );
-                                            }
+                                        // SAFETY: `mx_end <= max_mx <= 16` and caller validated all bounds.
+                                        unsafe {
+                                            detile_thick_micro_row_avx512_const::<$k>(
+                                                src.as_ptr().add(t_base),
+                                                &col_offs,
+                                                dst.as_mut_ptr().add(l_base),
+                                                row_pitch,
+                                                depth_pitch,
+                                                micro_row_bytes,
+                                                mx_end,
+                                            );
                                         }
                                     }
                                 }
@@ -2752,21 +2749,17 @@ impl Layout {
                                         // SAFETY: `(my << micro_h_sh) < bh == pat_y.len()`.
                                         let row_off = unsafe { *pat_y.get_unchecked(my << micro_h_sh) } as usize;
                                         let lin_base = lin_z + y as usize * row_pitch;
-                                        for mx in 0..mx_end {
-                                            // SAFETY: `mx < max_mx <= 16` and caller validated all bounds.
-                                            unsafe {
-                                                let t_off = macro_base
-                                                    + z_off
-                                                    + row_off
-                                                    + *col_offs.get_unchecked(mx);
-                                                let l_off = lin_base + mx * micro_row_bytes;
-                                                tile_thick_micro_avx512_const::<$k>(
-                                                    src.as_ptr().add(l_off),
-                                                    dst.as_mut_ptr().add(t_off),
-                                                    row_pitch,
-                                                    depth_pitch,
-                                                );
-                                            }
+                                        // SAFETY: `mx_end <= max_mx <= 16` and caller validated all bounds.
+                                        unsafe {
+                                            tile_thick_micro_row_avx512_const::<$k>(
+                                                src.as_ptr().add(lin_base),
+                                                dst.as_mut_ptr().add(macro_base + z_off + row_off),
+                                                &col_offs,
+                                                row_pitch,
+                                                depth_pitch,
+                                                micro_row_bytes,
+                                                mx_end,
+                                            );
                                         }
                                     }
                                 }
@@ -3330,10 +3323,10 @@ const fn thick_kernel_id(elem_log2: u8) -> u8 {
     }
 }
 
-/// AVX-512F 256-byte micro-tile detilers: full 64-byte ZMM row stores for
-/// 64B-wide BC1/BC3/BC4/BC5/BC6H/BC7 tiles (`K = 0, 1, 2`) and 512-bit ZMM
-/// loads for 32B-wide RGBA8/R16/RG8 tiles (`K = 3, 4`), delegating 16B-wide
-/// R8 tiles (`K = 5, 6`) to AVX2.
+/// AVX-512F 256-byte micro-tile detilers covering all 7 Thin kernels (`K = 0..=6`):
+/// full 64-byte ZMM loads across every micro-tile (and full 64B ZMM row stores for
+/// 64B-wide BC1/BC3/BC4/BC5/BC6H/BC7 tiles `K = 0..=2`, 32B YMM stores for RGBA8/R16/RG8
+/// `K = 3, 4`, and 16B XMM stores for R8 `K = 5, 6`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2")]
 #[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
@@ -3425,7 +3418,184 @@ unsafe fn detile_micro_avx512_const<const K: u8>(t: *const u8, l: *mut u8, pitch
                     );
                 }
             }
+            // S1 & D1 single-tile tail: delegate to AVX2 to avoid `vextracti32x4` shuffle overhead
+            // (full 4-wide ZMM batches are handled in `detile_micro_row_avx512_const`).
             _ => detile_micro_avx2_const::<K>(t, l, pitch),
+        }
+    }
+}
+
+/// Multi-micro-tile AVX-512F horizontal row detiler: batches 2 adjacent 32B tiles
+/// (`K = 3, 4`: RGBA8/R16/RG8) and 4 adjacent 16B tiles (`K = 5, 6`: R8) into full
+/// 64-byte ZMM cache-line row stores, eliminating 2x–4x linear store uops.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+#[inline]
+unsafe fn detile_micro_row_avx512_const<const K: u8>(
+    t_row: *const u8,
+    col_offs: &[usize; 16],
+    l_row: *mut u8,
+    pitch: usize,
+    micro_row_bytes: usize,
+    mx_end: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `mx_end <= 16` and all tiled/linear offsets are in-bounds.
+    unsafe {
+        let mut mx = 0usize;
+        if K == 3 || K == 4 {
+            let pairs: &[(usize, usize)] = if K == 3 {
+                &[(0usize, 0usize), (128, 4)]
+            } else {
+                &[(0usize, 0usize), (64, 4)]
+            };
+            let stride = if K == 3 { 64usize } else { 128usize };
+            while mx + 2 <= mx_end {
+                let t0 = t_row.add(*col_offs.get_unchecked(mx));
+                let t1 = t_row.add(*col_offs.get_unchecked(mx + 1));
+                let l = l_row.add(mx * micro_row_bytes);
+                for &(t_base, row) in pairs {
+                    let a0 = _mm512_loadu_si512(t0.add(t_base).cast());
+                    let a1 = _mm512_loadu_si512(t0.add(t_base + stride).cast());
+                    let a_lo = _mm512_shuffle_i64x2::<0x88>(a0, a1);
+                    let a_hi = _mm512_shuffle_i64x2::<0xDD>(a0, a1);
+                    let p0_0 = _mm512_shuffle_i64x2::<0xD8>(a_lo, a_lo);
+                    let p1_0 = _mm512_shuffle_i64x2::<0xD8>(a_hi, a_hi);
+                    let b0 = _mm512_loadu_si512(t1.add(t_base).cast());
+                    let b1 = _mm512_loadu_si512(t1.add(t_base + stride).cast());
+                    let b_lo = _mm512_shuffle_i64x2::<0x88>(b0, b1);
+                    let b_hi = _mm512_shuffle_i64x2::<0xDD>(b0, b1);
+                    let p0_1 = _mm512_shuffle_i64x2::<0xD8>(b_lo, b_lo);
+                    let p1_1 = _mm512_shuffle_i64x2::<0xD8>(b_hi, b_hi);
+                    _mm512_storeu_si512(
+                        l.add(row * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0x44>(p0_0, p0_1),
+                    );
+                    _mm512_storeu_si512(
+                        l.add((row + 1) * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0x44>(p1_0, p1_1),
+                    );
+                    _mm512_storeu_si512(
+                        l.add((row + 2) * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0xEE>(p0_0, p0_1),
+                    );
+                    _mm512_storeu_si512(
+                        l.add((row + 3) * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0xEE>(p1_0, p1_1),
+                    );
+                }
+                mx += 2;
+            }
+        } else if K == 5 {
+            while mx + 4 <= mx_end {
+                let t0 = t_row.add(*col_offs.get_unchecked(mx));
+                let t1 = t_row.add(*col_offs.get_unchecked(mx + 1));
+                let t2 = t_row.add(*col_offs.get_unchecked(mx + 2));
+                let t3 = t_row.add(*col_offs.get_unchecked(mx + 3));
+                let l = l_row.add(mx * micro_row_bytes);
+                for g in 0..4usize {
+                    let off = g * 64;
+                    let v0 = _mm512_loadu_si512(t0.add(off).cast());
+                    let v1 = _mm512_loadu_si512(t1.add(off).cast());
+                    let v2 = _mm512_loadu_si512(t2.add(off).cast());
+                    let v3 = _mm512_loadu_si512(t3.add(off).cast());
+                    let a0 = _mm512_shuffle_i64x2::<0x44>(v0, v1);
+                    let a1 = _mm512_shuffle_i64x2::<0xEE>(v0, v1);
+                    let a2 = _mm512_shuffle_i64x2::<0x44>(v2, v3);
+                    let a3 = _mm512_shuffle_i64x2::<0xEE>(v2, v3);
+                    let base = l.add(g * 4 * pitch);
+                    _mm512_storeu_si512(base.cast(), _mm512_shuffle_i64x2::<0x88>(a0, a2));
+                    _mm512_storeu_si512(
+                        base.add(pitch).cast(),
+                        _mm512_shuffle_i64x2::<0xDD>(a0, a2),
+                    );
+                    _mm512_storeu_si512(
+                        base.add(2 * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0x88>(a1, a3),
+                    );
+                    _mm512_storeu_si512(
+                        base.add(3 * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0xDD>(a1, a3),
+                    );
+                }
+                mx += 4;
+            }
+        } else if K == 6 {
+            while mx + 4 <= mx_end {
+                let t0 = t_row.add(*col_offs.get_unchecked(mx));
+                let t1 = t_row.add(*col_offs.get_unchecked(mx + 1));
+                let t2 = t_row.add(*col_offs.get_unchecked(mx + 2));
+                let t3 = t_row.add(*col_offs.get_unchecked(mx + 3));
+                let l = l_row.add(mx * micro_row_bytes);
+                for &(t_base, row) in &[(0usize, 0usize), (128, 8)] {
+                    let a0 = _mm512_loadu_si512(t0.add(t_base).cast());
+                    let b0 = _mm512_loadu_si512(t0.add(t_base + 64).cast());
+                    let a1 = _mm512_loadu_si512(t1.add(t_base).cast());
+                    let b1 = _mm512_loadu_si512(t1.add(t_base + 64).cast());
+                    let a2 = _mm512_loadu_si512(t2.add(t_base).cast());
+                    let b2 = _mm512_loadu_si512(t2.add(t_base + 64).cast());
+                    let a3 = _mm512_loadu_si512(t3.add(t_base).cast());
+                    let b3 = _mm512_loadu_si512(t3.add(t_base + 64).cast());
+
+                    let l0 = _mm512_unpacklo_epi64(a0, b0);
+                    let l1 = _mm512_unpacklo_epi64(a1, b1);
+                    let l2 = _mm512_unpacklo_epi64(a2, b2);
+                    let l3 = _mm512_unpacklo_epi64(a3, b3);
+                    let q0 = _mm512_shuffle_i64x2::<0x44>(l0, l1);
+                    let q1 = _mm512_shuffle_i64x2::<0xEE>(l0, l1);
+                    let q2 = _mm512_shuffle_i64x2::<0x44>(l2, l3);
+                    let q3 = _mm512_shuffle_i64x2::<0xEE>(l2, l3);
+                    let base = l.add(row * pitch);
+                    _mm512_storeu_si512(base.cast(), _mm512_shuffle_i64x2::<0x88>(q0, q2));
+                    _mm512_storeu_si512(
+                        base.add(pitch).cast(),
+                        _mm512_shuffle_i64x2::<0xDD>(q0, q2),
+                    );
+                    _mm512_storeu_si512(
+                        base.add(4 * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0x88>(q1, q3),
+                    );
+                    _mm512_storeu_si512(
+                        base.add(5 * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0xDD>(q1, q3),
+                    );
+
+                    let h0 = _mm512_unpackhi_epi64(a0, b0);
+                    let h1 = _mm512_unpackhi_epi64(a1, b1);
+                    let h2 = _mm512_unpackhi_epi64(a2, b2);
+                    let h3 = _mm512_unpackhi_epi64(a3, b3);
+                    let p0 = _mm512_shuffle_i64x2::<0x44>(h0, h1);
+                    let p1 = _mm512_shuffle_i64x2::<0xEE>(h0, h1);
+                    let p2 = _mm512_shuffle_i64x2::<0x44>(h2, h3);
+                    let p3 = _mm512_shuffle_i64x2::<0xEE>(h2, h3);
+                    _mm512_storeu_si512(
+                        base.add(2 * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0x88>(p0, p2),
+                    );
+                    _mm512_storeu_si512(
+                        base.add(3 * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0xDD>(p0, p2),
+                    );
+                    _mm512_storeu_si512(
+                        base.add(6 * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0x88>(p1, p3),
+                    );
+                    _mm512_storeu_si512(
+                        base.add(7 * pitch).cast(),
+                        _mm512_shuffle_i64x2::<0xDD>(p1, p3),
+                    );
+                }
+                mx += 4;
+            }
+        }
+        while mx < mx_end {
+            detile_micro_avx512_const::<K>(
+                t_row.add(*col_offs.get_unchecked(mx)),
+                l_row.add(mx * micro_row_bytes),
+                pitch,
+            );
+            mx += 1;
         }
     }
 }
@@ -3520,6 +3690,164 @@ unsafe fn tile_micro_avx512_const<const K: u8>(l: *const u8, t: *mut u8, pitch: 
                 }
             }
             _ => tile_micro_avx2_const::<K>(l, t, pitch),
+        }
+    }
+}
+
+/// Multi-micro-tile AVX-512F horizontal row tiler (exact inverse of `detile_micro_row_avx512_const`):
+/// loads full 64-byte ZMM rows across 2 adjacent 32B tiles (`K = 3, 4`) or 4 adjacent 16B tiles
+/// (`K = 5, 6`) and emits full 64-byte ZMM tiled stores.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+#[inline]
+unsafe fn tile_micro_row_avx512_const<const K: u8>(
+    l_row: *const u8,
+    t_row: *mut u8,
+    col_offs: &[usize; 16],
+    pitch: usize,
+    micro_row_bytes: usize,
+    mx_end: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `mx_end <= 16` and all linear/tiled offsets are in-bounds.
+    unsafe {
+        let mut mx = 0usize;
+        if K == 3 || K == 4 {
+            let pairs: &[(usize, usize)] = if K == 3 {
+                &[(0usize, 0usize), (128, 4)]
+            } else {
+                &[(0usize, 0usize), (64, 4)]
+            };
+            let stride = if K == 3 { 64usize } else { 128usize };
+            while mx + 2 <= mx_end {
+                let l = l_row.add(mx * micro_row_bytes);
+                let t0 = t_row.add(*col_offs.get_unchecked(mx));
+                let t1 = t_row.add(*col_offs.get_unchecked(mx + 1));
+                for &(t_base, row) in pairs {
+                    let r0 = _mm512_loadu_si512(l.add(row * pitch).cast());
+                    let r1 = _mm512_loadu_si512(l.add((row + 1) * pitch).cast());
+                    let r2 = _mm512_loadu_si512(l.add((row + 2) * pitch).cast());
+                    let r3 = _mm512_loadu_si512(l.add((row + 3) * pitch).cast());
+                    let p0_0 = _mm512_shuffle_i64x2::<0x44>(r0, r2);
+                    let p1_0 = _mm512_shuffle_i64x2::<0x44>(r1, r3);
+                    let q0_0 = _mm512_shuffle_i64x2::<0x88>(p0_0, p1_0);
+                    let q1_0 = _mm512_shuffle_i64x2::<0xDD>(p0_0, p1_0);
+                    _mm512_storeu_si512(
+                        t0.add(t_base).cast(),
+                        _mm512_shuffle_i64x2::<0xD8>(q0_0, q0_0),
+                    );
+                    _mm512_storeu_si512(
+                        t0.add(t_base + stride).cast(),
+                        _mm512_shuffle_i64x2::<0xD8>(q1_0, q1_0),
+                    );
+
+                    let p0_1 = _mm512_shuffle_i64x2::<0xEE>(r0, r2);
+                    let p1_1 = _mm512_shuffle_i64x2::<0xEE>(r1, r3);
+                    let q0_1 = _mm512_shuffle_i64x2::<0x88>(p0_1, p1_1);
+                    let q1_1 = _mm512_shuffle_i64x2::<0xDD>(p0_1, p1_1);
+                    _mm512_storeu_si512(
+                        t1.add(t_base).cast(),
+                        _mm512_shuffle_i64x2::<0xD8>(q0_1, q0_1),
+                    );
+                    _mm512_storeu_si512(
+                        t1.add(t_base + stride).cast(),
+                        _mm512_shuffle_i64x2::<0xD8>(q1_1, q1_1),
+                    );
+                }
+                mx += 2;
+            }
+        } else if K == 5 {
+            while mx + 4 <= mx_end {
+                let l = l_row.add(mx * micro_row_bytes);
+                let t0 = t_row.add(*col_offs.get_unchecked(mx));
+                let t1 = t_row.add(*col_offs.get_unchecked(mx + 1));
+                let t2 = t_row.add(*col_offs.get_unchecked(mx + 2));
+                let t3 = t_row.add(*col_offs.get_unchecked(mx + 3));
+                for g in 0..4usize {
+                    let base = l.add(g * 4 * pitch);
+                    let r0 = _mm512_loadu_si512(base.cast());
+                    let r1 = _mm512_loadu_si512(base.add(pitch).cast());
+                    let r2 = _mm512_loadu_si512(base.add(2 * pitch).cast());
+                    let r3 = _mm512_loadu_si512(base.add(3 * pitch).cast());
+                    let a0 = _mm512_shuffle_i64x2::<0x44>(r0, r1);
+                    let a1 = _mm512_shuffle_i64x2::<0xEE>(r0, r1);
+                    let a2 = _mm512_shuffle_i64x2::<0x44>(r2, r3);
+                    let a3 = _mm512_shuffle_i64x2::<0xEE>(r2, r3);
+                    let off = g * 64;
+                    _mm512_storeu_si512(t0.add(off).cast(), _mm512_shuffle_i64x2::<0x88>(a0, a2));
+                    _mm512_storeu_si512(t1.add(off).cast(), _mm512_shuffle_i64x2::<0xDD>(a0, a2));
+                    _mm512_storeu_si512(t2.add(off).cast(), _mm512_shuffle_i64x2::<0x88>(a1, a3));
+                    _mm512_storeu_si512(t3.add(off).cast(), _mm512_shuffle_i64x2::<0xDD>(a1, a3));
+                }
+                mx += 4;
+            }
+        } else if K == 6 {
+            while mx + 4 <= mx_end {
+                let l = l_row.add(mx * micro_row_bytes);
+                let t0 = t_row.add(*col_offs.get_unchecked(mx));
+                let t1 = t_row.add(*col_offs.get_unchecked(mx + 1));
+                let t2 = t_row.add(*col_offs.get_unchecked(mx + 2));
+                let t3 = t_row.add(*col_offs.get_unchecked(mx + 3));
+                for &(t_base, row) in &[(0usize, 0usize), (128, 8)] {
+                    let base = l.add(row * pitch);
+                    let r0 = _mm512_loadu_si512(base.cast());
+                    let r1 = _mm512_loadu_si512(base.add(pitch).cast());
+                    let r4 = _mm512_loadu_si512(base.add(4 * pitch).cast());
+                    let r5 = _mm512_loadu_si512(base.add(5 * pitch).cast());
+                    let q0 = _mm512_shuffle_i64x2::<0x44>(r0, r1);
+                    let q1 = _mm512_shuffle_i64x2::<0xEE>(r0, r1);
+                    let q2 = _mm512_shuffle_i64x2::<0x44>(r4, r5);
+                    let q3 = _mm512_shuffle_i64x2::<0xEE>(r4, r5);
+                    let p0_0 = _mm512_shuffle_i64x2::<0x88>(q0, q2);
+                    let p0_1 = _mm512_shuffle_i64x2::<0xDD>(q0, q2);
+                    let p0_2 = _mm512_shuffle_i64x2::<0x88>(q1, q3);
+                    let p0_3 = _mm512_shuffle_i64x2::<0xDD>(q1, q3);
+
+                    let r2 = _mm512_loadu_si512(base.add(2 * pitch).cast());
+                    let r3 = _mm512_loadu_si512(base.add(3 * pitch).cast());
+                    let r6 = _mm512_loadu_si512(base.add(6 * pitch).cast());
+                    let r7 = _mm512_loadu_si512(base.add(7 * pitch).cast());
+                    let s0 = _mm512_shuffle_i64x2::<0x44>(r2, r3);
+                    let s1 = _mm512_shuffle_i64x2::<0xEE>(r2, r3);
+                    let s2 = _mm512_shuffle_i64x2::<0x44>(r6, r7);
+                    let s3 = _mm512_shuffle_i64x2::<0xEE>(r6, r7);
+                    let p1_0 = _mm512_shuffle_i64x2::<0x88>(s0, s2);
+                    let p1_1 = _mm512_shuffle_i64x2::<0xDD>(s0, s2);
+                    let p1_2 = _mm512_shuffle_i64x2::<0x88>(s1, s3);
+                    let p1_3 = _mm512_shuffle_i64x2::<0xDD>(s1, s3);
+
+                    _mm512_storeu_si512(t0.add(t_base).cast(), _mm512_unpacklo_epi64(p0_0, p1_0));
+                    _mm512_storeu_si512(
+                        t0.add(t_base + 64).cast(),
+                        _mm512_unpackhi_epi64(p0_0, p1_0),
+                    );
+                    _mm512_storeu_si512(t1.add(t_base).cast(), _mm512_unpacklo_epi64(p0_1, p1_1));
+                    _mm512_storeu_si512(
+                        t1.add(t_base + 64).cast(),
+                        _mm512_unpackhi_epi64(p0_1, p1_1),
+                    );
+                    _mm512_storeu_si512(t2.add(t_base).cast(), _mm512_unpacklo_epi64(p0_2, p1_2));
+                    _mm512_storeu_si512(
+                        t2.add(t_base + 64).cast(),
+                        _mm512_unpackhi_epi64(p0_2, p1_2),
+                    );
+                    _mm512_storeu_si512(t3.add(t_base).cast(), _mm512_unpacklo_epi64(p0_3, p1_3));
+                    _mm512_storeu_si512(
+                        t3.add(t_base + 64).cast(),
+                        _mm512_unpackhi_epi64(p0_3, p1_3),
+                    );
+                }
+                mx += 4;
+            }
+        }
+        while mx < mx_end {
+            tile_micro_avx512_const::<K>(
+                l_row.add(mx * micro_row_bytes),
+                t_row.add(*col_offs.get_unchecked(mx)),
+                pitch,
+            );
+            mx += 1;
         }
     }
 }
@@ -3742,6 +4070,175 @@ unsafe fn tile_thick_micro_avx512_const<const K: u8>(
                     );
                 }
             }
+        }
+    }
+}
+
+/// 2-wide horizontal AVX-512F 3D Thick micro-tile row detiler: pairs 2 adjacent 1B/2B
+/// micro-tiles (`K = 2`) into pure 16-byte XMM stores with zero GPR domain crossings.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+#[inline]
+unsafe fn detile_thick_micro_row_avx512_const<const K: u8>(
+    t_row: *const u8,
+    col_offs: &[usize; 16],
+    l_row: *mut u8,
+    row_pitch: usize,
+    depth_pitch: usize,
+    micro_row_bytes: usize,
+    mx_end: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `mx_end <= 16` and all tiled/linear offsets are in-bounds.
+    unsafe {
+        let mut mx = 0usize;
+        if K == 2 {
+            let r1 = row_pitch;
+            let r2 = 2 * row_pitch;
+            let r3 = 3 * row_pitch;
+            while mx + 2 <= mx_end {
+                let ta = t_row.add(*col_offs.get_unchecked(mx));
+                let tb = t_row.add(*col_offs.get_unchecked(mx + 1));
+                let l = l_row.add(mx * micro_row_bytes);
+                for z_hi in 0..2usize {
+                    let off = z_hi * 128;
+                    let zb = 4 * z_hi;
+                    let z0 = l.add(zb * depth_pitch);
+                    let z1 = l.add((zb + 1) * depth_pitch);
+                    let z2 = l.add((zb + 2) * depth_pitch);
+                    let z3 = l.add((zb + 3) * depth_pitch);
+                    let va0 = _mm512_loadu_si512(ta.add(off).cast());
+                    let va1 = _mm512_loadu_si512(ta.add(off + 64).cast());
+                    let vb0 = _mm512_loadu_si512(tb.add(off).cast());
+                    let vb1 = _mm512_loadu_si512(tb.add(off + 64).cast());
+                    let loa = _mm512_unpacklo_epi32(va0, va1);
+                    let hia = _mm512_unpackhi_epi32(va0, va1);
+                    let lob = _mm512_unpacklo_epi32(vb0, vb1);
+                    let hib = _mm512_unpackhi_epi32(vb0, vb1);
+
+                    let u_lo = _mm512_unpacklo_epi64(loa, lob);
+                    let u_hi = _mm512_unpackhi_epi64(loa, lob);
+                    _mm_storeu_si128(z0.cast(), _mm512_castsi512_si128(u_lo));
+                    _mm_storeu_si128(z2.cast(), _mm512_extracti32x4_epi32::<1>(u_lo));
+                    _mm_storeu_si128(z0.add(r2).cast(), _mm512_extracti32x4_epi32::<2>(u_lo));
+                    _mm_storeu_si128(z2.add(r2).cast(), _mm512_extracti32x4_epi32::<3>(u_lo));
+                    _mm_storeu_si128(z1.cast(), _mm512_castsi512_si128(u_hi));
+                    _mm_storeu_si128(z3.cast(), _mm512_extracti32x4_epi32::<1>(u_hi));
+                    _mm_storeu_si128(z1.add(r2).cast(), _mm512_extracti32x4_epi32::<2>(u_hi));
+                    _mm_storeu_si128(z3.add(r2).cast(), _mm512_extracti32x4_epi32::<3>(u_hi));
+
+                    let v_lo = _mm512_unpacklo_epi64(hia, hib);
+                    let v_hi = _mm512_unpackhi_epi64(hia, hib);
+                    _mm_storeu_si128(z0.add(r1).cast(), _mm512_castsi512_si128(v_lo));
+                    _mm_storeu_si128(z2.add(r1).cast(), _mm512_extracti32x4_epi32::<1>(v_lo));
+                    _mm_storeu_si128(z0.add(r3).cast(), _mm512_extracti32x4_epi32::<2>(v_lo));
+                    _mm_storeu_si128(z2.add(r3).cast(), _mm512_extracti32x4_epi32::<3>(v_lo));
+                    _mm_storeu_si128(z1.add(r1).cast(), _mm512_castsi512_si128(v_hi));
+                    _mm_storeu_si128(z3.add(r1).cast(), _mm512_extracti32x4_epi32::<1>(v_hi));
+                    _mm_storeu_si128(z1.add(r3).cast(), _mm512_extracti32x4_epi32::<2>(v_hi));
+                    _mm_storeu_si128(z3.add(r3).cast(), _mm512_extracti32x4_epi32::<3>(v_hi));
+                }
+                mx += 2;
+            }
+        }
+        while mx < mx_end {
+            detile_thick_micro_avx512_const::<K>(
+                t_row.add(*col_offs.get_unchecked(mx)),
+                l_row.add(mx * micro_row_bytes),
+                row_pitch,
+                depth_pitch,
+            );
+            mx += 1;
+        }
+    }
+}
+
+/// 2-wide horizontal AVX-512F 3D Thick micro-tile row tiler (exact inverse of
+/// `detile_thick_micro_row_avx512_const`): loads 16-byte XMMs for 2 adjacent 1B/2B
+/// micro-tiles (`K = 2`) with zero GPR-to-vector transfers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+#[inline]
+unsafe fn tile_thick_micro_row_avx512_const<const K: u8>(
+    l_row: *const u8,
+    t_row: *mut u8,
+    col_offs: &[usize; 16],
+    row_pitch: usize,
+    depth_pitch: usize,
+    micro_row_bytes: usize,
+    mx_end: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller guarantees `mx_end <= 16` and all linear/tiled offsets are in-bounds.
+    unsafe {
+        let mut mx = 0usize;
+        if K == 2 {
+            let r1 = row_pitch;
+            let r2 = 2 * row_pitch;
+            let r3 = 3 * row_pitch;
+            while mx + 2 <= mx_end {
+                let l = l_row.add(mx * micro_row_bytes);
+                let ta = t_row.add(*col_offs.get_unchecked(mx));
+                let tb = t_row.add(*col_offs.get_unchecked(mx + 1));
+                for z_hi in 0..2usize {
+                    let off = z_hi * 128;
+                    let zb = 4 * z_hi;
+                    let z0 = l.add(zb * depth_pitch);
+                    let z1 = l.add((zb + 1) * depth_pitch);
+                    let z2 = l.add((zb + 2) * depth_pitch);
+                    let z3 = l.add((zb + 3) * depth_pitch);
+                    macro_rules! pack4 {
+                        ($p0:expr, $p1:expr, $p2:expr, $p3:expr) => {{
+                            let lo = _mm256_inserti128_si256::<1>(
+                                _mm256_castsi128_si256(_mm_loadu_si128(($p0).cast())),
+                                _mm_loadu_si128(($p1).cast()),
+                            );
+                            let hi = _mm256_inserti128_si256::<1>(
+                                _mm256_castsi128_si256(_mm_loadu_si128(($p2).cast())),
+                                _mm_loadu_si128(($p3).cast()),
+                            );
+                            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+                        }};
+                    }
+                    let u_lo = pack4!(z0, z2, z0.add(r2), z2.add(r2));
+                    let u_hi = pack4!(z1, z3, z1.add(r2), z3.add(r2));
+                    let v_lo = pack4!(z0.add(r1), z2.add(r1), z0.add(r3), z2.add(r3));
+                    let v_hi = pack4!(z1.add(r1), z3.add(r1), z1.add(r3), z3.add(r3));
+
+                    let loa = _mm512_castsi512_ps(_mm512_unpacklo_epi64(u_lo, u_hi));
+                    let lob = _mm512_castsi512_ps(_mm512_unpackhi_epi64(u_lo, u_hi));
+                    let hia = _mm512_castsi512_ps(_mm512_unpacklo_epi64(v_lo, v_hi));
+                    let hib = _mm512_castsi512_ps(_mm512_unpackhi_epi64(v_lo, v_hi));
+                    _mm512_storeu_si512(
+                        ta.add(off).cast(),
+                        _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(loa, hia)),
+                    );
+                    _mm512_storeu_si512(
+                        ta.add(off + 64).cast(),
+                        _mm512_castps_si512(_mm512_shuffle_ps::<0xDD>(loa, hia)),
+                    );
+                    _mm512_storeu_si512(
+                        tb.add(off).cast(),
+                        _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(lob, hib)),
+                    );
+                    _mm512_storeu_si512(
+                        tb.add(off + 64).cast(),
+                        _mm512_castps_si512(_mm512_shuffle_ps::<0xDD>(lob, hib)),
+                    );
+                }
+                mx += 2;
+            }
+        }
+        while mx < mx_end {
+            tile_thick_micro_avx512_const::<K>(
+                l_row.add(mx * micro_row_bytes),
+                t_row.add(*col_offs.get_unchecked(mx)),
+                row_pitch,
+                depth_pitch,
+            );
+            mx += 1;
         }
     }
 }
@@ -6280,6 +6777,175 @@ mod tests {
                     l.walk_thin_micro_band_tile_chunk_avx512(&lin_sc, &mut chunk_z, &m, pitch, m.width, 0, m.height);
                 }
                 assert_eq!(chunk_z, tiled_sc, "thin avx512 chunk tile K={expected_k} bpe={bpe}");
+            }
+        }
+    }
+
+    /// Wave 4 bit-exact regression test verifying AVX-512 horizontal row batching:
+    /// 1. 4-wide horizontal pairing (`K = 5, 6`, 1B `R8` Std & Display) and 2-wide pairing
+    ///    (`K = 3, 4`, 2B `R16`/`RG8` and 4B `RGBA8` Std & Display) across ALL micro-tile
+    ///    row-count parities (`mx_end = 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16`), non-multiple
+    ///    edge pixels, AND mip-tail sub-macroblock layouts (`m.tail.is_some()`);
+    /// 2. 2-wide horizontal 3D Thick AVX-512 pairing (`K = 2`, 1B & 2B) across odd/even
+    ///    `mx_end` counts and mip-tail volumes for both detile and tile.
+    #[test]
+    fn wave4_avx512_horizontal_row_batching_and_thick_pairs_match_reference() {
+        // 1. 2D Thin 1B/2B/4B across every `mx_end` remainder mod 4 (including mip chains with tails).
+        for (swizzle, bpe, micro_w) in [
+            (Swizzle::SW_64KB_S, 1u32, 16u32), // K=5 (4-wide pairing)
+            (Swizzle::SW_64KB_D, 1, 16),       // K=6 (4-wide pairing)
+            (Swizzle::SW_64KB_S, 2, 16),       // K=4 (2-wide pairing)
+            (Swizzle::SW_64KB_D, 2, 8),        // K=4 (2-wide pairing)
+            (Swizzle::SW_64KB_S, 4, 8),        // K=4 (2-wide pairing)
+            (Swizzle::SW_64KB_D, 4, 8),        // K=3 (2-wide pairing)
+        ] {
+            for &mx_tiles in &[1u32, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16] {
+                for &edge_extra in &[0u32, 3] {
+                    let w = mx_tiles * micro_w + edge_extra;
+                    let h = 48 + edge_extra;
+                    let l = Layout::new(&desc(w, h, 4, bpe, swizzle)).unwrap();
+                    let tiled: Vec<u8> = (0..l.size as usize)
+                        .map(|i| (i.wrapping_mul(137) ^ (i >> 3) ^ (w as usize)) as u8)
+                        .collect();
+                    for mip in 0..l.mips.len() {
+                        let m = l.mips[mip];
+                        let bytes = m.width as usize * bpe as usize;
+                        let pitch = bytes + 17;
+                        let len = (m.height as usize - 1) * pitch + bytes;
+                        let mut lin_ref = vec![0xdd; len];
+                        l.walk_rows_range_z::<true>(
+                            &tiled, &mut lin_ref, &m, 0, 0..1, pitch, 0, 0..m.height,
+                        );
+
+                        let mut lin_fast = vec![0xdd; len];
+                        l.detile(&tiled, mip as u32, 0, &mut lin_fast, pitch, 0).unwrap();
+                        assert_eq!(
+                            lin_fast, lin_ref,
+                            "Wave 4 detile mismatch sw={swizzle:?} bpe={bpe} {w}x{h} mip={mip}"
+                        );
+
+                        let mut tiled_ref = vec![0x33; tiled.len()];
+                        l.walk_rows_range_z::<false>(
+                            &lin_ref, &mut tiled_ref, &m, 0, 0..1, pitch, 0, 0..m.height,
+                        );
+                        let mut tiled_fast = vec![0x33; tiled.len()];
+                        l.tile(&mut tiled_fast, mip as u32, 0, &lin_ref, pitch, 0).unwrap();
+                        assert_eq!(
+                            tiled_fast, tiled_ref,
+                            "Wave 4 tile mismatch sw={swizzle:?} bpe={bpe} {w}x{h} mip={mip}"
+                        );
+
+                        // Also test explicit AVX-512 vs scalar micro-band paths when `full_w/full_h > 0`.
+                        let [mw, mh] = BLOCK_256_2D[l.element_log2 as usize];
+                        let full_w = m.width & !(mw - 1);
+                        let full_h = m.height & !(mh - 1);
+                        #[cfg(target_arch = "x86_64")]
+                        if full_w > 0
+                            && full_h > 0
+                            && std::arch::is_x86_feature_detected!("avx512f")
+                            && std::arch::is_x86_feature_detected!("avx2")
+                        {
+                            let mut sc_d = vec![0xaa; len];
+                            l.walk_thin_micro_band_scalar::<true>(
+                                &tiled, &mut sc_d, &m, 0, 0, pitch, full_w, 0, full_h, 0,
+                            );
+                            let mut z_d = vec![0xaa; len];
+                            // SAFETY: runtime check confirmed AVX-512F + AVX2.
+                            unsafe {
+                                l.walk_thin_micro_band_avx512::<true>(
+                                    &tiled, &mut z_d, &m, 0, 0, pitch, full_w, 0, full_h, 0,
+                                );
+                            }
+                            assert_eq!(
+                                z_d, sc_d,
+                                "Wave 4 thin avx512 detile sw={swizzle:?} bpe={bpe} {w}x{h} mip={mip}"
+                            );
+
+                            let mut sc_t = vec![0x44; tiled.len()];
+                            l.walk_thin_micro_band_scalar::<false>(
+                                &lin_ref, &mut sc_t, &m, 0, 0, pitch, full_w, 0, full_h, 0,
+                            );
+                            let mut z_t = vec![0x44; tiled.len()];
+                            // SAFETY: runtime check confirmed AVX-512F + AVX2.
+                            unsafe {
+                                l.walk_thin_micro_band_avx512::<false>(
+                                    &lin_ref, &mut z_t, &m, 0, 0, pitch, full_w, 0, full_h, 0,
+                                );
+                            }
+                            assert_eq!(
+                                z_t, sc_t,
+                                "Wave 4 thin avx512 tile sw={swizzle:?} bpe={bpe} {w}x{h} mip={mip}"
+                            );
+
+                            if m.tail.is_none() {
+                                let mut z_c = vec![0x44; tiled.len()];
+                                // SAFETY: runtime check confirmed AVX-512F + AVX2.
+                                unsafe {
+                                    l.walk_thin_micro_band_tile_chunk_avx512(
+                                        &lin_ref, &mut z_c, &m, pitch, full_w, 0, full_h,
+                                    );
+                                }
+                                assert_eq!(
+                                    z_c, sc_t,
+                                    "Wave 4 thin avx512 chunk tile sw={swizzle:?} bpe={bpe} {w}x{h} mip={mip}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 3D Thick 1B & 2B (`K = 2`) 2-wide horizontal AVX-512 pairing across odd & even
+        //    `mx_end` counts and mip-tail volumes.
+        for (bpe, micro_w) in [(1u32, 8u32), (2, 4)] {
+            for &mx_tiles in &[1u32, 2, 3, 4, 5, 7, 8] {
+                let w = mx_tiles * micro_w;
+                let h = 16;
+                let d = 16;
+                let l = Layout::new(&Desc {
+                    dimension: Dimension::Tex3d,
+                    width: w,
+                    height: h,
+                    depth: d,
+                    mips: 3,
+                    element_bytes: bpe,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                })
+                .unwrap();
+                let tiled: Vec<u8> = (0..l.size as usize)
+                    .map(|i| (i.wrapping_mul(83) ^ (i >> 5)) as u8)
+                    .collect();
+                for mip in 0..l.mips.len() {
+                    let m = l.mips[mip];
+                    let bytes = m.width as usize * bpe as usize;
+                    let pitch = bytes + 11;
+                    let plane = pitch * m.height as usize + 13;
+                    let total = (m.depth as usize - 1) * plane + (m.height as usize - 1) * pitch + bytes;
+                    let mut lin_ref = vec![0xee; total];
+                    l.walk_rows_range_z::<true>(
+                        &tiled, &mut lin_ref, &m, 0, 0..m.depth, pitch, plane, 0..m.height,
+                    );
+                    let mut lin_fast = vec![0xee; total];
+                    l.detile(&tiled, mip as u32, 0, &mut lin_fast, pitch, plane).unwrap();
+                    assert_eq!(
+                        lin_fast, lin_ref,
+                        "Wave 4 3D thick detile bpe={bpe} {w}x{h}x{d} mip={mip}"
+                    );
+
+                    let mut tiled_ref = vec![0x11; tiled.len()];
+                    l.walk_rows_range_z::<false>(
+                        &lin_ref, &mut tiled_ref, &m, 0, 0..m.depth, pitch, plane, 0..m.height,
+                    );
+                    let mut tiled_fast = vec![0x11; tiled.len()];
+                    l.tile(&mut tiled_fast, mip as u32, 0, &lin_ref, pitch, plane).unwrap();
+                    assert_eq!(
+                        tiled_fast, tiled_ref,
+                        "Wave 4 3D thick tile bpe={bpe} {w}x{h}x{d} mip={mip}"
+                    );
+                }
             }
         }
     }

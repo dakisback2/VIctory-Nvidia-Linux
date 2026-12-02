@@ -286,6 +286,9 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// Cache `name` (without `"dx.op."`) -> declared [`V::Func`], skipping
+    /// `params` vec + `format!` + type interning on repeated intrinsic calls.
+    op_funcs: std::collections::HashMap<Box<str>, V>,
     main: V,
     pub entry: usize,
 }
@@ -340,6 +343,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            op_funcs: std::collections::HashMap::new(),
             main,
             entry,
         }
@@ -367,15 +371,23 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(&f) = self.op_funcs.get(name) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            let f = self
+                .m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false);
+            self.op_funcs.insert(name.into(), f);
+            f
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 

@@ -92,7 +92,9 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     // never observe `0` across the `0 -> 1` transition once `ticket` is queued.
     LIVE_TICKETS.fetch_add(1, Ordering::AcqRel);
     let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
-    tickets.retain(|entry| entry.weak.strong_count() != 0);
+    if tickets.len() >= 64 {
+        tickets.retain(|entry| entry.weak.strong_count() != 0);
+    }
     tickets.push(TicketEntry {
         owner,
         at,
@@ -139,7 +141,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
-    layout: victory_formats::texture::Layout,
+    layout: Arc<victory_formats::texture::Layout>,
     ticket: Arc<Ticket>,
 }
 
@@ -148,12 +150,21 @@ impl Target {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
-        let (layout, at, size) = crate::resource::title_texture(resource)?;
+        let (at_ptr, desc) = crate::resource::texture_memory(resource)?;
+        let (layout, size) = match crate::texture::cached_single_plane_layout(&desc) {
+            Some((layout, size)) => (layout, size as usize),
+            None => {
+                let (layout, _, size) = crate::resource::title_texture(resource)?;
+                let layout = crate::texture::remember_single_plane_layout(&desc, layout, size as u64);
+                (layout, size)
+            }
+        };
         // Reject unaddressable/XOR-mode layouts before recording a GPU copy
         // and allocating a readback buffer that `land()` could never tile.
         if !layout.addressable() {
             return None;
         }
+        let at = at_ptr as usize;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
@@ -359,7 +370,7 @@ fn with_tiled<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 pub(crate) struct Back {
     readback: Option<Readback>,
     fp: Arc<CachedFootprints>,
-    layout: victory_formats::texture::Layout,
+    layout: Arc<victory_formats::texture::Layout>,
     ticket: Arc<Ticket>,
     fully_covered: bool,
 }
@@ -416,6 +427,40 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     })
 }
 
+/// Returns the inclusive 4 KiB page range `[first, last)` covering `[at, at + size)`.
+#[inline]
+fn page_range(at: usize, size: usize) -> (usize, usize) {
+    const PAGE: usize = 4096;
+    if size == 0 {
+        return (0, 0);
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(size).div_ceil(PAGE);
+    (first, last)
+}
+
+/// Notifies `watch::landed_beside` of a direct `views::beside` write covering
+/// `[at, at + size)`, using a stack buffer for textures up to 512 KiB (all
+/// default GTA 6 ocean readbacks).
+fn notify_landed_beside(at: usize, size: usize) {
+    let (first, last) = page_range(at, size);
+    let count = last.saturating_sub(first);
+    if count == 0 {
+        return;
+    }
+    let spans = [(at, size)];
+    if count <= 128 {
+        let mut stack = [0usize; 128];
+        for (i, slot) in stack[..count].iter_mut().enumerate() {
+            *slot = first + i;
+        }
+        let _ = crate::watch::landed_beside(&stack[..count], &spans);
+    } else {
+        let pages: Vec<usize> = (first..last).collect();
+        let _ = crate::watch::landed_beside(&pages, &spans);
+    }
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -436,20 +481,23 @@ pub(crate) fn land(back: &Back) {
     let (at, end) = back.range();
     let size = end - at;
     let max_threads = tile_threads();
-    with_tiled(size, |tiled| {
+    let wrote_beside = with_tiled(size, |tiled| -> Option<bool> {
         // Phase 1: snapshot uncovered title bytes only when the tiled
         // subresources do not bijectively overwrite all `size` bytes. Full-
         // coverage textures (100% of GTA 6's ocean readbacks) skip this lock
         // acquisition and title-RAM read entirely.
         if !back.fully_covered {
+            if size > 0 && crate::watch::has_demand_in(at, size) {
+                crate::watch::pull_demand_range(at, size);
+            }
             let _mapping = crate::watch::title_memory_reading();
             let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
             if !back.ticket.valid.load(Ordering::Acquire) {
                 note_stale();
-                return;
+                return None;
             }
             if !crate::host::read_into(at as *const u8, tiled) {
-                return;
+                return None;
             }
         }
         // Phase 2: tile from the persistently-mapped readback buffer outside all locks.
@@ -471,24 +519,50 @@ pub(crate) fn land(back: &Back) {
             ) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-                return;
+                return None;
             }
         }
         // Phase 3: re-verify ticket validity under both locks before writing back.
+        // Materialize any Stage C demand blocks outside `MAPPING.read()`, then
+        // prefer direct `views::beside` copy for physical-page views (zero
+        // `VirtualProtect`, zero `ReadProcessMemory`, zero `GUARDS` lock).
+        if size > 0 && crate::watch::has_demand_in(at, size) {
+            crate::watch::pull_demand_range(at, size);
+        }
+        let mut beside = false;
         {
             let _mapping = crate::watch::title_memory_reading();
             let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
             if !back.ticket.valid.load(Ordering::Acquire) {
                 note_stale();
-                return;
+                return None;
             }
-            crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+            if size > 0
+                && !crate::watch::has_demand_in(at, size)
+                && let Some((beside_addr, _whole)) = crate::views::beside(at, size)
+            {
+                // SAFETY: `[beside_addr, beside_addr + size)` is a committed
+                // writable whole-section view kept mapped by `_whole`; `tiled`
+                // is a thread-local buffer of `size` readable bytes disjoint
+                // from the physical-page section view.
+                unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), beside_addr as *mut u8, size) };
+                beside = true;
+            } else {
+                crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+            }
         }
-        let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-        if copied == 1 || copied.is_multiple_of(128) {
-            tracing::info!(copied, bytes = size, "texture readback landed");
-        }
+        Some(beside)
     });
+    let Some(wrote_beside) = wrote_beside else {
+        return;
+    };
+    if wrote_beside {
+        notify_landed_beside(at, size);
+    }
+    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+    if copied == 1 || copied.is_multiple_of(128) {
+        tracing::info!(copied, bytes = size, "texture readback landed");
+    }
 }
 
 /// Lands a batch of texture readbacks in chronological order before the title
@@ -643,5 +717,18 @@ mod tests {
             layout.tile_parallel(&mut from_55, 0, 0, &linear, pitch, linear.len(), 4).unwrap();
             assert_eq!(from_aa, from_55, "untouched byte leaked for {w}x{h} elem={elem}");
         }
+    }
+
+    #[test]
+    fn page_range_covers_aligned_and_unaligned_readback_spans() {
+        assert_eq!(page_range(0x10000, 0), (0, 0));
+        assert_eq!(page_range(0x10000, 1), (0x10, 0x11));
+        assert_eq!(page_range(0x10000, 4096), (0x10, 0x11));
+        assert_eq!(page_range(0x10000, 4097), (0x10, 0x12));
+        assert_eq!(page_range(0x10fff, 2), (0x10, 0x12));
+        // 512 KiB ocean texture = 128 pages (fits stack path cleanly).
+        assert_eq!(page_range(0x1_0000_0000, 512 << 10), (0x10_0000, 0x10_0080));
+        // 1 MiB texture = 256 pages (heap fallback).
+        assert_eq!(page_range(0x1_0000_0000, 1 << 20), (0x10_0000, 0x10_0100));
     }
 }

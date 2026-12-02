@@ -972,14 +972,16 @@ pub(super) fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
-/// Result of looking up or creating a per-frame cached CPU SRV descriptor for
-/// a `View::Shader` texture object ([`cached_object_srv`]).
+/// Result of copying or creating a per-frame cached CPU SRV descriptor for
+/// a `View::Shader` texture object ([`copy_cached_object_srv`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CachedSrv {
-    /// Cached CPU descriptor ready to copy into a shader-visible heap slot.
-    Handle(D3D12_CPU_DESCRIPTOR_HANDLE),
+    /// Cached CPU descriptor was copied directly into the destination slot
+    /// while holding the shard lock.
+    Copied,
     /// Host refused the view (`fits` returned false); caller should write null.
     Refused,
-    /// Caching disabled (`VICTORY_VIEW_COPY=0`), unavailable, or thread cache full.
+    /// Caching disabled (`VICTORY_VIEW_COPY=0`), unavailable, stale frame, or shard full.
     Bypass,
 }
 
@@ -1081,20 +1083,180 @@ pub(super) fn make_object_texture_srv(
     true
 }
 
-/// Per-thread, per-frame CPU-only descriptor cache for repeated `View::Shader`
-/// object texture mirrors (`sync_heaps` / `mirror`). Stores zero `ID3D12Resource`
-/// handles (never pins VRAM) and clears at every frame boundary; keyed by
-/// `(view_key, copy.serial)` (`HostTexture::serial` is monotonically unique per
-/// `ID3D12Resource` creation with immutable `base`/`castable_r9g9b9e5`), making
-/// ABA mathematically impossible even during boot/loading while `frame == 0`.
-/// Caller passes its fixed `frame` so a multi-slot batch collecting handles for
-/// a deferred `CopyDescriptors` call cannot observe a mid-batch cache reset.
-pub(super) fn cached_object_srv(
+type SrvCacheMap = std::collections::HashMap<
+    (u64, u64),
+    u32,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
+struct SrvShardState {
+    frame: u64,
+    next: u32,
+    map: SrvCacheMap,
+}
+
+#[repr(align(64))]
+struct SrvShard(std::sync::RwLock<SrvShardState>);
+
+/// Process-wide 16-shard `RwLock` CPU-only SRV cache shared across all
+/// `victory-records`, `victory-thin`, and submitting threads.
+///
+/// Stores zero `ID3D12Resource` handles (never pins VRAM) and clears each shard
+/// lazily when `frame` advances. Keyed by `(view_key, copy.serial)` where
+/// `HostTexture::serial` is monotonically unique per `ID3D12Resource` creation
+/// with immutable `base`/`castable_r9g9b9e5`, making ABA impossible even while
+/// `frame == 0`. `CopyDescriptorsSimple` executes while holding the shard lock,
+/// preventing any frame-rollover race on the source slot.
+pub(super) struct SharedSrvCache {
+    _heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    shards: [SrvShard; Self::SHARDS],
+}
+
+// SAFETY: CPU-only descriptor heap partitioned into `SHARDS` disjoint regions;
+// every access to shard `s`'s slots holds `shards[s]`'s `RwLock` (read for
+// immutable copies, write for creation/rollover).
+unsafe impl Send for SharedSrvCache {}
+// SAFETY: as above.
+unsafe impl Sync for SharedSrvCache {}
+
+impl SharedSrvCache {
+    pub(super) const SHARDS: usize = 16;
+    pub(super) const SHARD_SLOTS: u32 = 512;
+
+    pub(super) fn new(host: &crate::host::Host) -> Option<Self> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: Self::SHARDS as u32 * Self::SHARD_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .ok()?;
+        // SAFETY: live heap, plain queries.
+        let (start, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(kind) as usize,
+            )
+        };
+        let shards = std::array::from_fn(|_| {
+            SrvShard(std::sync::RwLock::new(SrvShardState {
+                frame: u64::MAX,
+                next: 0,
+                map: SrvCacheMap::with_capacity_and_hasher(64, Default::default()),
+            }))
+        });
+        Some(Self {
+            _heap: heap,
+            start,
+            step,
+            shards,
+        })
+    }
+
+    #[inline]
+    fn shard_index(key: u64) -> usize {
+        ((key as usize) ^ ((key >> 32) as usize)) & (Self::SHARDS - 1)
+    }
+
+    #[inline]
+    fn slot(&self, shard: usize, idx: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.start + (shard * Self::SHARD_SLOTS as usize + idx as usize) * self.step,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn copy_or_create(
+        &self,
+        device: &ID3D12Device,
+        key: u64,
+        resource: crate::object::This,
+        copy: &crate::resource::HostTexture,
+        desc: &Option<[u32; 10]>,
+        frame: u64,
+        dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> CachedSrv {
+        let s_idx = Self::shard_index(key);
+        let cache_key = (key, copy.serial);
+        {
+            let shard = self.shards[s_idx].0.read().unwrap_or_else(|e| e.into_inner());
+            if shard.frame == frame
+                && let Some(&idx) = shard.map.get(&cache_key)
+            {
+                let src = self.slot(s_idx, idx);
+                // SAFETY: `src` stays immutable while this shard's read guard is
+                // held; `dst` is an in-bounds caller-locked destination slot.
+                unsafe {
+                    device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+                return CachedSrv::Copied;
+            }
+            if shard.frame != u64::MAX && frame < shard.frame {
+                return CachedSrv::Bypass;
+            }
+        }
+        let mut shard = self.shards[s_idx].0.write().unwrap_or_else(|e| e.into_inner());
+        if shard.frame != frame {
+            if shard.frame != u64::MAX && frame < shard.frame {
+                return CachedSrv::Bypass;
+            }
+            shard.frame = frame;
+            shard.next = 0;
+            shard.map.clear();
+        }
+        if let Some(&idx) = shard.map.get(&cache_key) {
+            let src = self.slot(s_idx, idx);
+            // SAFETY: holding this shard's write guard; `src` is live and `dst` is caller-locked.
+            unsafe {
+                device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            return CachedSrv::Copied;
+        }
+        if shard.next >= Self::SHARD_SLOTS {
+            return CachedSrv::Bypass;
+        }
+        let idx = shard.next;
+        let handle = self.slot(s_idx, idx);
+        if !make_object_texture_srv(device, resource, copy, desc, handle) {
+            return CachedSrv::Refused;
+        }
+        shard.next = idx + 1;
+        shard.map.insert(cache_key, idx);
+        // SAFETY: `handle` was just populated under this shard's write guard;
+        // `dst` is an in-bounds caller-locked destination slot.
+        unsafe {
+            device.CopyDescriptorsSimple(1, dst, handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        CachedSrv::Copied
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_count(&self, key: u64) -> usize {
+        self.shards[Self::shard_index(key)]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .len()
+    }
+}
+
+/// Copies a cached per-frame CPU SRV descriptor for `View::Shader(resource, desc)`
+/// into `dst` (creating and caching it on first miss in the process-wide 16-shard
+/// [`SharedSrvCache`]).
+pub(super) fn copy_cached_object_srv(
     key: u64,
     resource: crate::object::This,
     copy: &crate::resource::HostTexture,
     desc: &Option<[u32; 10]>,
     frame: u64,
+    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> CachedSrv {
     static COPY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*COPY_ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_COPY").is_none_or(|v| v != "0")) {
@@ -1103,89 +1265,11 @@ pub(super) fn cached_object_srv(
     let Some(host) = host() else {
         return CachedSrv::Bypass;
     };
-    const SLOTS: u32 = 2048;
-    type SrvMap = std::collections::HashMap<
-        (u64, u64),
-        u32,
-        std::hash::BuildHasherDefault<crate::host::AddressHash>,
-    >;
-    struct SyncSrvCache {
-        _heap: ID3D12DescriptorHeap,
-        start: usize,
-        step: usize,
-        frame: u64,
-        next: u32,
-        map: SrvMap,
-    }
-    impl SyncSrvCache {
-        fn new(host: &crate::host::Host) -> Option<Self> {
-            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            // SAFETY: plain non-shader-visible CPU descriptor heap creation.
-            let heap: ID3D12DescriptorHeap = unsafe {
-                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: SLOTS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                    NodeMask: 0,
-                })
-            }
-            .ok()?;
-            // SAFETY: live heap, plain queries.
-            let (start, step) = unsafe {
-                (
-                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
-                    host.device.GetDescriptorHandleIncrementSize(kind) as usize,
-                )
-            };
-            Some(Self {
-                _heap: heap,
-                start,
-                step,
-                frame: u64::MAX,
-                next: 0,
-                map: SrvMap::with_capacity_and_hasher(256, Default::default()),
-            })
-        }
-
-        #[inline]
-        fn slot(&self, idx: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-            D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: self.start + idx as usize * self.step,
-            }
-        }
-    }
-    thread_local! {
-        static CACHE: std::cell::RefCell<Option<Option<SyncSrvCache>>> = const { std::cell::RefCell::new(None) };
-    }
-    let cache_key = (key, copy.serial);
-    CACHE
-        .try_with(|cell| {
-            let mut opt = cell.borrow_mut();
-            let cache = opt.get_or_insert_with(|| SyncSrvCache::new(host)).as_mut();
-            let Some(cache) = cache else {
-                return CachedSrv::Bypass;
-            };
-            if cache.frame != frame {
-                cache.frame = frame;
-                cache.next = 0;
-                cache.map.clear();
-            }
-            if let Some(&idx) = cache.map.get(&cache_key) {
-                return CachedSrv::Handle(cache.slot(idx));
-            }
-            if cache.next >= SLOTS {
-                return CachedSrv::Bypass;
-            }
-            let idx = cache.next;
-            let handle = cache.slot(idx);
-            if !make_object_texture_srv(&host.device, resource, copy, desc, handle) {
-                return CachedSrv::Refused;
-            }
-            cache.next = idx + 1;
-            cache.map.insert(cache_key, idx);
-            CachedSrv::Handle(handle)
-        })
-        .unwrap_or(CachedSrv::Bypass)
+    static CACHE: std::sync::OnceLock<Option<SharedSrvCache>> = std::sync::OnceLock::new();
+    let Some(cache) = CACHE.get_or_init(|| SharedSrvCache::new(host)).as_ref() else {
+        return CachedSrv::Bypass;
+    };
+    cache.copy_or_create(&host.device, key, resource, copy, desc, frame, dst)
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it

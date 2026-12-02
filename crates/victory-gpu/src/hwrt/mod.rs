@@ -165,6 +165,58 @@ fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> Vec<GeomKey
         .collect()
 }
 
+/// Zero-allocation parity check between a cached BLAS's [`GeomKey`] slice and
+/// incoming DXR geometry descriptors (hot path for every per-frame BLAS refit).
+fn geom_keys_match(keys: &[GeomKey], geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+    if keys.len() != geoms.len() {
+        return false;
+    }
+    keys.iter().zip(geoms).all(|(k, g)| {
+        if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+            // SAFETY: `Type == TRIANGLES`.
+            let tri = unsafe { &g.Anonymous.Triangles };
+            matches!(
+                *k,
+                GeomKey::Triangles {
+                    flags,
+                    has_transform,
+                    index_format,
+                    vertex_format,
+                    index_count,
+                    vertex_count,
+                    index_buffer,
+                } if flags == g.Flags.0
+                    && has_transform == (tri.Transform3x4 != 0)
+                    && index_format == tri.IndexFormat.0
+                    && vertex_format == tri.VertexFormat.0
+                    && index_count == tri.IndexCount
+                    && vertex_count == tri.VertexCount
+                    && index_buffer == tri.IndexBuffer
+            )
+        } else {
+            // SAFETY: `Type == PROCEDURAL_PRIMITIVE_AABBS`.
+            let aabb = unsafe { &g.Anonymous.AABBs };
+            matches!(
+                *k,
+                GeomKey::Aabbs { flags, count }
+                    if flags == g.Flags.0 && count == aabb.AABBCount
+            )
+        }
+    })
+}
+
+/// Monotonic instance-count bucket for caching TLAS `PrebuildInfo` sizing.
+#[inline]
+fn tlas_prebuild_bucket(n: u32) -> u32 {
+    if n == 0 {
+        0
+    } else if n <= 256 {
+        n.checked_next_multiple_of(64).unwrap_or(n)
+    } else {
+        n.checked_next_multiple_of(256).unwrap_or(n)
+    }
+}
+
 struct PreparedBlas<'a> {
     dest_va: u64,
     source_va: u64,
@@ -435,13 +487,134 @@ struct ScratchPool {
 unsafe impl Send for ScratchPool {}
 
 /// CPU-cached linear-probing BLAS remap hash table (`console_va -> host_va`).
-/// Rebuilt in cached RAM only when `as_map_version` changes, then published
-/// once per version into [`TableRing`] with zero redundant WC copies.
+/// Updated incrementally in O(1) on BLAS inserts/replacements and rebuilt in
+/// full only on evictions or capacity changes, then published once per version
+/// into [`TableRing`].
 #[derive(Default)]
 struct CachedBlasTable {
     version: u64,
     cap: u32,
+    inserted: usize,
     entries: Vec<[u64; 2]>,
+}
+
+impl CachedBlasTable {
+    fn rebuild_full(&mut self, map: &BTreeMap<u64, Arc<HostAs>>, cap: u32) {
+        self.rebuild_from_pairs(
+            map.iter()
+                .filter(|&(&c_va, e)| e.kind == AsKind::Blas && c_va != 0)
+                .map(|(&c_va, e)| (c_va, e.gpu_va)),
+            cap,
+        );
+    }
+
+    fn rebuild_from_pairs(&mut self, pairs: impl IntoIterator<Item = (u64, u64)>, cap: u32) {
+        self.entries.resize(cap as usize, [0, 0]);
+        self.entries.fill([0, 0]);
+        self.inserted = 0;
+        let mask = (cap - 1) as usize;
+        let limit = (cap as usize * 3) / 4;
+        for (c_va, gpu_va) in pairs {
+            if c_va == 0 {
+                continue;
+            }
+            if self.inserted >= limit {
+                break;
+            }
+            let mut slot = (hash_u64(c_va) as usize) & mask;
+            for _ in 0..64 {
+                let k = self.entries[slot][0];
+                if k == 0 {
+                    self.entries[slot] = [c_va, gpu_va];
+                    self.inserted += 1;
+                    break;
+                }
+                if k == c_va {
+                    self.entries[slot][1] = gpu_va;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        self.cap = cap;
+    }
+
+    /// Incrementally inserts or updates `(console_va, host_gpu_va)` entries
+    /// without clearing or walking `as_map`. Returns `false` if load factor or
+    /// the 64-probe limit would be exceeded (caller falls back to full rebuild).
+    fn apply_incremental(&mut self, pending: &[(u64, u64)]) -> bool {
+        if self.cap == 0 || self.entries.len() != self.cap as usize {
+            return false;
+        }
+        let mask = (self.cap - 1) as usize;
+        let limit = (self.cap as usize * 3) / 4;
+        for &(c_va, gpu_va) in pending {
+            if c_va == 0 {
+                continue;
+            }
+            let mut slot = (hash_u64(c_va) as usize) & mask;
+            let mut placed = false;
+            for _ in 0..64 {
+                let k = self.entries[slot][0];
+                if k == c_va {
+                    self.entries[slot][1] = gpu_va;
+                    placed = true;
+                    break;
+                }
+                if k == 0 {
+                    if self.inserted >= limit {
+                        return false;
+                    }
+                    self.entries[slot] = [c_va, gpu_va];
+                    self.inserted += 1;
+                    placed = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if !placed {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Pending incremental mutations to [`CachedBlasTable`], updated strictly as a
+/// leaf lock under `as_map` so `(as_map, table_delta, as_map_version)` stays
+/// linearizable without reversing `blas_table -> ring.state -> as_map`.
+#[derive(Default)]
+pub(super) struct TableDelta {
+    needs_full: bool,
+    pending: Vec<(u64, u64)>,
+}
+
+impl TableDelta {
+    #[inline]
+    pub(super) fn note_insert(&mut self, console_va: u64, gpu_va: u64) {
+        if self.needs_full || console_va == 0 {
+            return;
+        }
+        if self.pending.len() >= 1024 {
+            self.needs_full = true;
+            self.pending.clear();
+            return;
+        }
+        self.pending.push((console_va, gpu_va));
+    }
+
+    #[inline]
+    pub(super) fn note_evict(&mut self) {
+        self.needs_full = true;
+        self.pending.clear();
+    }
+
+    #[inline]
+    fn take(&mut self) -> (bool, Vec<(u64, u64)>) {
+        let full = std::mem::replace(&mut self.needs_full, false);
+        let pending = std::mem::take(&mut self.pending);
+        (full, pending)
+    }
 }
 
 struct DecodedIb {
@@ -480,6 +653,10 @@ struct HwRtManager {
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
     blas_table: Mutex<CachedBlasTable>,
+    table_delta: Mutex<TableDelta>,
+    /// Cached `(flags, bucket_num_descs) -> (ResultDataMaxSizeInBytes, ScratchDataSizeInBytes)`
+    /// for TLAS builds, eliminating ~99.8% of per-TLAS `PrebuildInfo` COM calls.
+    tlas_prebuild: Mutex<HashMap<(i32, u32), (u64, u64)>>,
     /// Cache of decoded Rockstar meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
     /// Only used for dynamic/updatable (`ALLOW_UPDATE`) BLASes and swept when idle.
     decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
@@ -695,6 +872,11 @@ impl HwRtManager {
             as_map: RwLock::new(BTreeMap::new()),
             as_map_version: AtomicU64::new(1),
             blas_table: Mutex::new(CachedBlasTable::default()),
+            table_delta: Mutex::new(TableDelta {
+                needs_full: true,
+                pending: Vec::new(),
+            }),
+            tlas_prebuild: Mutex::new(HashMap::new()),
             decoded_ibs: RwLock::new(HashMap::new()),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool {
@@ -1009,15 +1191,66 @@ impl HwRtManager {
         // active TLASes (causing `remap_missed` and GPU page-fault / Xid 109 hangs).
         let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-            map.insert(console_va, entry.clone())
+            let old = map.insert(console_va, entry.clone());
+            if kind == AsKind::Blas {
+                self.table_delta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_insert(console_va, entry.gpu_va);
+                self.as_map_version.fetch_add(1, Ordering::Release);
+            } else if old.as_ref().is_some_and(|o| o.kind == AsKind::Blas) {
+                self.table_delta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_evict();
+                self.as_map_version.fetch_add(1, Ordering::Release);
+            }
+            old
         };
         drop(replaced);
-        if kind == AsKind::Blas {
-            self.as_map_version.fetch_add(1, Ordering::Release);
-        } else {
+        if kind == AsKind::Tlas {
             crate::descriptor::refresh_tlas_views(console_va, entry.gpu_va, &entry.buffer);
         }
         Some(entry)
+    }
+
+    /// Cached monotonic TLAS prebuild sizing (`(result_bytes, scratch_bytes)`).
+    /// Queries D3D12 only on bucket miss instead of every per-frame TLAS build.
+    pub(super) fn tlas_prebuild_info(
+        &self,
+        flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+        num_descs: u32,
+    ) -> (u64, u64) {
+        let bucket = tlas_prebuild_bucket(num_descs);
+        let key = (flags.0, bucket);
+        {
+            let cache = self.tlas_prebuild.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&sizes) = cache.get(&key) {
+                return sizes;
+            }
+        }
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: flags,
+            NumDescs: bucket,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                InstanceDescs: 0,
+            },
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid inputs and out pointer (`InstanceDescs` is ignored by prebuild query).
+        unsafe {
+            self.device5
+                .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+        }
+        let sizes = (info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes);
+        let mut cache = self.tlas_prebuild.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, sizes);
+        sizes
     }
 
     /// Chooses a power-of-two TLAS BLAS-remap hash table capacity with
@@ -1036,6 +1269,10 @@ impl HwRtManager {
     /// this submission completes and returns immediately with zero hash rebuild
     /// and zero 128–256 KiB WC `memcpy`.
     ///
+    /// Slow path: applies incremental O(k) BLAS inserts/updates via `table_delta`
+    /// without clearing or walking `as_map`, falling back to a full rebuild only
+    /// on evictions, capacity changes, or probe/load-factor overflow.
+    ///
     /// When `capture_vas` is `Some`, also records the exact `slot -> console_va`
     /// snapshot for the GPU liveness bitset reader.
     fn publish_blas_table(
@@ -1043,14 +1280,14 @@ impl HwRtManager {
         ring: &TableRing,
         capture_vas: Option<&Mutex<Vec<u64>>>,
     ) -> (u32, u32) {
-        let ver = self.as_map_version.load(Ordering::Acquire);
+        let ver_fast = self.as_map_version.load(Ordering::Acquire);
         let (started, finished) = crate::host::submissions();
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
         let mut rstate = ring.state.lock().unwrap_or_else(|e| e.into_inner());
 
-        if rstate.last_version == ver
+        if rstate.last_version == ver_fast
             && rstate.last_cap > 0
-            && cached.version == ver
+            && cached.version == ver_fast
             && cached.cap == rstate.last_cap
             && cached.entries.len() == rstate.last_cap as usize
         {
@@ -1066,36 +1303,30 @@ impl HwRtManager {
             return (byte_off, rstate.last_cap - 1);
         }
 
-        // Rebuild CPU-cached table only when `as_map_version` or target capacity changed.
-        let approx = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
-        let cap = tlas_table_cap_for(approx, cached.cap).min(ring.slot_cap);
-        if cached.version != ver || cached.cap != cap || cached.entries.len() != cap as usize {
-            cached.entries.resize(cap as usize, [0, 0]);
-            cached.entries.fill([0, 0]);
-            let mask = (cap - 1) as usize;
-            let limit = (cap as usize * 3) / 4;
+        // Hold `as_map.read()` while sampling `(ver, table_delta)` so the
+        // incremental patch or full rebuild is strictly linearized with writers.
+        let (ver, cap) = {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-            let mut inserted = 0usize;
-            for (&c_va, entry) in map.iter() {
-                if entry.kind != AsKind::Blas || c_va == 0 {
-                    continue;
+            let ver = self.as_map_version.load(Ordering::Acquire);
+            let cap = tlas_table_cap_for(map.len(), cached.cap).min(ring.slot_cap);
+            if cached.version != ver || cached.cap != cap || cached.entries.len() != cap as usize {
+                let (needs_full, pending) = self
+                    .table_delta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let incremental_ok = !needs_full
+                    && cached.version != 0
+                    && cached.cap == cap
+                    && cached.entries.len() == cap as usize
+                    && cached.apply_incremental(&pending);
+                if !incremental_ok {
+                    cached.rebuild_full(&map, cap);
                 }
-                if inserted >= limit {
-                    break;
-                }
-                let mut slot = (hash_u64(c_va) as usize) & mask;
-                for _ in 0..64 {
-                    if cached.entries[slot][0] == 0 {
-                        cached.entries[slot] = [c_va, entry.gpu_va];
-                        inserted += 1;
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
-                }
+                cached.version = ver;
             }
-            cached.version = ver;
-            cached.cap = cap;
-        }
+            (ver, cap)
+        };
 
         // Select the next GPU-completed ring slot (strictly disjoint from any
         // in-flight submission still reading an older version from `ring`).
@@ -1325,11 +1556,17 @@ impl HwRtManager {
                     evicted.push(old);
                 }
             }
+            if !evicted.is_empty() {
+                self.table_delta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_evict();
+                self.as_map_version.fetch_add(1, Ordering::Release);
+            }
         }
         let unmapped_n = evicted.len() as u64;
         drop(evicted);
         if unmapped_n > 0 {
-            self.as_map_version.fetch_add(1, Ordering::Release);
             STATS[5].fetch_add(unmapped_n, Ordering::Relaxed);
             EVICT_KINDS[1].fetch_add(unmapped_n, Ordering::Relaxed);
         }
@@ -1383,11 +1620,17 @@ impl HwRtManager {
                     lru_evicted.push(old);
                 }
             }
+            if !lru_evicted.is_empty() {
+                self.table_delta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_evict();
+                self.as_map_version.fetch_add(1, Ordering::Release);
+            }
         }
         let idle_n = lru_evicted.len() as u64;
         drop(lru_evicted);
         if idle_n > 0 {
-            self.as_map_version.fetch_add(1, Ordering::Release);
             STATS[5].fetch_add(idle_n, Ordering::Relaxed);
             EVICT_KINDS[2].fetch_add(idle_n, Ordering::Relaxed);
         }

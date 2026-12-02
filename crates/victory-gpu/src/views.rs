@@ -952,6 +952,20 @@ pub fn title_memory_section_window(section: usize) -> Option<SectionWindow> {
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<(usize, Arc<WholeView>)> {
+    // Defense-in-depth for Stage C (`VICTORY_LAZY_LAND=1`): never hand out an
+    // unguarded `WholeView` alias over an armed `PAGE_NOACCESS` demand block so
+    // no reader/writer can silently observe stale pre-GPU bytes. Single atomic
+    // load fast-skip when Stage C is inactive.
+    if crate::watch::has_demand_in(at, len.max(1)) {
+        return None;
+    }
+    beside_raw(at, len)
+}
+
+/// Internal variant of [`beside`] used ONLY by `watch::demand::materialize_demand_block`
+/// to land GPU bytes into the section's `WholeView` while the title VA remains
+/// `PAGE_NOACCESS` (preventing sibling threads from seeing partial bytes).
+pub(crate) fn beside_raw(at: usize, len: usize) -> Option<(usize, Arc<WholeView>)> {
     let first = at / K64;
     let end = at.saturating_add(len.max(1));
     let last = end.div_ceil(K64);

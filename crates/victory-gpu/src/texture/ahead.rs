@@ -176,6 +176,23 @@ pub(crate) fn drain() -> usize {
     waiting
 }
 
+fn take_matching<T>(deque: &mut VecDeque<T>, pred: impl Fn(&T) -> bool) -> Option<T> {
+    let pos = deque.iter().position(pred)?;
+    deque.remove(pos)
+}
+
+fn promote_matching<T>(deque: &mut VecDeque<T>, pred: impl Fn(&T) -> bool) -> bool {
+    let Some(pos) = deque.iter().position(pred) else {
+        return false;
+    };
+    if pos > 0
+        && let Some(item) = deque.remove(pos)
+    {
+        deque.push_front(item);
+    }
+    true
+}
+
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
@@ -183,9 +200,30 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
+    let serial = copy.serial;
+    // Rescue `copy` ahead of speculative bindless textures instead of blocking
+    // this recording worker behind a deep queue: if still queued for detiling,
+    // detile it inline and push to the front of `READY`; otherwise if already
+    // detiled in `READY`, promote it to the front for the next copy batch.
+    let queued_job = {
+        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        take_matching(&mut queue, |j| j.copy.serial == serial)
+    };
+    if let Some(job) = queued_job {
+        job.staging.refresh();
+        let mut ready = READY.0.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = ready.is_empty();
+        ready.push_front(job);
+        if was_empty {
+            READY.1.notify_one();
+        }
+    } else {
+        let mut ready = READY.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = promote_matching(&mut ready, |j| j.copy.serial == serial);
+    }
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.as_ref().is_some_and(|m| m.contains_key(&copy.serial)) && started.elapsed().as_millis() < 1000 {
+    while way.as_ref().is_some_and(|m| m.contains_key(&serial)) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
@@ -709,5 +747,18 @@ mod tests {
         );
         assert_eq!(background_ccd_mask(0x3f00_003f, Some(0x3f00_003f)), None);
         assert_eq!(background_ccd_mask(all_48t, None), None);
+    }
+
+    #[test]
+    fn listed_priority_rescue_and_front_promotion_preserve_order() {
+        let mut q: VecDeque<u64> = VecDeque::from([10, 20, 30, 40]);
+        assert_eq!(take_matching(&mut q, |&x| x == 30), Some(30));
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![10, 20, 40]);
+        assert_eq!(take_matching(&mut q, |&x| x == 99), None);
+        assert!(promote_matching(&mut q, |&x| x == 40));
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![40, 10, 20]);
+        assert!(promote_matching(&mut q, |&x| x == 40));
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![40, 10, 20]);
+        assert!(!promote_matching(&mut q, |&x| x == 99));
     }
 }

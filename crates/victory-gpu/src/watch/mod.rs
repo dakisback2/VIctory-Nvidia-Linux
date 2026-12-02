@@ -47,6 +47,10 @@ pub(crate) use demand::{
     arm_demand_blocks, demand_stats, disarm_demand_range, has_demand_in, pull_demand_range,
     register_demand_handler,
 };
+pub use demand::{
+    title_memory_demand_active, title_memory_has_demand_ranges, title_memory_has_demand_sections,
+    title_memory_pull_demand_ranges, title_memory_pull_demand_sections,
+};
 use demand::{
     DEMAND, demand_active, demand_ever_armed, disarm_demand_range_on_unmap,
     materialize_demand_block, materialize_demand_range,
@@ -182,6 +186,30 @@ impl WrittenPages {
             }
         }
         out
+    }
+
+    /// Zero-allocation check whether any page in `[first, last)` has a write
+    /// stamp strictly greater than `since` (early-exits on the first match and
+    /// skips entire 64-page stripes whose `max <= since`).
+    fn any_gt(&self, first: usize, last: usize, since: u64) -> bool {
+        if first >= last || self.0.is_empty() {
+            return false;
+        }
+        let first_stripe = first >> 6;
+        let last_stripe = (last - 1) >> 6;
+        for (&stripe_idx, stripe) in self.0.range(first_stripe..=last_stripe) {
+            if stripe.max <= since {
+                continue;
+            }
+            let base = stripe_idx << 6;
+            let bits = stripe.mask & in_word(base, first, last);
+            for bit in BitsOf(bits) {
+                if stripe.stamps[bit] > since {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn all_le(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
@@ -1409,6 +1437,23 @@ fn writes_and<R>(
 /// Callers that treat write-watched and guarded view memory differently (such
 /// as texture refresh) can query once instead of issuing a failing
 /// `writes(..., false)` before falling back to `writes(..., true)`.
+/// Zero-allocation equivalent of [`writes_with_kind`] for callers that only
+/// test whether any page in `[start, end)` was written after `since`. Returns
+/// `(now, any_written_after_since, via_guard)` (treating `since == 0` as
+/// `any_written = true` to match `last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked)`).
+#[allow(dead_code)]
+pub(crate) fn any_written_since(
+    start: usize,
+    end: usize,
+    since: u64,
+    guarded: bool,
+) -> Option<(u64, bool, bool)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    writes_and(start, end, guarded, |j, now, is_guarded| {
+        (now, since == 0 || j.written.any_gt(first, last, since), is_guarded)
+    })
+}
+
 pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     writes_and(start, end, guarded, |j, now, is_guarded| {

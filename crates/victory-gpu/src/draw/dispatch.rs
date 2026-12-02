@@ -113,7 +113,7 @@ impl State {
         list.gpu_breadcrumb("dispatch", &p.name, [x, y, z]);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
-        if p.stages.iter().any(|stage| stage.translated().stores) {
+        if self.bind_wrote_batch {
             self.buffers_written();
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -459,7 +459,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-            if prepared.stores {
+            if prepared.wrote_batch {
                 self.buffers_written();
             }
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -483,7 +483,7 @@ impl State {
     }
 
     pub(super) fn table_entry(
-        &self,
+        &mut self,
         list: &HostList,
         u: &UsedResource,
         used_idx: usize,
@@ -503,7 +503,9 @@ impl State {
         if let Some(view) = host.mirror(index, handle, true) {
             let buf_writes = STORES.get() && written.writes_used_buffer(used_idx);
             let img_writes = IMAGE_STORES.get() && written.writes_used_image(used_idx);
-            readable_uav(list, u.kind, &view, buf_writes, img_writes);
+            if let Some(id) = readable_uav(list, u.kind, &view, buf_writes, img_writes) {
+                self.note_buffer_write(id);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -698,13 +700,15 @@ impl State {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         let used_idx = group.used_indices[ei];
-                        readable_uav(
+                        if let Some(id) = readable_uav(
                             list,
                             u.kind,
                             &view,
                             STORES.get() && written.writes_used_buffer(used_idx),
                             IMAGE_STORES.get() && written.writes_used_image(used_idx),
-                        );
+                        ) {
+                            self.note_buffer_write(id);
+                        }
                     }
                 }
                 for &k in selected.iter() {
@@ -714,14 +718,15 @@ impl State {
                     let handle = table + u64::from(k) * 32;
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
-                    {
-                        readable_uav(
+                        && let Some(id) = readable_uav(
                             list,
                             kind,
                             &view,
                             STORES.get() && dyn_buf_writes,
                             IMAGE_STORES.get() && dyn_img_writes,
-                        );
+                        )
+                    {
+                        self.note_buffer_write(id);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -797,13 +802,15 @@ impl State {
                             } else {
                                 (dyn_buf_writes, dyn_img_writes)
                             };
-                            readable_uav(
+                            if let Some(id) = readable_uav(
                                 list,
                                 kind,
                                 &view,
                                 STORES.get() && buf_w,
                                 IMAGE_STORES.get() && img_w,
-                            );
+                            ) {
+                                self.note_buffer_write(id);
+                            }
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -857,13 +864,15 @@ impl State {
                             } else {
                                 (dyn_buf_writes, dyn_img_writes)
                             };
-                            readable_uav(
+                            if let Some(id) = readable_uav(
                                 list,
                                 kind,
                                 &view,
                                 STORES.get() && buf_w,
                                 IMAGE_STORES.get() && img_w,
-                            );
+                            ) {
+                                self.note_buffer_write(id);
+                            }
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -992,7 +1001,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            if prepared.stores {
+            if prepared.wrote_batch {
                 self.buffers_written();
             }
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -1104,7 +1113,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            if prepared.stores {
+            if prepared.wrote_batch {
                 self.buffers_written();
             }
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -1121,20 +1130,13 @@ impl State {
 }
 
 impl State {
-    /// Shaders that can write buffers were recorded: arguments may be others
-    /// from here on.
+    /// Shaders that can write one of the active indirect clamp batch's argument
+    /// source buffers (or arbitrary buffers) were recorded: arguments may be
+    /// others from here on.
     pub(super) fn buffers_written(&mut self) {
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
-        }
-    }
-
-    /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
-    /// if its shaders can store to buffers).
-    pub(super) fn drew(&mut self, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.buffers_written();
         }
     }
 
@@ -1428,12 +1430,8 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
-        if kind == DISPATCH {
-            if p.stages.iter().any(|stage| stage.translated().stores) {
-                self.buffers_written();
-            }
-        } else {
-            self.drew(Some(p));
+        if self.bind_wrote_batch {
+            self.buffers_written();
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it

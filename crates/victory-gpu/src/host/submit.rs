@@ -613,6 +613,7 @@ fn begin_record_check(job: CheckJob) -> Result<RecordingCheck, CheckDone> {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-check".into()).spawn(|| {
             crate::cores::keep_helper_on_fast_cores("victory-check");
+            crate::texture::ahead::pin_off_title_ccd();
             loop {
                 let job = {
                     let mut st = CHECK_WORKER.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -710,6 +711,7 @@ unsafe fn begin_record_preludes(jobs: PreludeJobList) -> Result<RecordingPrelude
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-prelude".into()).spawn(|| {
             crate::cores::keep_helper_on_fast_cores("victory-prelude");
+            crate::texture::ahead::pin_off_title_ccd();
             loop {
                 let jobs = {
                     let mut st = PRELUDE_WORKER.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -989,7 +991,10 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
+            if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || {
+                crate::texture::ahead::pin_off_title_ccd();
+                card_clock_watch(clock)
+            }) {
                 tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
             }
         });
@@ -1811,101 +1816,128 @@ impl Host {
     /// there is one.
     pub(super) fn relay_card_back(
         &self,
-        plans: &[(&CardPlan, u64)],
+        plans: Vec<(CardPlan, u64)>,
         fetch: &mut Option<RelayFetch>,
         meanwhile: &mut dyn FnMut(&[(usize, usize)]),
     ) {
         use crate::land;
         let gathering = std::time::Instant::now();
-        let differs = CARD_DIFFERS.get().copied().or_else(|| {
-            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
-        });
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
+        let mut piece_behind: Vec<u64> = Vec::new();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
             fetch.had.landing(first);
         }
-        // SAFETY: the mapping of the results. The compares of these plans
-        // have run, and their dwords are given to no other plan before these
-        // are done with (`card_done`).
-        let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
-        if let Some(differs) = differs {
-            type FastSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<AddressHash>>;
-            let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
-            let mut flagged: FastSet<(usize, u32)> = FastSet::default();
-            let mut flagged_shadows: FastSet<usize> = FastSet::default();
-            let has_had = fetch.as_ref().is_some_and(|f| !f.had.is_empty());
-            let mut total_compared = 0u64;
-            for &(plan, behind) in plans {
-                flagged.clear();
-                flagged_shadows.clear();
-                for r in &plan.ranges {
-                    total_compared += u64::from(r.span.pieces);
-                    let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
-                    let mut any = false;
-                    if !r.compared {
-                        for p in 0..r.span.pieces {
-                            flagged.insert((copy, r.span.first + p));
-                            any = true;
-                        }
-                    } else {
-                        let base = r.at as usize;
-                        let count = r.span.pieces as usize;
-                        if base + count <= differs.len() {
-                            for (p, &d) in differs[base..base + count].iter().enumerate() {
-                                if d & 1 != 0 {
-                                    flagged.insert((copy, r.span.first + p as u32));
-                                    any = true;
-                                }
+        {
+            let differs = CARD_DIFFERS.get().copied().or_else(|| {
+                let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+                work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
+            });
+            // SAFETY: the mapping of the results. The compares of these plans
+            // have run, and their dwords are given to no other plan before
+            // `card_done` runs below (strictly after this scope ends).
+            let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+            if let Some(differs) = differs {
+                type FastSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<AddressHash>>;
+                type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
+                let mut seen: FastMap<(usize, usize, usize), usize> = FastMap::default();
+                let mut flagged: FastSet<(usize, u32)> = FastSet::default();
+                let mut flagged_shadows: FastSet<usize> = FastSet::default();
+                let has_had = fetch.as_ref().is_some_and(|f| !f.had.is_empty());
+                let mut total_compared = 0u64;
+                for (plan, flight_fence) in &plans {
+                    let flight_fence = *flight_fence;
+                    let sent_as = plan.sent_as;
+                    flagged.clear();
+                    flagged_shadows.clear();
+                    for r in &plan.ranges {
+                        total_compared += u64::from(r.span.pieces);
+                        let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                        let mut any = false;
+                        if !r.compared {
+                            for p in 0..r.span.pieces {
+                                flagged.insert((copy, r.span.first + p));
+                                any = true;
                             }
                         } else {
-                            for p in 0..r.span.pieces {
-                                if differs.get(base + p as usize).is_none_or(|&d| d & 1 != 0) {
-                                    flagged.insert((copy, r.span.first + p));
-                                    any = true;
+                            let base = r.at as usize;
+                            let count = r.span.pieces as usize;
+                            if base + count <= differs.len() {
+                                for (p, &d) in differs[base..base + count].iter().enumerate() {
+                                    if d & 1 != 0 {
+                                        flagged.insert((copy, r.span.first + p as u32));
+                                        any = true;
+                                    }
                                 }
-                            }
-                        }
-                    }
-                    if any {
-                        flagged_shadows.insert(copy);
-                    }
-                }
-                if flagged.is_empty() {
-                    continue;
-                }
-                for r in &plan.ranges {
-                    let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
-                    if !flagged_shadows.contains(&copy) {
-                        continue;
-                    }
-                    for p in 0..r.span.pieces {
-                        if !flagged.contains(&(copy, r.span.first + p)) {
-                            continue;
-                        }
-                        let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && !seen.contains(&(copy, lo, hi)) {
-                            if has_had {
-                                let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
-                                if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
-                                    land::count(land::stat::HAD, 1);
-                                    land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
-                                    if land::skip_on() {
-                                        continue;
+                            } else {
+                                for p in 0..r.span.pieces {
+                                    if differs.get(base + p as usize).is_none_or(|&d| d & 1 != 0) {
+                                        flagged.insert((copy, r.span.first + p));
+                                        any = true;
                                     }
                                 }
                             }
-                            seen.insert((copy, lo, hi));
-                            pieces.push((r.shadow.clone(), lo, hi, total));
-                            total += (hi - lo) as u64;
+                        }
+                        if any {
+                            flagged_shadows.insert(copy);
+                        }
+                    }
+                    if flagged.is_empty() {
+                        continue;
+                    }
+                    for r in &plan.ranges {
+                        let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                        if !flagged_shadows.contains(&copy) {
+                            continue;
+                        }
+                        for p in 0..r.span.pieces {
+                            if !flagged.contains(&(copy, r.span.first + p)) {
+                                continue;
+                            }
+                            let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                            if lo < hi {
+                                if let Some(&idx) = seen.get(&(copy, lo, hi)) {
+                                    piece_behind[idx] = piece_behind[idx].max(sent_as);
+                                    continue;
+                                }
+                                if has_had {
+                                    let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
+                                    if fetch.as_ref().is_some_and(|f| f.had.holds(flight_fence, key)) {
+                                        land::count(land::stat::HAD, 1);
+                                        land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
+                                        if land::skip_on() {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                seen.insert((copy, lo, hi), pieces.len());
+                                pieces.push((r.shadow.clone(), lo, hi, total));
+                                piece_behind.push(sent_as);
+                                total += (hi - lo) as u64;
+                            }
                         }
                     }
                 }
+                if total_compared > 0 {
+                    crate::shadow::CARD_STATS[2].fetch_add(total_compared, Ordering::Relaxed);
+                }
             }
-            if total_compared > 0 {
-                crate::shadow::CARD_STATS[2].fetch_add(total_compared, Ordering::Relaxed);
+        }
+        // Stage C (`VICTORY_LAZY_LAND=1`): defer cold interior 64 KiB blocks of
+        // `>= 16 MiB` carded shadows by arming them `PAGE_NOACCESS` instead of
+        // eagerly DMA-fetching and 16-thread CPU-merging them on every flight.
+        let mut deferred_ranges: Vec<(usize, usize)> = Vec::new();
+        if crate::config::get().lazy_land && land::on() && !pieces.is_empty() {
+            let mut eager = Vec::with_capacity(pieces.len());
+            for ((shadow, lo, hi, _), sent_behind) in pieces.into_iter().zip(piece_behind) {
+                if crate::shadow::lazy_try_defer_piece(&shadow, lo, hi, sent_behind) {
+                    let base = shadow.span().0 as usize;
+                    deferred_ranges.push((base + lo, base + hi));
+                    continue;
+                }
+                eager.push((shadow, lo, hi, 0));
             }
+            pieces = eager;
         }
         if land::on() {
             // In the order they are landed, each byte of a copy once.
@@ -1930,7 +1962,14 @@ impl Host {
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
+        // `differs` is no longer borrowed and every copy-buffer is strongly held
+        // by `pieces`: return `plans` to `CARD_WORK` as soon as the copy list is
+        // submitted (overlapped with PCIe DMA) or immediately if nothing is fetched.
+        let mut done_plans: Vec<CardPlan> = plans.into_iter().map(|(p, _)| p).collect();
         if pieces.is_empty() {
+            for plan in done_plans {
+                self.card_done(plan);
+            }
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
             let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
@@ -1943,10 +1982,13 @@ impl Host {
         let mut actual_card_ranges: Vec<(usize, usize)> = Vec::new();
         join_ranges(
             &mut actual_card_ranges,
-            pieces.iter().map(|(shadow, lo, hi, _)| {
-                let base = shadow.span().0 as usize;
-                (base + *lo, base + *hi)
-            }),
+            pieces
+                .iter()
+                .map(|(shadow, lo, hi, _)| {
+                    let base = shadow.span().0 as usize;
+                    (base + *lo, base + *hi)
+                })
+                .chain(deferred_ranges),
         );
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
@@ -1963,7 +2005,7 @@ impl Host {
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
-        // buffers (the copies are held by the plans); the fence and the
+        // buffers (the copies are held by `pieces`); the fence and the
         // event are this thread's.
         let ran = unsafe {
             (|| -> windows::core::Result<(u64, u64)> {
@@ -1994,6 +2036,9 @@ impl Host {
                     let (ahead, copy_after) = scan_relay_ahead(&line().line, completed_now, behind);
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
+                    for plan in std::mem::take(&mut done_plans) {
+                        self.card_done(plan);
+                    }
                     meanwhile(&actual_card_ranges);
                     fence.SetEventOnCompletion(sent, event)?;
                     if self.wait_fence_event(event, |elapsed| {
@@ -2015,6 +2060,9 @@ impl Host {
                 drop(order);
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
+                for plan in std::mem::take(&mut done_plans) {
+                    self.card_done(plan);
+                }
                 meanwhile(&actual_card_ranges);
                 fence.SetEventOnCompletion(sent, event)?;
                 if self.wait_fence_event(event, |elapsed| {
@@ -2042,6 +2090,19 @@ impl Host {
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
         let merging = std::time::Instant::now();
+        // Stage C (`VICTORY_LAZY_LAND=1`): pre-pull any armed demand blocks
+        // overlapping eager `pieces` strictly outside `shadow.merging` and
+        // `MAPPING.read()`, preventing `views::beside` from writing past an
+        // overlapping shadow's `PAGE_NOACCESS` block.
+        if crate::watch::title_memory_demand_active() {
+            for (shadow, lo, hi, _) in &pieces {
+                let title = shadow.span().0 as usize + *lo;
+                let len = *hi - *lo;
+                if len > 0 && crate::watch::has_demand_in(title, len) {
+                    crate::watch::pull_demand_range(title, len);
+                }
+            }
+        }
         let mut written = 0;
         if land::on() {
             let titles: Vec<(usize, usize)> =
@@ -2109,7 +2170,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    pub(super) fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    pub(super) fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
         type SmallBack = (ID3D12Resource, usize, [usize; 3]);
         let mut deferred_backs: Vec<(usize, Vec<crate::texback::Back>, Vec<SmallBack>)> = Vec::new();
@@ -2126,27 +2187,64 @@ impl Host {
             }
         }
         {
-            let flights: Vec<(usize, &Flight)> = items
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, l)| match l {
-                    Late::Run(flight) => Some((idx, flight.as_ref())),
-                    _ => None,
-                })
-                .collect();
-            if !flights.is_empty() {
+            let has_flights = items.iter().any(|l| matches!(l, Late::Run(_)));
+            if has_flights {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    let runs: Vec<&HostList> = flights.iter().flat_map(|(_, f)| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                    let flight_count = items.iter().filter(|l| matches!(l, Late::Run(_))).count();
+                    let runs: Vec<&HostList> = items
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(flight) => Some(flight.as_ref()),
+                            _ => None,
+                        })
+                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                        .collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
-                        flights.len(),
+                        flight_count,
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
                     ));
                 }
-                let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|(_, f)| Some((f.card.as_ref()?, f.fence))).collect();
+                // All flights in `items` have already finished on the Direct queue.
+                // Extract completed descriptor tables, card plans, and host pools
+                // up front so they recycle inside `relay_card_back`'s `meanwhile()`
+                // (overlapped with PCIe Copy-Queue DMA, freeing dynamic slots and
+                // pools 10-15 ms earlier instead of stalling title fence wakeups).
+                let mut plans: Vec<(CardPlan, u64)> = Vec::new();
+                let mut pending_tables: Vec<(usize, u32, u32)> = Vec::new();
+                let mut pending_compare_lists: Vec<Prelude> = Vec::new();
+                let mut pending_upload_held: Vec<AsyncUploadHeld> = Vec::new();
+                let mut pending_owns: Vec<card_steps::Taken> = Vec::new();
+                for item in &mut items {
+                    if let Late::Run(flight) = item {
+                        if let Some(card) = flight.card.take() {
+                            plans.push((card, flight.fence));
+                        }
+                        if let Some(compare_list) = flight.compare_list.take() {
+                            pending_compare_lists.push(compare_list);
+                        }
+                        if let Some(upload_held) = flight.upload_held.take() {
+                            pending_upload_held.push(upload_held);
+                        }
+                        if let Some(own) = flight.own.take() {
+                            pending_owns.push(own);
+                        }
+                        for detached in &mut flight.lists {
+                            detached.take_tables(&mut pending_tables);
+                        }
+                    }
+                }
+                let flights: Vec<(usize, &Flight)> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, l)| match l {
+                        Late::Run(flight) => Some((idx, flight.as_ref())),
+                        _ => None,
+                    })
+                    .collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
                 // Base title ranges written outside `relay_card_back` (`Late::Write`
@@ -2195,6 +2293,24 @@ impl Host {
                         }
                     }
                 }
+                let mut release_pending_pools = || {
+                    if !pending_tables.is_empty() {
+                        let mut tables = std::mem::take(&mut pending_tables);
+                        crate::list::coalesce_dynamic_ranges(&mut tables);
+                        for (heap, first, n) in tables {
+                            crate::descriptor::release_dynamic(heap, first, n);
+                        }
+                    }
+                    for compare_list in std::mem::take(&mut pending_compare_lists) {
+                        return_async_compare_list(compare_list);
+                    }
+                    for upload_held in std::mem::take(&mut pending_upload_held) {
+                        return_async_upload(upload_held);
+                    }
+                    for own in std::mem::take(&mut pending_owns) {
+                        own.landed();
+                    }
+                };
                 let mut pending_slot = (!pending_backs.is_empty()).then_some(pending_backs);
                 let mut dispatch_backs = |actual_card_ranges: &[(usize, usize)]| {
                     let Some(pending) = pending_slot.take() else {
@@ -2221,7 +2337,11 @@ impl Host {
                     }
                 };
                 let mut hand_back = relay_hand_back(&back);
-                self.relay_card_back(&plans, fetch, &mut |actual_card_ranges| {
+                self.relay_card_back(plans, fetch, &mut |actual_card_ranges| {
+                    // Release coalesced dynamic descriptor slots and host pools
+                    // FIRST while Copy-Queue DMA runs on GPU, immediately
+                    // unblocking `victory-list` workers and `dynamic_tight()`.
+                    release_pending_pools();
                     if crate::land::on() {
                         hand_back.look(crate::land::stat::SCAN_BESIDE);
                     }
@@ -2229,8 +2349,9 @@ impl Host {
                 });
                 hand_back.merge();
                 // If `relay_card_back` had no card pieces to fetch, `meanwhile`
-                // did not run: classify and land disjoint readbacks now before any
-                // title notification.
+                // did not run: release pending pools and land readbacks now
+                // before any title notification.
+                release_pending_pools();
                 dispatch_backs(&[]);
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -2316,28 +2437,16 @@ impl Host {
                         }
                         flush_batch(&mut tex_backs, &mut small_backs, &mut small_ranges);
                     }
-                    for (_, mut flight) in group {
+                    for (_, flight) in group {
                         last = flight.number;
-                        if let Some(card) = flight.card {
-                            self.card_done(card);
-                        }
-                        if let Some(compare_list) = flight.compare_list {
-                            return_async_compare_list(compare_list);
-                        }
-                        if let Some(upload_held) = flight.upload_held {
-                            return_async_upload(upload_held);
-                        }
-                        if let Some(own) = flight.own {
-                            own.landed();
-                        }
-                        for detached in &mut flight.lists {
-                            detached.release_tables();
-                        }
                         landed.push((flight.lists, flight.order));
                     }
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
+                    if bytes > 0 && crate::watch::has_demand_in(at, bytes) {
+                        crate::watch::pull_demand_range(at, bytes);
+                    }
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
@@ -2411,8 +2520,8 @@ impl Host {
         if plan.ranges.is_empty() {
             return;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(work) = work.as_mut() else {
+        let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = guard.as_mut() else {
             return;
         };
         // SAFETY: the mapping of the results, which the compare (it has
@@ -2496,10 +2605,21 @@ impl Host {
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
                 CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
+            let (fetched_buf, fetched_data) = (fetched.clone(), *data);
+            drop(guard);
+            if crate::watch::title_memory_demand_active() {
+                for &(i, lo, hi, _) in &pieces {
+                    let title = plan.ranges[i].shadow.span().0 as usize + lo;
+                    let len = hi - lo;
+                    if len > 0 && crate::watch::has_demand_in(title, len) {
+                        crate::watch::pull_demand_range(title, len);
+                    }
+                }
+            }
             if wide_merge() && pieces.len() >= 8 {
                 // The pieces are apart from one another (each its own bytes
                 // of its copy and of title memory): several at a time.
-                let fetched = *data;
+                let fetched = fetched_data;
                 let counts: std::sync::Arc<Vec<std::sync::atomic::AtomicUsize>> =
                     std::sync::Arc::new((0..plan.ranges.len()).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect());
                 let each = pieces.len().div_ceil(8);
@@ -2531,11 +2651,12 @@ impl Host {
                 for &(i, lo, hi, at) in &pieces {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run.
-                    let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
+                    let gpu = unsafe { std::slice::from_raw_parts((fetched_data + at as usize) as *const u8, hi - lo) };
                     let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
                     written[i] += merged;
                 }
             }
+            drop(fetched_buf);
         }
         for (_, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
@@ -2829,6 +2950,7 @@ impl Host {
             // In the order given: what tells the title the card is done.
             let mut last = 0;
             let mut landed = Vec::new();
+            let mut settle_tables: Vec<(usize, u32, u32)> = Vec::new();
             for item in items {
                 match item {
                     Late::Run(mut flight) => {
@@ -2846,12 +2968,23 @@ impl Host {
                             return_async_upload(upload_held);
                         }
                         for detached in &mut flight.lists {
-                            detached.release_tables();
+                            detached.take_tables(&mut settle_tables);
                         }
                         landed.push((flight.lists, flight.order));
                     }
-                    Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
+                    Late::Write(at, what, bytes) => {
+                        if bytes > 0 && crate::watch::has_demand_in(at, bytes) {
+                            crate::watch::pull_demand_range(at, bytes);
+                        }
+                        what.write(at as *mut u8, bytes);
+                    }
                     Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                }
+            }
+            if !settle_tables.is_empty() {
+                crate::list::coalesce_dynamic_ranges(&mut settle_tables);
+                for (heap, first, n) in settle_tables {
+                    crate::descriptor::release_dynamic(heap, first, n);
                 }
             }
             if last > 0 {
@@ -3245,6 +3378,66 @@ impl Host {
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, own.as_ref());
         }
+        // Stage C (`VICTORY_LAZY_LAND=1`): pre-pull any armed demand blocks
+        // read or written by CPU-executed steps (`Copy`, `Fill`, `Placed`,
+        // `Plane`, `Host`) BEFORE `run_deferred`, strictly outside `list.deferred`,
+        // `CARD_WORK`, `QUEUE_ORDER`, and `shadow` locks. `Step::Refresh` is
+        // deliberately skipped here because `Shadow::update` pulls only CPU-stale
+        // pages (`shadow/ops.rs`).
+        if crate::watch::title_memory_demand_active() {
+            let mut to_pull: Vec<(usize, usize)> = Vec::new();
+            for list in runs {
+                let own_bits = own.as_ref().and_then(|o| o.bits_for(list));
+                let d = list.deferred();
+                for (i, step) in d.copies.iter().enumerate() {
+                    if matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Refresh(..))
+                        && card_steps::Taken::bit_set(own_bits, i)
+                    {
+                        continue;
+                    }
+                    match step {
+                        &Step::Copy(dst, src, len) if len > 0 => {
+                            if crate::watch::has_demand_in(src, len) {
+                                to_pull.push((src, len));
+                            }
+                            if crate::watch::has_demand_in(dst, len) {
+                                to_pull.push((dst, len));
+                            }
+                        }
+                        &Step::Fill(_, src, len, _) if len > 0 => {
+                            if crate::watch::has_demand_in(src, len) {
+                                to_pull.push((src, len));
+                            }
+                        }
+                        Step::Placed(p) if p.len > 0 => {
+                            if crate::watch::has_demand_in(p.src, p.len) {
+                                to_pull.push((p.src, p.len));
+                            }
+                            if crate::watch::has_demand_in(p.dst, p.len) {
+                                to_pull.push((p.dst, p.len));
+                            }
+                        }
+                        &Step::Plane((at, len), _) if len > 0 => {
+                            if crate::watch::has_demand_in(at, len) {
+                                to_pull.push((at, len));
+                            }
+                        }
+                        &Step::Host(_, (from, to)) if from < to => {
+                            let len = to - from;
+                            if crate::watch::has_demand_in(from, len) {
+                                to_pull.push((from, len));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (at, len) in to_pull {
+                if crate::watch::has_demand_in(at, len) {
+                    crate::watch::pull_demand_range(at, len);
+                }
+            }
+        }
         let mut prelude_jobs: PreludeJobList = Vec::new();
         for list in runs {
             let own_bits = own.as_ref().and_then(|o| o.bits_for(list));
@@ -3602,6 +3795,9 @@ impl Host {
             // may be what tells the title that they are there.
             read_backs(list);
             for &(at, what, bytes) in &list.deferred().writes {
+                if bytes > 0 && crate::watch::has_demand_in(at, bytes) {
+                    crate::watch::pull_demand_range(at, bytes);
+                }
                 what.write(at as *mut u8, bytes);
             }
         }

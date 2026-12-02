@@ -59,13 +59,37 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
+    /// Cached negation per node (`Bool(u32::MAX)` when not yet computed).
+    neg: Vec<Bool>,
     unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// Bounded direct-mapped computed table for [`Self::ite`].
+    /// Empty slots have `slot.0 == Bool::FALSE` (which `ite` handles before probing).
+    memo: Vec<(Bool, Bool, Bool, Bool)>,
+    memo_writes: usize,
+    /// Bounded direct-mapped computed table for [`Self::implies`].
+    /// `0` = empty, `1` = false, `2` = true.
+    implies_cache: Vec<(Bool, Bool, u8)>,
+    implies_writes: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+}
+
+#[inline]
+fn hash_triple(f: Bool, g: Bool, h: Bool) -> usize {
+    let mut x = u64::from(f.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= u64::from(g.0).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= u64::from(h.0).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 32)) as usize
+}
+
+#[inline]
+fn hash_pair(a: Bool, b: Bool) -> usize {
+    let mut x = u64::from(a.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= u64::from(b.0).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (x ^ (x >> 32)) as usize
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -101,6 +125,10 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// Maximum entries in [`Bools::memo`] (65,536 * 16 B = 1 MiB, L2/L3-resident).
+const MAX_MEMO: usize = 1 << 16;
+/// Maximum entries in [`Bools::implies_cache`] (16,384 * 12 B = 192 KiB).
+const MAX_IMPLIES_CACHE: usize = 1 << 14;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -121,13 +149,36 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
+            neg: vec![Bool::TRUE, Bool::FALSE],
             unique: Map::default(),
-            memo: Map::default(),
+            memo: Vec::new(),
+            memo_writes: 0,
+            implies_cache: Vec::new(),
+            implies_writes: 0,
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
         }
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.nodes.push((TERMINAL, Bool::FALSE, Bool::FALSE));
+        self.nodes.push((TERMINAL, Bool::TRUE, Bool::TRUE));
+        self.neg.clear();
+        self.neg.push(Bool::TRUE);
+        self.neg.push(Bool::FALSE);
+        self.unique.clear();
+        self.memo
+            .fill((Bool::FALSE, Bool::FALSE, Bool::FALSE, Bool::FALSE));
+        self.memo_writes = 0;
+        self.implies_cache.fill((Bool::FALSE, Bool::FALSE, 0));
+        self.implies_writes = 0;
+        self.atoms.clear();
+        self.born.clear();
+        self.ids.clear();
+        self.overflow = false;
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -139,14 +190,21 @@ impl Bools {
 
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
-        let mut vars = self.vars(b);
-        vars.sort_unstable();
-        vars.into_iter().map(|v| self.atoms[v as usize]).collect()
+        self.vars(b)
+            .into_iter()
+            .map(|v| self.atoms[v as usize])
+            .collect()
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return Vec::new();
+        }
+        if lo.0 <= Bool::TRUE.0 && hi.0 <= Bool::TRUE.0 {
+            return vec![v];
+        }
         let mut seen: Map<Bool, ()> = Map::default();
-        let mut var_seen: Map<u32, ()> = Map::default();
         let mut vars = Vec::new();
         let mut stack = vec![b];
         while let Some(b) = stack.pop() {
@@ -154,11 +212,16 @@ impl Bools {
             if v == TERMINAL || seen.insert(b, ()).is_some() {
                 continue;
             }
-            if var_seen.insert(v, ()).is_none() {
-                vars.push(v);
+            vars.push(v);
+            if lo.0 > Bool::TRUE.0 {
+                stack.push(lo);
             }
-            stack.extend([lo, hi]);
+            if hi.0 > Bool::TRUE.0 {
+                stack.push(hi);
+            }
         }
+        vars.sort_unstable();
+        vars.dedup();
         vars
     }
 
@@ -185,6 +248,7 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
+        self.neg.push(Bool(u32::MAX));
         self.unique.insert((v, lo, hi), b);
         b
     }
@@ -197,26 +261,99 @@ impl Bools {
         }
     }
 
-    fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+    fn memo_insert(&mut self, f: Bool, g: Bool, h: Bool, r: Bool) {
+        if self.memo.is_empty() {
+            self.memo
+                .resize(256, (Bool::FALSE, Bool::FALSE, Bool::FALSE, Bool::FALSE));
+        } else if self.memo_writes >= self.memo.len() && self.memo.len() < MAX_MEMO {
+            let new_len = (self.memo.len() * 2).min(MAX_MEMO);
+            let mut next = vec![(Bool::FALSE, Bool::FALSE, Bool::FALSE, Bool::FALSE); new_len];
+            let mask = new_len - 1;
+            for &(mf, mg, mh, mr) in &self.memo {
+                if mf != Bool::FALSE {
+                    next[hash_triple(mf, mg, mh) & mask] = (mf, mg, mh, mr);
+                }
+            }
+            self.memo = next;
+            self.memo_writes = 0;
+        }
+        let mask = self.memo.len() - 1;
+        self.memo[hash_triple(f, g, h) & mask] = (f, g, h, r);
+        self.memo_writes += 1;
+    }
+
+    fn implies_cache_insert(&mut self, a: Bool, b: Bool, r: bool) {
+        if self.implies_cache.is_empty() {
+            self.implies_cache.resize(128, (Bool::FALSE, Bool::FALSE, 0));
+        } else if self.implies_writes >= self.implies_cache.len()
+            && self.implies_cache.len() < MAX_IMPLIES_CACHE
+        {
+            let new_len = (self.implies_cache.len() * 2).min(MAX_IMPLIES_CACHE);
+            let mut next = vec![(Bool::FALSE, Bool::FALSE, 0); new_len];
+            let mask = new_len - 1;
+            for &(ea, eb, er) in &self.implies_cache {
+                if er != 0 {
+                    next[hash_pair(ea, eb) & mask] = (ea, eb, er);
+                }
+            }
+            self.implies_cache = next;
+            self.implies_writes = 0;
+        }
+        let mask = self.implies_cache.len() - 1;
+        self.implies_cache[hash_pair(a, b) & mask] = (a, b, if r { 2 } else { 1 });
+        self.implies_writes += 1;
+    }
+
+    fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         if f == Bool::TRUE || g == h {
             return g;
         }
         if f == Bool::FALSE {
             return h;
         }
+        if g == f {
+            g = Bool::TRUE;
+        }
+        if h == f {
+            h = Bool::FALSE;
+        }
+        if g == h {
+            return g;
+        }
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        if (g, h) == (Bool::FALSE, Bool::TRUE) {
+            return self.not(f);
+        }
+        // Canonicalize commutative `and(f, g)` and `or(f, h)` so symmetric calls share slots.
+        if h == Bool::FALSE && f.0 > g.0 {
+            std::mem::swap(&mut f, &mut g);
+        } else if g == Bool::TRUE && f.0 > h.0 {
+            std::mem::swap(&mut f, &mut h);
+        }
+        if !self.memo.is_empty() {
+            let idx = hash_triple(f, g, h) & (self.memo.len() - 1);
+            let (mf, mg, mh, mr) = self.memo[idx];
+            if mf == f && mg == g && mh == h {
+                return mr;
+            }
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
+        if !self.overflow {
+            self.memo_insert(f, g, h, r);
+        }
         r
     }
 
@@ -229,7 +366,25 @@ impl Bools {
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let cached = self.neg[a.0 as usize];
+        if cached.0 != u32::MAX {
+            return cached;
+        }
+        let (v, lo, hi) = self.nodes[a.0 as usize];
+        let nlo = self.not(lo);
+        let nhi = self.not(hi);
+        if self.overflow {
+            return Bool::FALSE;
+        }
+        let r = self.mk(v, nlo, nhi);
+        if !self.overflow {
+            self.neg[a.0 as usize] = r;
+            self.neg[r.0 as usize] = a;
+        }
+        r
     }
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
@@ -330,6 +485,23 @@ impl Bools {
         let Some(&target_v) = self.ids.get(&atom) else {
             return false;
         };
+        let mut memo = Map::default();
+        self.implies_var(b, target_v, expected, &mut memo)
+    }
+
+    fn implies_var(
+        &self,
+        b: Bool,
+        target_v: u32,
+        expected: bool,
+        memo: &mut Map<Bool, bool>,
+    ) -> bool {
+        if b == Bool::FALSE {
+            return true;
+        }
+        if b == Bool::TRUE {
+            return false;
+        }
         fn sat_forbidden(
             bools: &Bools,
             b: Bool,
@@ -358,8 +530,8 @@ impl Bools {
             memo.insert(b, r);
             r
         }
-        let mut memo = Map::default();
-        !sat_forbidden(self, b, target_v, !expected, &mut memo)
+        memo.clear();
+        !sat_forbidden(self, b, target_v, !expected, memo)
     }
 
     /// [`Self::meet_seen`] with `budget` case splits.
@@ -447,14 +619,39 @@ impl Bools {
         found
     }
 
+    /// Read-only ROBDD implication check (`a => b`, i.e. `a & !b == FALSE`).
+    /// Allocates zero BDD nodes and short-circuits on the first counterexample.
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        if self.neg[a.0 as usize] == b {
+            return false;
+        }
+        if !self.implies_cache.is_empty() {
+            let idx = hash_pair(a, b) & (self.implies_cache.len() - 1);
+            let (ea, eb, er) = self.implies_cache[idx];
+            if er != 0 && ea == a && eb == b {
+                return er == 2;
+            }
+        }
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let v = top(a).min(top(b));
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        let r = self.implies(a0, b0) && self.implies(a1, b1);
+        self.implies_cache_insert(a, b, r);
+        r
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
     fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
@@ -464,6 +661,9 @@ impl Bools {
         }
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let r = if self.born[v as usize] >= from {
             self.or(lo, hi)
         } else {
@@ -474,6 +674,9 @@ impl Bools {
     }
 
     fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
@@ -493,13 +696,19 @@ impl Bools {
 
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
-            } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        let vars = self.vars(b);
+        let mut imp_memo: Map<Bool, bool> = Map::default();
+        let mut res_memo: Map<Bool, Bool> = Map::default();
+        for v in vars {
+            if self.implies_var(known, v, true, &mut imp_memo) {
+                res_memo.clear();
+                b = self.restrict(b, v, true, &mut res_memo);
+            } else if self.implies_var(known, v, false, &mut imp_memo) {
+                res_memo.clear();
+                b = self.restrict(b, v, false, &mut res_memo);
             }
         }
         b
@@ -763,7 +972,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b.clear();
         self.masks.clear();
         self.other.clear();
         self.seen.clear();
@@ -883,7 +1092,9 @@ impl<'a> Lanes<'a> {
                     self.joins[j].derived,
                 );
                 let mut failed = false;
-                for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
+                let arg_len = self.joins[j].args.len();
+                for n in 0..arg_len {
+                    let a = self.joins[j].args[n];
                     let (q, taken) = self.incoming[block][n];
                     let e = self.edge(cond[q], q, taken);
                     let (m, d) = self.mask(a);
@@ -911,7 +1122,9 @@ impl<'a> Lanes<'a> {
             }
             while p < self.phi_joins.len() {
                 let (id, was_derived) = (self.phi_joins[p].id, self.phi_joins[p].derived);
-                for a in self.phi_joins[p].args.clone() {
+                let arg_len = self.phi_joins[p].args.len();
+                for n in 0..arg_len {
+                    let a = self.phi_joins[p].args[n];
                     let (_, d) = self.mask(a);
                     if !was_derived
                         && d
@@ -1094,27 +1307,34 @@ impl<'a> Lanes<'a> {
         // Seed `mask_roots` with every mask value directly consumed as a lane mask
         // or referenced by any structured control-flow / guard / SCC BDD.
         let mut mask_roots: HashSet<Value> = HashSet::new();
-        let seed_bdd = |b: Bool, roots: &mut HashSet<Value>| {
-            let mut q = vec![b];
-            let mut seen_b = HashSet::new();
+        let mut seen_b: Map<Bool, ()> = Map::default();
+        let mut q: Vec<Bool> = Vec::new();
+        let mut seed_bdd = |b: Bool, roots: &mut HashSet<Value>| {
+            q.clear();
+            q.push(b);
             while let Some(cur) = q.pop() {
-                if !seen_b.insert(cur) {
+                if cur.0 <= Bool::TRUE.0 || seen_b.insert(cur, ()).is_some() {
                     continue;
                 }
-                for atom in self.b.support(cur) {
-                    let id = match atom {
-                        Atom::Phi(id) | Atom::Lane(id) | Atom::Opaque(id) => id,
-                        Atom::Quad(id) => {
-                            if let Some(&src) = self.quad_src.get(&id) {
-                                q.push(src);
-                            }
-                            id
+                let (v, lo, hi) = self.b.nodes[cur.0 as usize];
+                if lo.0 > Bool::TRUE.0 {
+                    q.push(lo);
+                }
+                if hi.0 > Bool::TRUE.0 {
+                    q.push(hi);
+                }
+                let id = match self.b.atoms[v as usize] {
+                    Atom::Phi(id) | Atom::Lane(id) | Atom::Opaque(id) => id,
+                    Atom::Quad(id) => {
+                        if let Some(&src) = self.quad_src.get(&id) {
+                            q.push(src);
                         }
-                        Atom::Uniform(_) | Atom::Constant(_) | Atom::Live => continue,
-                    };
-                    if mask_by_lo.contains_key(&id) {
-                        roots.insert(id);
+                        id
                     }
+                    Atom::Uniform(_) | Atom::Constant(_) | Atom::Live => continue,
+                };
+                if mask_by_lo.contains_key(&id) {
+                    roots.insert(id);
                 }
             }
         };
@@ -1441,15 +1661,17 @@ impl<'a> Lanes<'a> {
             return Some((m, derived));
         }
         if !self.unresolved.contains(&id) {
-            let mut candidates = vec![Bool::TRUE, Bool::FALSE];
+            let mut candidates = [Bool::TRUE, Bool::FALSE, Bool::FALSE];
+            let mut n_candidates = 2;
             if let Some(&(_, m)) = forward.iter().find(|&&(e, _)| e != Bool::FALSE)
                 && m != Bool::TRUE
                 && m != Bool::FALSE
                 && self.b.vars(m).iter().all(|&v| self.b.born[v as usize] == 0)
             {
-                candidates.push(m);
+                candidates[2] = m;
+                n_candidates = 3;
             }
-            for value in candidates {
+            for &value in &candidates[..n_candidates] {
                 let b = &mut self.b;
                 let holds = forward.iter().all(|&(e, m)| {
                     let same = if value == Bool::TRUE {
@@ -1852,6 +2074,7 @@ impl<'a> Lanes<'a> {
         if let Some(&entry) = self.order.first() {
             cond[entry] = Bool::TRUE;
         }
+        let mut forget_memo = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
@@ -1861,7 +2084,8 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        forget_memo.clear();
+                        e = self.b.forget(e, i, &mut forget_memo);
                     }
                     c = self.b.or(c, e);
                 }
@@ -2535,5 +2759,68 @@ mod tests {
             Some(&Bool::TRUE),
             "phi joining Atom::Live with dead 0 edge must fold to Atom::Live so s_wqm folds to TRUE"
         );
+    }
+
+    #[test]
+    fn bools_direct_mapped_memo_neg_implies_and_clear_match_canonical() {
+        let mut b = Bools::new();
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..3 {
+            if round > 0 {
+                b.clear();
+            }
+            let atoms: Vec<Bool> = (0..8)
+                .map(|i| b.atom(Atom::Constant(i + 2), i as usize))
+                .collect();
+            let mut exprs = vec![Bool::FALSE, Bool::TRUE];
+            exprs.extend(&atoms);
+            for _ in 0..80 {
+                let x = exprs[(next() as usize) % exprs.len()];
+                let y = exprs[(next() as usize) % exprs.len()];
+                let z = exprs[(next() as usize) % exprs.len()];
+                let r = match next() % 5 {
+                    0 => b.and(x, y),
+                    1 => b.or(x, y),
+                    2 => b.xor(x, y),
+                    3 => b.not(x),
+                    _ => b.ite(x, y, z),
+                };
+                exprs.push(r);
+            }
+            // Verify involution, commutativity, and read-only `implies` == `(a & !b) == FALSE`.
+            for &x in &exprs {
+                let nx = b.not(x);
+                assert_eq!(b.not(nx), x, "round {round}: not(not(x)) == x");
+                assert_eq!(b.and(x, nx), Bool::FALSE);
+                assert_eq!(b.or(x, nx), Bool::TRUE);
+                assert!(b.implies(x, x));
+            }
+            for _ in 0..200 {
+                let a = exprs[(next() as usize) % exprs.len()];
+                let c = exprs[(next() as usize) % exprs.len()];
+                assert_eq!(b.and(a, c), b.and(c, a), "round {round}: and commutes");
+                assert_eq!(b.or(a, c), b.or(c, a), "round {round}: or commutes");
+                let nc = b.not(c);
+                let ref_imp = b.and(a, nc) == Bool::FALSE;
+                assert_eq!(
+                    b.implies(a, c),
+                    ref_imp,
+                    "round {round}: read-only implies matches a & !c == FALSE"
+                );
+                let g = b.given(a, c);
+                // Under `c`, `a` and `given(a, c)` must be identical: `(c & a) == (c & g)`.
+                assert_eq!(
+                    b.and(c, a),
+                    b.and(c, g),
+                    "round {round}: given(a, c) equivalent under c"
+                );
+            }
+        }
     }
 }

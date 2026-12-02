@@ -44,14 +44,14 @@ use relay::*;
 use util::*;
 
 pub(crate) use batch::{AddressHash, ByCopy, copy_mapped, read_into, read_there, write_mapped};
-pub(crate) use present::{legal_for, legal_state, transition};
+pub(crate) use present::{legal_for, legal_state, pull_card_slice, transition};
 #[cfg(feature = "diagnostics")]
 pub(crate) use relay::wide_write;
 pub(crate) use relay::{
     drain_landed, flying, joinable, joins, late, late_free_present, late_met, late_met_known,
     late_signal, relay, settle_for_fence, settle_for_present, settle_now, will_meet,
 };
-pub(crate) use send::{goes_as_words, trim_vram_stages_to, words_under};
+pub(crate) use send::{goes_as_words, trim_bar_spare_to, trim_vram_stages_to, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) use util::gpu_breadcrumbs_on;
 #[cfg(test)]
@@ -303,20 +303,10 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
-/// New memory of the card is mapped into its address space when this
-/// returns: a copy of a few bytes is sent to a queue of ours after the
-/// memory was made, which the system starts only when all mappings asked
-/// for so far are done, and waited for. (`MakeResident` came back before
-/// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some.
-pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
-    if !wait_resident() {
-        return Ok(());
-    }
-    let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain object creation; the objects the list names are kept.
+/// Runs one Copy-queue round-trip on the persistent [`Aside`] queue so all
+/// prior `CreateCommittedResource` / `MakeResident` mappings are live on the GPU.
+fn flush_aside(device: &ID3D12Device, aside: &mut Option<Aside>) -> windows::core::Result<()> {
+    // SAFETY: plain object creation; the objects the list names are kept in `Aside`.
     unsafe {
         if aside.is_none() {
             let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
@@ -344,10 +334,12 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                 ..Default::default()
             })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.CopyBufferRegion(&to, 0, &from, 0, 16);
             list.Close()?;
             *aside = Some(Aside {
@@ -367,18 +359,99 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
             WaitForSingleObject(a.event, INFINITE);
         }
+        Ok(())
     }
-    let us = started.elapsed().as_micros() as u64;
-    MAPPED[0].fetch_add(1, Ordering::Relaxed);
-    MAPPED[1].fetch_add(us, Ordering::Relaxed);
-    MAPPED[2].fetch_max(us, Ordering::Relaxed);
-    let n = MAPPED[0].load(Ordering::Relaxed);
-    if n == 1 || n.is_multiple_of(200) {
-        tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
-            MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
-        );
+}
+
+/// New memory of the card is mapped into its address space when this
+/// returns: a copy of a few bytes is sent to a high-priority Copy queue of
+/// ours after the memory was made, which the system starts only when all
+/// mappings asked for so far are done, and waited for. (`MakeResident` came
+/// back before that: run n11 was lost as n08 was with it alone.) Concurrent
+/// callers arriving while a flush is in progress coalesce into a single
+/// follow-up flush (strictly starting after every coalesced caller created
+/// its resource), eliminating multi-thread Copy-queue convoys.
+pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    struct BatchState {
+        next_ticket: u64,
+        completed_ticket: u64,
+        flushing: bool,
+    }
+    struct FlushGuard<'a> {
+        batch: &'a (Mutex<BatchState>, std::sync::Condvar),
+        completed: Option<u64>,
+    }
+    impl Drop for FlushGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.batch.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.flushing = false;
+            if let Some(ticket) = self.completed {
+                st.completed_ticket = st.completed_ticket.max(ticket);
+            }
+            self.batch.1.notify_all();
+        }
+    }
+    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    static BATCH: (Mutex<BatchState>, std::sync::Condvar) = (
+        Mutex::new(BatchState {
+            next_ticket: 0,
+            completed_ticket: 0,
+            flushing: false,
+        }),
+        std::sync::Condvar::new(),
+    );
+    if !wait_resident() {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let my_ticket = {
+        let mut st = BATCH.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.next_ticket += 1;
+        st.next_ticket
+    };
+    let mut did_flush = false;
+    loop {
+        let batch_ticket = {
+            let mut st = BATCH.0.lock().unwrap_or_else(|e| e.into_inner());
+            if st.completed_ticket >= my_ticket {
+                break;
+            }
+            if st.flushing {
+                drop(BATCH.1.wait(st).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            st.flushing = true;
+            st.next_ticket
+        };
+        let mut guard = FlushGuard {
+            batch: &BATCH,
+            completed: None,
+        };
+        let res = {
+            let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+            flush_aside(device, &mut aside)
+        };
+        if res.is_ok() {
+            guard.completed = Some(batch_ticket);
+        }
+        drop(guard);
+        res?;
+        did_flush = true;
+        break;
+    }
+    if did_flush {
+        let us = started.elapsed().as_micros() as u64;
+        MAPPED[0].fetch_add(1, Ordering::Relaxed);
+        MAPPED[1].fetch_add(us, Ordering::Relaxed);
+        MAPPED[2].fetch_max(us, Ordering::Relaxed);
+        let n = MAPPED[0].load(Ordering::Relaxed);
+        if n == 1 || n.is_multiple_of(200) {
+            tracing::info!(
+                "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+                MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
+                MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
+            );
+        }
     }
     Ok(())
 }

@@ -613,14 +613,20 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
     if from >= to {
         return;
     }
-    let set = |from: usize, to: usize| {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SetProtect {
+        Protected,
+        Foreign,
+        Uncommitted,
+    }
+    let set = |from: usize, to: usize| -> SetProtect {
         // Ahead of the protection (`PROTECTED`).
         PROTECTED.set_range(from, to);
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
-        let mut done = unsafe {
+        let ok = unsafe {
             VirtualProtect(
                 (from * BLOCK) as *const _,
                 (to - from) * BLOCK,
@@ -628,14 +634,18 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
                 &mut old,
             ) != 0
         };
-        if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        let res = if !ok {
+            SetProtect::Uncommitted
+        } else if !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
             // What is there is not for us to guard (code, or memory the
             // title protects itself): as it was.
             // SAFETY: as above.
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
-            done = false;
-        }
-        if !done {
+            SetProtect::Foreign
+        } else {
+            SetProtect::Protected
+        };
+        if res != SetProtect::Protected {
             PROTECTED.clear_range(from, to);
         }
         #[cfg(feature = "diagnostics")]
@@ -643,7 +653,7 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
             tally(5, (to - from) as u64);
             tally(8, started.elapsed().as_nanos() as u64);
         }
-        done
+        res
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
@@ -694,11 +704,11 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
                 if matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY) {
                     if region_end > block {
                         let run_end = region_end.min(to);
-                        if set(block, run_end) {
+                        if set(block, run_end) == SetProtect::Protected {
                             note(g, block, run_end);
                         } else {
                             for b in block..run_end {
-                                if set(b, b + 1) {
+                                if set(b, b + 1) == SetProtect::Protected {
                                     note(g, b, b + 1);
                                 }
                             }
@@ -706,7 +716,7 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
                         block = run_end;
                     } else {
                         // First sub-page committed, rest of 64 KiB block differs: probe single block.
-                        if set(block, block + 1) {
+                        if set(block, block + 1) == SetProtect::Protected {
                             note(g, block, block + 1);
                         }
                         block += 1;
@@ -736,7 +746,7 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
                         protect_fallback(g, cur, r_from);
                     }
                 }
-                if set(r_from, r_to) {
+                if set(r_from, r_to) == SetProtect::Protected {
                     note(g, r_from, r_to);
                 } else {
                     protect_fallback(g, r_from, r_to);
@@ -753,18 +763,28 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
             return;
         }
     }
-    if set(from, to) {
-        note(g, from, to);
-        return;
-    }
-    if to - from == 1 {
-        let u = uncommitted_end(from);
-        #[cfg(feature = "diagnostics")]
-        tally(9, 1);
-        if from < u {
-            mark_absent(g, from, from + 1);
+    match set(from, to) {
+        SetProtect::Protected => {
+            note(g, from, to);
+            return;
         }
-        return;
+        SetProtect::Foreign if to - from == 1 => return,
+        SetProtect::Uncommitted if to - from == 1 => {
+            // A 64 KiB `MEM_RESERVE_PLACEHOLDER` block is whole-block granular;
+            // failed `VirtualProtect` already proves it is uncommitted.
+            if PLACEHOLDERS.any(from, from + 1) {
+                mark_absent(g, from, from + 1);
+                return;
+            }
+            let u = uncommitted_end(from);
+            #[cfg(feature = "diagnostics")]
+            tally(9, 1);
+            if from < u {
+                mark_absent(g, from, from + 1);
+            }
+            return;
+        }
+        SetProtect::Foreign | SetProtect::Uncommitted => {}
     }
     protect_fallback(g, from, to);
 }

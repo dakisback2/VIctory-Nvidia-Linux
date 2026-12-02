@@ -1701,5 +1701,76 @@ mod bake_flip_tests {
         assert!(!retired.is_empty(), "replaced buffer must be collected for retirement");
         crate::host::retire_resources(retired);
     }
+
+    #[test]
+    fn shared_srv_cache_concurrent_reuse_rollover_and_stale_frame_bypass() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let (Some(heap), Some(cache)) = (HostHeap::new(false, 64), SharedSrvCache::new(host)) else {
+            return;
+        };
+        let _ = host.log_messages();
+        let backing = vec![0u8; 64 * 64 * 4];
+        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let Some(tex) = crate::resource::texture_at(backing.as_ptr() as u64, &desc) else {
+            return;
+        };
+        let Some(copy) = crate::resource::host_copy(tex) else {
+            return;
+        };
+        let view_desc = Some([28u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0]);
+        let key_a = (1u64 << 32) | 100;
+        let key_b = (1u64 << 32) | 116; // same shard as `key_a` ((100 ^ 1) & 15 == (116 ^ 1) & 15)
+
+        // First copy populates shard for frame 10; 4 concurrent threads reuse the cached entry.
+        assert_eq!(
+            cache.copy_or_create(&host.device, key_a, tex, &copy, &view_desc, 10, heap.cpu(0)),
+            CachedSrv::Copied
+        );
+        assert_eq!(cache.entry_count(key_a), 1);
+        std::thread::scope(|scope| {
+            for tid in 0..4u32 {
+                let cache = &cache;
+                let heap = &heap;
+                let copy = &copy;
+                let device = &host.device;
+                let tex_addr = tex as usize;
+                scope.spawn(move || {
+                    for iter in 0..8u32 {
+                        let slot = 1 + tid * 8 + iter;
+                        assert_eq!(
+                            cache.copy_or_create(
+                                device,
+                                key_a,
+                                tex_addr as crate::object::This,
+                                copy,
+                                &view_desc,
+                                10,
+                                heap.cpu(slot),
+                            ),
+                            CachedSrv::Copied
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(cache.entry_count(key_a), 1, "concurrent hits must share 1 cached descriptor");
+
+        // Stale-frame caller racing across Present must bypass without wiping frame 10's cache.
+        assert_eq!(
+            cache.copy_or_create(&host.device, key_b, tex, &copy, &view_desc, 9, heap.cpu(40)),
+            CachedSrv::Bypass
+        );
+        assert_eq!(cache.entry_count(key_a), 1, "stale frame must not wipe current frame's shard");
+
+        // Advancing to frame 11 rolls over the shard cleanly and re-populates with 1 entry.
+        assert_eq!(
+            cache.copy_or_create(&host.device, key_b, tex, &copy, &view_desc, 11, heap.cpu(41)),
+            CachedSrv::Copied
+        );
+        assert_eq!(cache.entry_count(key_b), 1, "frame rollover must clear prior frame entries");
+        assert_eq!(host.log_messages(), None, "SharedSrvCache must produce zero debug layer errors");
+    }
 }
 

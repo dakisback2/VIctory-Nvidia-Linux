@@ -982,3 +982,167 @@ fn hwrt_wave3_table_ring_hits_and_enhanced_barriers() {
     title_memory_freed(blas_va as usize, 0x1_0000);
     let _ = (&verts, &inst);
 }
+
+/// Verifies Wave 4 HWRT steady-state prep optimizations:
+/// - `geom_keys_match` zero-allocation parity matches `geom_keys_from_descs` across
+///   triangles, AABBs, and field mismatches.
+/// - `CachedBlasTable::apply_incremental` produces identical lookups to full rebuild
+///   across inserts, in-place VA replacements, load-factor overflow fallback, and
+///   `TableDelta::note_evict`.
+/// - `tlas_prebuild_bucket` + `HwRtManager::tlas_prebuild_info` caches monotonic
+///   TLAS sizing on RTX 5080 and satisfies `cached >= exact`.
+#[test]
+fn hwrt_wave4_incremental_blas_table_and_tlas_prebuild_cache() {
+    // 1. `tlas_prebuild_bucket` monotonicity and bucket alignment.
+    assert_eq!(tlas_prebuild_bucket(0), 0);
+    assert_eq!(tlas_prebuild_bucket(1), 64);
+    assert_eq!(tlas_prebuild_bucket(64), 64);
+    assert_eq!(tlas_prebuild_bucket(65), 128);
+    assert_eq!(tlas_prebuild_bucket(256), 256);
+    assert_eq!(tlas_prebuild_bucket(257), 512);
+    assert_eq!(tlas_prebuild_bucket(1025), 1280);
+
+    // 2. `geom_keys_match` zero-alloc parity vs `geom_keys_from_descs`.
+    let tri = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0x1000,
+                IndexFormat: DXGI_FORMAT_R16_UINT,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 36,
+                VertexCount: 24,
+                IndexBuffer: 0x2000,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: 0x3000,
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    let aabb = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                AABBCount: 7,
+                AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: 0x4000,
+                    StrideInBytes: 24,
+                },
+            },
+        },
+    };
+    let geoms = [tri, aabb];
+    let keys = geom_keys_from_descs(&geoms);
+    assert!(geom_keys_match(&keys, &geoms));
+    assert!(!geom_keys_match(&keys, &geoms[..1]));
+
+    // Changing vertex buffer StartAddress alone is allowed for refit!
+    let mut tri_moved_vb = tri;
+    tri_moved_vb.Anonymous.Triangles.VertexBuffer.StartAddress = 0x9000;
+    assert!(geom_keys_match(&keys, &[tri_moved_vb, aabb]));
+
+    // Changing IndexCount or Transform3x4 presence must fail parity!
+    let mut tri_diff_ic = tri;
+    tri_diff_ic.Anonymous.Triangles.IndexCount = 39;
+    assert!(!geom_keys_match(&keys, &[tri_diff_ic, aabb]));
+
+    let mut tri_no_xform = tri;
+    tri_no_xform.Anonymous.Triangles.Transform3x4 = 0;
+    assert!(!geom_keys_match(&keys, &[tri_no_xform, aabb]));
+
+    // 3. `CachedBlasTable` incremental patch vs full rebuild parity + load cap fallback.
+    let lookup = |tbl: &CachedBlasTable, c_va: u64| -> Option<u64> {
+        let mask = (tbl.cap - 1) as usize;
+        let mut slot = (hash_u64(c_va) as usize) & mask;
+        for _ in 0..64 {
+            let e = tbl.entries[slot];
+            if e[0] == c_va {
+                return Some(e[1]);
+            }
+            if e[0] == 0 {
+                return None;
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    };
+
+    let mut truth = std::collections::BTreeMap::<u64, u64>::new();
+    for i in 1u64..=120 {
+        truth.insert(0x1_0000_0000 + i * 0x400, 0x8_0000_0000 + i * 0x1000);
+    }
+    let cap = 256u32;
+    let mut inc = CachedBlasTable::default();
+    inc.rebuild_from_pairs(truth.iter().map(|(&k, &v)| (k, v)), cap);
+
+    // Apply incremental inserts + in-place replacements via `TableDelta`.
+    let mut delta = TableDelta::default();
+    for i in 121u64..=160 {
+        let k = 0x1_0000_0000 + i * 0x400;
+        let v = 0x9_0000_0000 + i * 0x1000;
+        truth.insert(k, v);
+        delta.note_insert(k, v);
+    }
+    for i in 1u64..=20 {
+        let k = 0x1_0000_0000 + i * 0x400;
+        let v = 0xA_0000_0000 + i * 0x1000;
+        truth.insert(k, v);
+        delta.note_insert(k, v);
+    }
+    let (needs_full, pending) = delta.take();
+    assert!(!needs_full);
+    assert!(inc.apply_incremental(&pending));
+    assert_eq!(inc.inserted, truth.len());
+
+    let mut full = CachedBlasTable::default();
+    full.rebuild_from_pairs(truth.iter().map(|(&k, &v)| (k, v)), cap);
+    for (&k, &v) in &truth {
+        assert_eq!(lookup(&inc, k), Some(v));
+        assert_eq!(lookup(&full, k), Some(v));
+    }
+
+    // Exceeding 75% load limit (`192` of `256`) on new inserts must trigger fallback (`false`).
+    let overflow: Vec<(u64, u64)> = (161u64..=205)
+        .map(|i| (0x1_0000_0000 + i * 0x400, 0xB_0000_0000 + i * 0x1000))
+        .collect();
+    assert!(!inc.apply_incremental(&overflow));
+
+    // `note_evict` must force full rebuild and drop pending inserts.
+    delta.note_insert(0xDEAD_0000, 0xBEEF_0000);
+    delta.note_evict();
+    let (needs_full, pending) = delta.take();
+    assert!(needs_full);
+    assert!(pending.is_empty());
+
+    // 4. Live RTX 5080 HW check: cached `tlas_prebuild_info` is monotonic (`cached >= exact`).
+    let Some(host) = crate::host::host() else { return };
+    let Some(mgr) = manager() else { return };
+    let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    for n in [0u32, 1, 37, 64, 257, 1000] {
+        let (cached_res, cached_scratch) = mgr.tlas_prebuild_info(flags, n);
+        let (cached_res2, cached_scratch2) = mgr.tlas_prebuild_info(flags, n);
+        assert_eq!((cached_res, cached_scratch), (cached_res2, cached_scratch2));
+        let exact_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: flags,
+            NumDescs: n,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                InstanceDescs: 0,
+            },
+        };
+        let mut exact_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid inputs and out pointer.
+        unsafe {
+            mgr.device5
+                .GetRaytracingAccelerationStructurePrebuildInfo(&exact_inputs, &mut exact_info);
+        }
+        assert!(cached_res >= exact_info.ResultDataMaxSizeInBytes);
+        assert!(cached_scratch >= exact_info.ScratchDataSizeInBytes);
+    }
+    // SAFETY: plain device-removed query.
+    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+}
