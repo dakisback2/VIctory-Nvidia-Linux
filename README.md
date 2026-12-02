@@ -62,7 +62,8 @@ scripts/play-linux.sh --help                          # all options
 | `--texture-waits` | Wait longer for textures in early frames and bakes (`VICTORY_EARLY_TEXTURES_MS=40`, `VICTORY_BAKE_TEXTURES_MS=10000`) |
 | `--stock-wineserver` | Use stock Proton-GE Latest even if a view-tree wineserver copy exists |
 | `--bench <route>` | Scripted benchmark run from `scripts/bench/<route>.keys` |
-| `--mangohud`, `--no-mangohud` | Enable or disable MangoHud overlay and `mangohud.csv` (off by default) |
+| `--overlay [mode]` | Built-in D3D12 performance & bottleneck overlay (default on: `full`; modes: `full\|compact\|minimal\|fps\|hidden\|off`, `--no-overlay` disables; in-game: `Shift+F11` cycles mode, `Shift+F10` cycles corner, `Shift+F9` cycles scale, `Ctrl+Shift+ +/-/0` steps/resets scale) |
+| `--mangohud`, `--no-mangohud` | Enable or disable MangoHud overlay and `mangohud.csv` (off by default; when both are on, VIctory's overlay auto-docks to `top-right`) |
 | `--proton-log` | Save Wine's own log into the run folder |
 
 ### Defaults & Environment Overrides

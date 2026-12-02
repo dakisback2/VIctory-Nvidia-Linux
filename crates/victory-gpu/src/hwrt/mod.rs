@@ -78,6 +78,20 @@ pub(crate) fn active() -> bool {
     requested() && manager().is_some()
 }
 
+/// Lock-free hardware RT snapshot `(active, blas_ops, tlas_ops, prep_us)` for
+/// the performance overlay (monotonic cumulative counts/microseconds).
+pub(crate) fn overlay_stats() -> (bool, u64, u64, u64) {
+    let blas = STATS[0].load(Ordering::Relaxed) + STATS[1].load(Ordering::Relaxed);
+    let tlas = STATS[2].load(Ordering::Relaxed);
+    let prep_us = STATS[12].load(Ordering::Relaxed) + STATS[13].load(Ordering::Relaxed);
+    (active(), blas, tlas, prep_us)
+}
+
+/// Live DXR 1.1 acceleration-structure (BLAS + TLAS) VRAM bytes currently held.
+pub(crate) fn vram_bytes() -> u64 {
+    BVH_BYTES.load(Ordering::Relaxed)
+}
+
 
 // ---------------------------------------------------------------------------
 // Host DXR Acceleration Structure Manager
@@ -183,6 +197,7 @@ unsafe impl Sync for HostAs {}
 
 impl Drop for HostAs {
     fn drop(&mut self) {
+        BVH_BYTES.fetch_sub(self.size, Ordering::Relaxed);
         // Defer GPU resource release past in-flight submissions.
         retire_resource(self.buffer.clone());
     }
@@ -252,6 +267,7 @@ unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
 
+static BVH_BYTES: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
@@ -452,6 +468,7 @@ impl HwRtManager {
             }
             gpu_va
         };
+        BVH_BYTES.fetch_add(size, Ordering::Relaxed);
         Ok(Arc::new(HostAs {
             kind: AsKind::Tlas,
             buffer,
@@ -562,6 +579,7 @@ impl HwRtManager {
         .ok()?;
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        BVH_BYTES.fetch_add(alloc_size, Ordering::Relaxed);
         let entry = Arc::new(HostAs {
             kind,
             buffer,

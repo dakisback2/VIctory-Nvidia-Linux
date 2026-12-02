@@ -120,6 +120,7 @@ pub(super) struct Presenter {
     pub(super) hwnd: HWND,
     pub(super) meter: Meter,
     pub(super) composer: Option<crate::compose::Composer>,
+    pub(super) overlay: crate::overlay::OverlayController,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -145,8 +146,9 @@ impl Meter {
         }
     }
 
-    /// Counts a presented frame.
-    pub(super) fn frame(&mut self, hwnd: HWND) {
+    /// Counts a presented frame; returns `true` when the 1-second tick ran and
+    /// swapped the interval counters back to zero.
+    pub(super) fn frame(&mut self, hwnd: HWND) -> bool {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -154,7 +156,7 @@ impl Meter {
         self.frames += 1;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
-            return;
+            return false;
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
@@ -390,7 +392,7 @@ impl Meter {
             buffer.truncate(n.max(0) as usize);
             self.caption = Some(buffer);
         }
-        let Some(caption) = &self.caption else { return };
+        let Some(caption) = &self.caption else { return true };
         let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -416,6 +418,7 @@ impl Meter {
                     }
                 });
         });
+        true
     }
 }
 
@@ -493,6 +496,7 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.overlay.on_format_change();
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
@@ -549,6 +553,9 @@ impl Host {
                 Some(i) => &p.ahead[i].0,
                 None => &p.copy,
             };
+            let overlay_slot = slot.map_or(0, |i| i + 1);
+            p.overlay.poll_hotkeys();
+            let draw_overlay = p.overlay.visible();
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
@@ -568,10 +575,9 @@ impl Host {
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     list.ResourceBarrier(&pre);
-                    let compose_slot = slot.map_or(0, |i| i + 1);
                     if let Err(err) = composer.record(
                         self,
-                        compose_slot,
+                        overlay_slot,
                         list,
                         [(texture, base_fmt), (over, over_fmt)],
                         &back,
@@ -593,6 +599,11 @@ impl Host {
                             overlay_format = over_fmt.0,
                             "display output: compositing two planes (overlay active)"
                         );
+                    }
+                    // When not capturing, blend the performance HUD while `back` is
+                    // already in RENDER_TARGET (zero extra barriers).
+                    if draw_overlay && !capture_wanted {
+                        p.overlay.record(self, format, overlay_slot, list, &back, (width, height));
                     }
                     let mut post = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
@@ -657,12 +668,43 @@ impl Host {
             let _ = frame;
             if composed {
                 if capture_wanted {
-                    list.ResourceBarrier(&[transition(
-                        &back,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_PRESENT,
-                    )]);
+                    if draw_overlay {
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                        p.overlay.record(self, format, overlay_slot, list, &back, (width, height));
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                        )]);
+                    } else {
+                        list.ResourceBarrier(&[transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                        )]);
+                    }
                 }
+            } else if draw_overlay {
+                let mut mid = Vec::with_capacity(2);
+                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    mid.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
+                }
+                mid.push(transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                ));
+                list.ResourceBarrier(&mid);
+                p.overlay.record(self, format, overlay_slot, list, &back, (width, height));
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
             } else {
                 let mut post = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
@@ -699,7 +741,10 @@ impl Host {
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             frames_csv::frame(self);
-            p.meter.frame(p.hwnd);
+            p.overlay.on_present_end();
+            if p.meter.frame(p.hwnd) {
+                p.overlay.on_meter_reset();
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -751,6 +796,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                overlay: crate::overlay::OverlayController::new(crate::config::get().overlay),
             })
         }
     }
@@ -842,6 +888,30 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// Human-readable DXGI adapter description (e.g. `"NVIDIA GeForce RTX 5080"`).
+    pub(crate) fn adapter_name(&self) -> String {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return "Host D3D12 GPU".to_owned();
+        };
+        // SAFETY: plain DXGI descriptor query on a live adapter.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            return "Host D3D12 GPU".to_owned();
+        };
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end])
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            "Host D3D12 GPU".to_owned()
+        } else {
+            name
+        }
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

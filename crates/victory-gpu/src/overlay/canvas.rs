@@ -1,0 +1,1962 @@
+//! Premultiplied-RGBA8 software 2D rasterizer and HUD layout renderer.
+//!
+//! Renders `Full`, `Compact`, `Minimal`, and `Fps` performance overlays into a
+//! fixed backing pixel buffer (`MAX_TEX_W x MAX_TEX_H`) that D3D12 uploads and
+//! alpha-blends in a single quad draw call. Supports dirty-rect graph-only
+//! re-rasterization so live sparkline updates avoid redrawing static text.
+
+use super::font::{GLYPH_W, glyph_rows};
+use super::metrics::{Bottleneck, OverlaySnapshot, short_cpu_name, short_gpu_name};
+use super::{OverlayMode, OverlayPos, SCALE_MAX, SCALE_MIN, auto_scale_for_height};
+
+/// Backing texture width (`512 * 4 = 2048 B/row`, 256-byte D3D12 pitch aligned).
+pub(crate) const MAX_TEX_W: u32 = 512;
+/// Backing texture height (fits `Full` mode with safety headroom).
+pub(crate) const MAX_TEX_H: u32 = 608;
+
+/// Logical panel dimensions per overlay mode.
+pub(crate) const PANEL_W: u32 = 504;
+pub(crate) const FULL_H: u32 = 584;
+pub(crate) const COMPACT_H: u32 = 252;
+pub(crate) const MINIMAL_H: u32 = 38;
+pub(crate) const FPS_W: u32 = 248;
+pub(crate) const FPS_H: u32 = 26;
+
+/// Graph vertical band coordinates for dirty-rect graph-only redraws.
+const FULL_GRAPH_Y: u32 = 138;
+const FULL_GRAPH_PLOT_H: u32 = 52;
+const FULL_GRAPH_BAND_H: u32 = 14 + FULL_GRAPH_PLOT_H;
+const COMPACT_GRAPH_Y: u32 = 135;
+const COMPACT_GRAPH_PLOT_H: u32 = 46;
+
+/// Straight-alpha RGBA8 color before premultiplication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Color {
+    pub(crate) r: u8,
+    pub(crate) g: u8,
+    pub(crate) b: u8,
+    pub(crate) a: u8,
+}
+
+impl Color {
+    pub(crate) const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    #[inline]
+    const fn premul(self) -> [u8; 4] {
+        if self.a == 255 {
+            [self.r, self.g, self.b, 255]
+        } else {
+            let sa = self.a as u32;
+            [
+                ((self.r as u32 * sa + 127) / 255) as u8,
+                ((self.g as u32 * sa + 127) / 255) as u8,
+                ((self.b as u32 * sa + 127) / 255) as u8,
+                self.a,
+            ]
+        }
+    }
+}
+
+/// Axis-aligned pixel rectangle for bars and panels.
+#[derive(Clone, Copy, Debug)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Rect {
+    const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
+// Palette
+const BG_PANEL: Color = Color::rgba(10, 13, 19, 214);
+const BG_HEADER: Color = Color::rgba(18, 24, 36, 236);
+const BG_INSET: Color = Color::rgba(6, 9, 15, 232);
+const BG_TRACK: Color = Color::rgba(28, 36, 50, 220);
+const BORDER_OUTER: Color = Color::rgba(74, 96, 128, 175);
+const BORDER_SUBTLE: Color = Color::rgba(50, 65, 90, 150);
+const DIVIDER: Color = Color::rgba(54, 70, 96, 145);
+
+const TXT_PRIMARY: Color = Color::rgb(238, 244, 252);
+const TXT_SECONDARY: Color = Color::rgb(162, 180, 204);
+const TXT_MUTED: Color = Color::rgb(112, 130, 156);
+const TXT_ACCENT: Color = Color::rgb(88, 208, 255);
+const TXT_SHADOW: Color = Color::rgba(0, 0, 0, 190);
+
+const COL_GREEN: Color = Color::rgb(64, 228, 132);
+const COL_CYAN: Color = Color::rgb(58, 198, 250);
+const COL_YELLOW: Color = Color::rgb(252, 206, 64);
+const COL_ORANGE: Color = Color::rgb(255, 140, 58);
+const COL_RED: Color = Color::rgb(255, 80, 90);
+const COL_MAGENTA: Color = Color::rgb(220, 120, 255);
+const COL_BLUE: Color = Color::rgb(96, 148, 255);
+
+/// Computed screen placement and shader parameters for drawing the panel quad.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScreenRect {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) x: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) y: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) w: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) h: f32,
+    /// `[x, y, w, -h]` in D3D12 NDC (`-1..1`, Y up).
+    pub(crate) ndc: [f32; 4],
+    /// Active UV bounds `[active_w / MAX_TEX_W, active_h / MAX_TEX_H]`.
+    pub(crate) uv_scale: [f32; 2],
+}
+
+/// Computes pixel & NDC quad placement on a `(screen_w, screen_h)` backbuffer.
+/// Returns `None` if the backbuffer is too small to display any HUD safely.
+pub(crate) fn compute_screen_rect(
+    screen_w: u32,
+    screen_h: u32,
+    panel_w: u32,
+    panel_h: u32,
+    pos: OverlayPos,
+    scale_override: Option<f32>,
+) -> Option<ScreenRect> {
+    if screen_w < 64 || screen_h < 64 || panel_w == 0 || panel_h == 0 {
+        return None;
+    }
+    let sw = screen_w as f32;
+    let sh = screen_h as f32;
+    let base_scale = match scale_override {
+        Some(s) if s.is_finite() && s > 0.0 => s.clamp(SCALE_MIN, SCALE_MAX),
+        _ => auto_scale_for_height(screen_h),
+    };
+    let margin = (14.0 * base_scale).min(sw * 0.05).min(sh * 0.05);
+    let max_w = (sw - 2.0 * margin).max(32.0);
+    let max_h = (sh - 2.0 * margin).max(32.0);
+    let fit_scale = (max_w / panel_w as f32).min(max_h / panel_h as f32);
+    let scale = base_scale.min(fit_scale);
+    let w = (panel_w as f32 * scale).round().max(1.0);
+    let h = (panel_h as f32 * scale).round().max(1.0);
+
+    let (x, y) = match pos {
+        OverlayPos::TopLeft => (margin, margin),
+        OverlayPos::TopRight => ((sw - margin - w).max(0.0), margin),
+        OverlayPos::BottomLeft => (margin, (sh - margin - h).max(0.0)),
+        OverlayPos::BottomRight => ((sw - margin - w).max(0.0), (sh - margin - h).max(0.0)),
+    };
+
+    let ndc_x = (x / sw) * 2.0 - 1.0;
+    let ndc_w = (w / sw) * 2.0;
+    let ndc_y = 1.0 - (y / sh) * 2.0;
+    let ndc_h = -(h / sh) * 2.0;
+
+    Some(ScreenRect {
+        x,
+        y,
+        w,
+        h,
+        ndc: [ndc_x, ndc_y, ndc_w, ndc_h],
+        uv_scale: [
+            panel_w as f32 / MAX_TEX_W as f32,
+            panel_h as f32 / MAX_TEX_H as f32,
+        ],
+    })
+}
+
+/// Premultiplied RGBA8 pixel buffer (`MAX_TEX_W * MAX_TEX_H * 4` bytes).
+pub(crate) struct Canvas {
+    pixels: Vec<u8>,
+    active_w: u32,
+    active_h: u32,
+    last_mode: OverlayMode,
+    #[cfg(test)]
+    placed_texts: Vec<(u32, u32, u32, u32, String)>,
+}
+
+impl Canvas {
+    pub(crate) fn new() -> Self {
+        Self {
+            pixels: vec![0u8; (MAX_TEX_W * MAX_TEX_H * 4) as usize],
+            active_w: PANEL_W,
+            active_h: FULL_H,
+            last_mode: OverlayMode::Off,
+            #[cfg(test)]
+            placed_texts: Vec::new(),
+        }
+    }
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn active_size(&self) -> (u32, u32) {
+        (self.active_w, self.active_h)
+    }
+
+    /// Raw premultiplied RGBA8 buffer with stride `MAX_TEX_W * 4`.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Returns the dirty-rect vertical band `(y0, y1)` occupied by the
+    /// frame-time graph in `mode`, if `mode` displays a graph.
+    pub(crate) const fn graph_band(mode: OverlayMode) -> Option<(u32, u32)> {
+        match mode {
+            OverlayMode::Full => Some((FULL_GRAPH_Y, FULL_GRAPH_Y + FULL_GRAPH_BAND_H)),
+            OverlayMode::Compact => Some((COMPACT_GRAPH_Y, COMPACT_GRAPH_Y + COMPACT_GRAPH_PLOT_H)),
+            OverlayMode::Minimal | OverlayMode::Fps | OverlayMode::Hidden | OverlayMode::Off => {
+                None
+            }
+        }
+    }
+
+    /// Renders `snap` in `mode` and returns the active `(width, height)` region.
+    pub(crate) fn render(&mut self, snap: &OverlaySnapshot, mode: OverlayMode) -> (u32, u32) {
+        let (w, h) = match mode {
+            OverlayMode::Full => (PANEL_W, FULL_H),
+            OverlayMode::Compact => (PANEL_W, COMPACT_H),
+            OverlayMode::Minimal => (PANEL_W, MINIMAL_H),
+            OverlayMode::Fps => (FPS_W, FPS_H),
+            OverlayMode::Hidden | OverlayMode::Off => (0, 0),
+        };
+        self.active_w = w;
+        self.active_h = h;
+        self.last_mode = mode;
+        #[cfg(test)]
+        self.placed_texts.clear();
+
+        if w == 0 || h == 0 {
+            return (0, 0);
+        }
+        // Clear active rows plus a 1-row transparent border to prevent
+        // bilinear bleed when shrinking from Full -> Compact -> Minimal -> Fps.
+        let clear_h = (h + 1).min(MAX_TEX_H) as usize;
+        let stride = (MAX_TEX_W * 4) as usize;
+        self.pixels[..clear_h * stride].fill(0);
+
+        match mode {
+            OverlayMode::Full => self.draw_full(snap),
+            OverlayMode::Compact => self.draw_compact(snap),
+            OverlayMode::Minimal => self.draw_minimal(snap),
+            OverlayMode::Fps => self.draw_fps(snap),
+            OverlayMode::Hidden | OverlayMode::Off => {}
+        }
+        (w, h)
+    }
+
+    /// Fast partial redraw that updates ONLY the frame-time graph band in place
+    /// without clearing or re-rasterizing the rest of the panel. Returns the
+    /// dirty row range `(y0, y1)` if an incremental update succeeded, or `None`
+    /// if a full render is required (e.g., mode has no graph or changed).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn render_graph_only(
+        &mut self,
+        snap: &OverlaySnapshot,
+        mode: OverlayMode,
+    ) -> Option<(u32, u32)> {
+        if self.last_mode != mode {
+            return None;
+        }
+        let (y0, y1) = Self::graph_band(mode)?;
+        let expected_h = match mode {
+            OverlayMode::Full => FULL_H,
+            OverlayMode::Compact => COMPACT_H,
+            _ => return None,
+        };
+        if self.active_w != PANEL_W || self.active_h != expected_h {
+            return None;
+        }
+        // Restore the clean flat panel background inside the graph rectangle
+        // (well inside the 6px corners and 1px outer border), then re-draw only
+        // the graph and (in Full mode) its 1-line axis header.
+        self.fill_rect_overwrite(12, y0, PANEL_W - 24, y1 - y0, BG_PANEL);
+        match mode {
+            OverlayMode::Full => {
+                self.draw_frametime_graph(snap, FULL_GRAPH_Y, FULL_GRAPH_PLOT_H, true);
+            }
+            OverlayMode::Compact => {
+                self.draw_frametime_graph(snap, COMPACT_GRAPH_Y, COMPACT_GRAPH_PLOT_H, false);
+            }
+            _ => return None,
+        }
+        Some((y0, y1))
+    }
+
+    // -----------------------------------------------------------------------
+    // Layout renderers
+    // -----------------------------------------------------------------------
+
+    fn draw_fps(&mut self, snap: &OverlaySnapshot) {
+        let accent = bottleneck_color(snap.bottleneck);
+        self.fill_rounded_rect_overwrite(0, 0, FPS_W, FPS_H, 5, BG_PANEL);
+        self.stroke_rect(0, 0, FPS_W, FPS_H, BORDER_OUTER);
+        self.fill_rect(1, 2, 4, FPS_H - 4, accent);
+
+        let fps_col = fps_color(snap.fps, snap.target_interval_ms);
+        let left = format!(
+            "{} FPS {}ms",
+            fmt_fps_short(snap.fps),
+            fmt_ms_compact(snap.avg_ms)
+        );
+        self.draw_text(10, 7, &left, fps_col, 1, true);
+        let tag = format!("[{}]", snap.bottleneck.short_tag());
+        self.draw_text_right(FPS_W - 8, 7, &tag, accent, 1, true);
+    }
+
+    fn draw_minimal(&mut self, snap: &OverlaySnapshot) {
+        let accent = bottleneck_color(snap.bottleneck);
+        self.fill_rounded_rect_overwrite(0, 0, PANEL_W, MINIMAL_H, 5, BG_PANEL);
+        self.stroke_rect(0, 0, PANEL_W, MINIMAL_H, BORDER_OUTER);
+        self.fill_rect(1, 2, 4, MINIMAL_H - 4, accent);
+
+        let fps_col = fps_color(snap.fps, snap.target_interval_ms);
+        let row1_left = format!(
+            "{} FPS  {}ms  1%L {}  H:{}",
+            fmt_fps_short(snap.fps),
+            fmt_ms_compact(snap.avg_ms),
+            fmt_fps_short(snap.low_1pct_fps).trim(),
+            snap.hitches_10s.min(999)
+        );
+        self.draw_text(10, 5, &row1_left, fps_col, 1, true);
+        let tag = format!("[{}]", snap.bottleneck.short_tag());
+        self.draw_text_right(PANEL_W - 10, 5, &tag, accent, 1, true);
+
+        let gpu_pct = effective_gpu_pct(snap);
+        let vram_s = fmt_gb(displayed_vram_used_mb(snap));
+        let ram_s = fmt_gb(displayed_ram_used_mb(snap));
+        let gpu_temp = if snap.sys.has_gpu_hw && snap.sys.gpu_temp_c > 0.0 {
+            format!(" {:2.0}C", snap.sys.gpu_temp_c.min(99.0))
+        } else {
+            String::new()
+        };
+        let cpu_str = if snap.sys.has_cpu_hw {
+            format!("{:2.0}%", snap.sys.cpu_busy_pct.min(100.0))
+        } else {
+            "--".to_owned()
+        };
+        let row2 = format!(
+            "GPU {:3.0}%{} | CPU {:>3} | VRAM {} | RAM {}",
+            gpu_pct, gpu_temp, cpu_str, vram_s, ram_s
+        );
+        self.draw_text(10, 20, &row2, TXT_SECONDARY, 1, true);
+        let hud = format!("HUD {}", fmt_us_short(snap.hud_cost_us));
+        self.draw_text_right(PANEL_W - 10, 20, &hud, TXT_MUTED, 1, false);
+    }
+
+    fn draw_compact(&mut self, snap: &OverlaySnapshot) {
+        let accent = bottleneck_color(snap.bottleneck);
+        self.fill_rounded_rect_overwrite(0, 0, PANEL_W, COMPACT_H, 6, BG_PANEL);
+        self.stroke_rect(0, 0, PANEL_W, COMPACT_H, BORDER_OUTER);
+
+        self.draw_header(snap, accent, false);
+        self.draw_hw_identity(snap, 29);
+        self.draw_hero_fps(snap, 44);
+        self.draw_bottleneck_banner(snap, 89, accent);
+        self.draw_frametime_graph(snap, COMPACT_GRAPH_Y, COMPACT_GRAPH_PLOT_H, false);
+        self.draw_stacked_breakdown_bar(snap, 187, 9);
+
+        // Compact hardware & memory lines
+        let gpu_pct = effective_gpu_pct(snap);
+        let gpu_extra = if snap.sys.has_gpu_hw {
+            format!(
+                " {}MHz {:2.0}C {:3.0}W",
+                snap.sys.gpu_clock_mhz.min(9999),
+                snap.sys.gpu_temp_c.min(99.0),
+                snap.sys.gpu_power_w.min(999.0)
+            )
+        } else {
+            format!(" Card {}ms", fmt_ms_compact(snap.gpu_busy_ms))
+        };
+        let cpu_part = if snap.sys.has_cpu_hw && snap.sys.has_proc_cpu {
+            format!(
+                "CPU {:2.0}%(Pk{:2.0}%) VIc {:2.0}%({:.1}c)",
+                snap.sys.cpu_busy_pct.min(100.0),
+                snap.sys.cpu_busiest_core_pct.min(100.0),
+                snap.sys.proc_cpu_pct.min(100.0),
+                snap.sys.proc_cpu_cores.min(99.9)
+            )
+        } else if snap.sys.has_cpu_hw {
+            format!(
+                "CPU {:2.0}% (Pk {:2.0}%)",
+                snap.sys.cpu_busy_pct.min(100.0),
+                snap.sys.cpu_busiest_core_pct.min(100.0)
+            )
+        } else {
+            format!("Sub {}ms", fmt_ms_compact(snap.submit_busy_ms))
+        };
+        let line1 = format!("GPU {:3.0}%{}", gpu_pct, gpu_extra);
+        self.draw_text(12, 202, &line1, TXT_PRIMARY, 1, true);
+        self.draw_text_right(PANEL_W - 12, 202, &cpu_part, TXT_SECONDARY, 1, true);
+
+        let vram_used = fmt_gb(displayed_vram_used_mb(snap));
+        let vram_tot = fmt_gb(displayed_vram_budget_mb(snap));
+        let ram_gb = fmt_gb(displayed_ram_used_mb(snap));
+        let line2 = format!("VRAM {}/{} | RAM {}", vram_used, vram_tot, ram_gb);
+        let line2_r = format!(
+            "Draws {} | Up {}/f",
+            fmt_count(snap.draws_per_frame),
+            fmt_mb_short(snap.card_up_mb)
+        );
+        self.draw_text(12, 218, &line2, TXT_SECONDARY, 1, true);
+        self.draw_text_right(PANEL_W - 12, 218, &line2_r, TXT_MUTED, 1, true);
+
+        let m = &snap.memory;
+        let line3 = format!(
+            "RT {} T {} B {} BVH {}",
+            fmt_gb(m.vram_rt_mb),
+            fmt_gb(m.vram_tex_mb),
+            fmt_gb(m.vram_buf_mb),
+            fmt_gb(m.vram_bvh_mb)
+        );
+        let line3_r = format!(
+            "MapW {}ms | HUD {}",
+            fmt_ms_compact(snap.mapped_wait_ms),
+            fmt_us_short(snap.hud_cost_us)
+        );
+        let stall_col = if snap.mapped_wait_ms >= 2.0 {
+            COL_ORANGE
+        } else {
+            TXT_MUTED
+        };
+        self.draw_text(12, 234, &line3, TXT_MUTED, 1, true);
+        self.draw_text_right(PANEL_W - 12, 234, &line3_r, stall_col, 1, true);
+    }
+
+    fn draw_full(&mut self, snap: &OverlaySnapshot) {
+        let accent = bottleneck_color(snap.bottleneck);
+        self.fill_rounded_rect_overwrite(0, 0, PANEL_W, FULL_H, 6, BG_PANEL);
+        self.stroke_rect(0, 0, PANEL_W, FULL_H, BORDER_OUTER);
+
+        // 1. Header bar (y = 0..26)
+        self.draw_header(snap, accent, true);
+
+        // 2. Hardware identity strip (y = 29..41)
+        self.draw_hw_identity(snap, 29);
+
+        // 3. Hero FPS, pacing & 10s hitch tracker (y = 46..87)
+        self.draw_hero_fps(snap, 46);
+
+        // 4. Bottleneck diagnosis banner (y = 92..132)
+        self.draw_bottleneck_banner(snap, 92, accent);
+
+        // 5. Scrolling frame-time sparkline (y = 138..204 — dirty-rect band)
+        self.draw_frametime_graph(snap, FULL_GRAPH_Y, FULL_GRAPH_PLOT_H, true);
+
+        // 6. Frame-time pipeline breakdown (y = 210..268)
+        self.draw_stacked_breakdown_bar(snap, 210, 9);
+        let row_p1_l = format!(
+            "Card Busy: {}ms ({:2.0}%)",
+            fmt_ms_compact(snap.gpu_busy_ms),
+            snap.gpu_busy_pct
+        );
+        let row_p1_r = format!(
+            "WaitGPU:{}ms  HeapB:{}ms",
+            fmt_ms_compact(snap.waits_for_gpu_ms),
+            fmt_ms_compact(snap.heap_buf_ms)
+        );
+        self.draw_text(12, 224, &row_p1_l, COL_GREEN, 1, true);
+        self.draw_text_right(PANEL_W - 12, 224, &row_p1_r, TXT_SECONDARY, 1, true);
+
+        let row_p2_l = format!("Submit:    {}ms", fmt_ms_compact(snap.submit_busy_ms));
+        let row_p2_r = format!(
+            "Idle(Us):{}ms  Game:{}ms",
+            fmt_ms_compact(snap.gpu_idle_behind_ms),
+            fmt_ms_compact(snap.gpu_idle_game_ms)
+        );
+        self.draw_text(12, 239, &row_p2_l, COL_YELLOW, 1, true);
+        self.draw_text_right(PANEL_W - 12, 239, &row_p2_r, TXT_SECONDARY, 1, true);
+
+        let row_p3 = format!(
+            "Copy:{}ms  TexRef:{}ms  CopyBack:{}ms",
+            fmt_ms_compact(snap.title_copy_ms),
+            fmt_ms_compact(snap.texture_refresh_ms),
+            fmt_ms_compact(snap.copy_back_ms)
+        );
+        self.draw_text(12, 254, &row_p3, COL_ORANGE, 1, true);
+
+        // 7. Hardware section (y = 270..324)
+        self.hline(12, 270, PANEL_W - 24, DIVIDER);
+        self.draw_text(12, 275, "HARDWARE", TXT_ACCENT, 1, true);
+        if snap.sys.has_gpu_hw {
+            self.draw_text_right(PANEL_W - 12, 275, "NVIDIA + LINUX LIVE", TXT_MUTED, 1, false);
+        } else {
+            self.draw_text_right(PANEL_W - 12, 275, "D3D12 + WIN32", TXT_MUTED, 1, false);
+        }
+
+        // GPU gauge row (y = 290)
+        let gpu_pct = effective_gpu_pct(snap);
+        let gpu_col = util_color(gpu_pct, 88.0, 96.0);
+        self.draw_text(12, 290, "GPU", TXT_PRIMARY, 1, true);
+        self.fill_bar(Rect::new(48, 292, 92, 9), (gpu_pct / 100.0) as f32, gpu_col);
+        self.draw_text(146, 290, &format!("{:3.0}%", gpu_pct), gpu_col, 1, true);
+        let gpu_right = if snap.sys.has_gpu_hw {
+            let mc = if snap.sys.gpu_mem_util_pct > 0.0 {
+                format!(" MC{:2.0}%", snap.sys.gpu_mem_util_pct.min(100.0))
+            } else {
+                String::new()
+            };
+            format!(
+                "{}MHz {:2.0}C {:3.0}W{}",
+                snap.sys.gpu_clock_mhz.min(9999),
+                snap.sys.gpu_temp_c.min(99.0),
+                snap.sys.gpu_power_w.min(999.0),
+                mc
+            )
+        } else {
+            format!("CardClock {:3.0}% busy", snap.gpu_busy_pct)
+        };
+        self.draw_text_right(PANEL_W - 12, 290, &gpu_right, TXT_SECONDARY, 1, true);
+
+        // CPU gauge row (y = 308) with VIctory process `% (X.X cores)`
+        let cpu_pct = f64::from(snap.sys.cpu_busy_pct.min(100.0));
+        let cpu_peak = f64::from(snap.sys.cpu_busiest_core_pct.min(100.0));
+        let cpu_col = util_color(cpu_peak.max(cpu_pct), 75.0, 90.0);
+        self.draw_text(12, 308, "CPU", TXT_PRIMARY, 1, true);
+        self.fill_bar(Rect::new(48, 310, 92, 9), (cpu_pct / 100.0) as f32, cpu_col);
+        // Mark busiest single core as a bright vertical tick on the CPU bar.
+        if snap.sys.has_cpu_hw && cpu_peak > 1.0 {
+            let tick_x = 48 + ((cpu_peak.clamp(0.0, 100.0) / 100.0) * 91.0) as u32;
+            self.fill_rect(tick_x.min(139), 309, 2, 11, TXT_PRIMARY);
+        }
+        let cpu_pct_str = if snap.sys.has_cpu_hw {
+            format!("{:3.0}%", cpu_pct)
+        } else {
+            " --%".to_owned()
+        };
+        self.draw_text(146, 308, &cpu_pct_str, cpu_col, 1, true);
+        let cpu_right = if snap.sys.has_cpu_hw {
+            let proc_s = if snap.sys.has_proc_cpu {
+                format!(
+                    " VIc {:2.0}%({:.1}c)",
+                    snap.sys.proc_cpu_pct.min(100.0),
+                    snap.sys.proc_cpu_cores.min(99.9)
+                )
+            } else {
+                String::new()
+            };
+            let temp_s = if snap.sys.cpu_temp_c > 0.0 {
+                format!(" {:2.0}C", snap.sys.cpu_temp_c.min(99.0))
+            } else {
+                String::new()
+            };
+            format!("Pk{:3.0}%{}{}", cpu_peak, proc_s, temp_s)
+        } else if snap.sys.has_proc_cpu {
+            format!(
+                "VIctory {:2.0}% ({:.1} cores)",
+                snap.sys.proc_cpu_pct.min(100.0),
+                snap.sys.proc_cpu_cores.min(99.9)
+            )
+        } else {
+            format!("Sub {}ms/f", fmt_ms_compact(snap.submit_busy_ms))
+        };
+        self.draw_text_right(PANEL_W - 12, 308, &cpu_right, TXT_SECONDARY, 1, true);
+
+        // 8. Memory, VRAM Breakdown & Stalls section (y = 326..492)
+        self.hline(12, 326, PANEL_W - 24, DIVIDER);
+        self.draw_text(12, 331, "MEMORY & BANDWIDTH", TXT_ACCENT, 1, true);
+        let (res_label, res_col) = if snap.memory.residency_critical {
+            ("RESIDENCY: CRITICAL", COL_RED)
+        } else if snap.memory.residency_pressured {
+            ("RESIDENCY: PRESSURE", COL_ORANGE)
+        } else {
+            ("RESIDENCY: OK", COL_GREEN)
+        };
+        self.draw_text_right(PANEL_W - 12, 331, res_label, res_col, 1, true);
+
+        // VRAM gauge row (y = 346)
+        let vram_used_mb = displayed_vram_used_mb(snap);
+        let vram_budget_mb = displayed_vram_budget_mb(snap);
+        let vram_pct = if vram_budget_mb > 1.0 {
+            (100.0 * vram_used_mb / vram_budget_mb).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let spill_gb = snap.memory.vram_nonlocal_used_mb / 1024.0;
+        let vram_col = if spill_gb >= 1.0 || vram_pct >= 92.0 {
+            COL_RED
+        } else if spill_gb >= 0.3 || vram_pct >= 84.0 {
+            COL_ORANGE
+        } else {
+            COL_CYAN
+        };
+        self.draw_text(12, 346, "VRAM", TXT_PRIMARY, 1, true);
+        self.fill_bar(Rect::new(52, 348, 88, 9), (vram_pct / 100.0) as f32, vram_col);
+        self.draw_text(144, 346, &format!("{:3.0}%", vram_pct), vram_col, 1, true);
+        let vram_r = format!(
+            "{}/{}  Spill {}",
+            fmt_gb(vram_used_mb),
+            fmt_gb(vram_budget_mb),
+            fmt_gb(snap.memory.vram_nonlocal_used_mb)
+        );
+        self.draw_text_right(PANEL_W - 12, 346, &vram_r, TXT_SECONDARY, 1, true);
+
+        // VRAM breakdown by resource kind + live texture handles (y = 363)
+        let m = &snap.memory;
+        let kind_s = format!(
+            "Kind: RT {}  Tex {}  Buf {}  BVH {}",
+            fmt_gb(m.vram_rt_mb),
+            fmt_gb(m.vram_tex_mb),
+            fmt_gb(m.vram_buf_mb),
+            fmt_gb(m.vram_bvh_mb)
+        );
+        let texh_s = format!("TexH {}", fmt_count(m.tex_handles_alive as f64));
+        self.draw_text(12, 363, &kind_s, TXT_SECONDARY, 1, true);
+        self.draw_text_right(PANEL_W - 12, 363, &texh_s, TXT_MUTED, 1, true);
+
+        // RAM gauge row (y = 379)
+        let ram_proc_mb = displayed_ram_used_mb(snap);
+        let ram_avail_mb = displayed_ram_avail_mb(snap);
+        let ram_total_mb = m.ram_total_mb.max(ram_proc_mb + ram_avail_mb);
+        let ram_used_pct = if ram_total_mb > 1.0 {
+            (100.0 * (ram_total_mb - ram_avail_mb).max(0.0) / ram_total_mb).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let ram_col = if m.residency_critical || ram_used_pct >= 92.0 {
+            COL_RED
+        } else if m.residency_pressured || ram_used_pct >= 82.0 {
+            COL_ORANGE
+        } else {
+            COL_BLUE
+        };
+        self.draw_text(12, 379, "RAM", TXT_PRIMARY, 1, true);
+        self.fill_bar(Rect::new(52, 381, 88, 9), (ram_used_pct / 100.0) as f32, ram_col);
+        self.draw_text(144, 379, &format!("{:3.0}%", ram_used_pct), ram_col, 1, true);
+        let ram_r = format!("Proc {}  Free {}", fmt_gb(ram_proc_mb), fmt_gb(ram_avail_mb));
+        self.draw_text_right(PANEL_W - 12, 379, &ram_r, TXT_SECONDARY, 1, true);
+
+        // Commit & Swap row (y = 396)
+        let commit_s = format!(
+            "Commit Free:{}  Priv:{}",
+            fmt_gb(m.commit_avail_mb),
+            fmt_gb(m.proc_private_mb)
+        );
+        self.draw_text(12, 396, &commit_s, TXT_SECONDARY, 1, true);
+        let swap_col = if snap.sys.linux_swap_mb >= 256.0 || snap.sys.sys_swap_mb >= 2048.0 {
+            COL_RED
+        } else if snap.sys.linux_swap_mb > 0.0 {
+            COL_YELLOW
+        } else {
+            TXT_MUTED
+        };
+        let swap_s = if snap.sys.has_linux_mem {
+            format!(
+                "Swap:{} (Sys {})",
+                fmt_mb_short(snap.sys.linux_swap_mb),
+                fmt_mb_short(snap.sys.sys_swap_mb)
+            )
+        } else {
+            "Swap: n/a".to_owned()
+        };
+        self.draw_text_right(PANEL_W - 12, 396, &swap_s, swap_col, 1, true);
+
+        // VIctory Internal Memory Pools row (y = 412)
+        let shad_mb = m.shadow_card_mb + m.shadow_window_mb;
+        let pools_s = format!(
+            "Pools: Shad {}  Tex {}(F {})  Stg {}  Scr {}",
+            fmt_gb(shad_mb),
+            fmt_gb(m.tex_pool_held_mb),
+            fmt_mb_short(m.tex_pool_free_mb),
+            fmt_mb_short(m.tex_staging_mb),
+            fmt_mb_short(m.scratch_live_mb)
+        );
+        self.draw_text(12, 412, &pools_s, TXT_SECONDARY, 1, true);
+
+        // XMem Physical Sections & Views row (y = 428)
+        let xmem_s = format!(
+            "XMem:  Phys {}  Views {}  Alias64K {}",
+            fmt_gb(m.xmem_sections_mb),
+            fmt_count(m.xmem_views as f64),
+            fmt_count(m.xmem_aliased_pages as f64)
+        );
+        self.draw_text(12, 428, &xmem_s, TXT_SECONDARY, 1, true);
+
+        // Bus / Transfer Bandwidth row (y = 444)
+        let up_gb_s = ((snap.card_up_mb * snap.fps) / 1024.0).clamp(0.0, 99.9);
+        let xfer_s = format!(
+            "Xfer:  Up {}/f({:.1}G/s)  Back {}/f  Copy {}/f",
+            fmt_mb_short(snap.card_up_mb),
+            up_gb_s,
+            fmt_mb_short(snap.copy_back_mb),
+            fmt_mb_short(snap.title_copy_mb)
+        );
+        self.draw_text(12, 444, &xfer_s, COL_ORANGE, 1, true);
+
+        // Live memory-management stall row 1: host::mapped() residency waits (y = 460)
+        let map_col = if snap.mapped_wait_ms >= 5.0 || m.mapped_wait_max_ms >= 30.0 {
+            COL_RED
+        } else if snap.mapped_wait_ms >= 1.0 || m.mapped_wait_max_ms >= 10.0 {
+            COL_ORANGE
+        } else if snap.mapped_wait_ms > 0.0 || m.mapped_wait_total_count > 0 {
+            COL_YELLOW
+        } else {
+            TXT_MUTED
+        };
+        let map_l = format!(
+            "MapWait:{}ms/f ({}/s) Tot {}ms Max {}ms",
+            fmt_ms_compact(snap.mapped_wait_ms),
+            fmt_count(snap.mapped_stalls_per_s),
+            fmt_count(m.mapped_wait_total_ms),
+            fmt_ms_compact(m.mapped_wait_max_ms)
+        );
+        let map_r = format!("#{}", fmt_count(m.mapped_wait_total_count as f64));
+        self.draw_text(12, 460, &map_l, map_col, 1, true);
+        self.draw_text_right(PANEL_W - 12, 460, &map_r, map_col, 1, true);
+
+        // Live memory-management stall row 2: resource::SWEPT_US sweep latency (y = 476)
+        let sweep_avg_ms = if m.sweep_total_count > 0 {
+            m.sweep_total_ms / m.sweep_total_count as f64
+        } else {
+            0.0
+        };
+        let sweep_col = if m.sweep_max_ms >= 30.0 || snap.sweep_ms >= 4.0 {
+            COL_RED
+        } else if m.sweep_max_ms >= 12.0 || snap.sweep_ms >= 1.0 {
+            COL_ORANGE
+        } else if snap.sweep_ms > 0.0 || m.sweep_total_count > 0 {
+            TXT_SECONDARY
+        } else {
+            TXT_MUTED
+        };
+        let sweep_l = format!(
+            "Sweep:  {}ms/f ({}x) Avg {}ms Max {}ms",
+            fmt_ms_compact(snap.sweep_ms),
+            fmt_count(m.sweep_total_count as f64),
+            fmt_ms_compact(sweep_avg_ms),
+            fmt_ms_compact(m.sweep_max_ms)
+        );
+        let sweep_r = format!("Tot {}ms", fmt_count(m.sweep_total_ms));
+        self.draw_text(12, 476, &sweep_l, sweep_col, 1, true);
+        self.draw_text_right(PANEL_W - 12, 476, &sweep_r, sweep_col, 1, true);
+
+        // 9. Engine & Pipeline section (y = 494..582)
+        self.hline(12, 494, PANEL_W - 24, DIVIDER);
+        self.draw_text(12, 499, "ENGINE & PIPELINE", TXT_ACCENT, 1, true);
+        let fq = format!(
+            "Flt {}  Q {}  Lists {}",
+            m.flights_in_air.min(999),
+            m.queue_depth.min(999),
+            fmt_count(m.host_lists_alive as f64)
+        );
+        self.draw_text_right(PANEL_W - 12, 499, &fq, TXT_MUTED, 1, true);
+
+        // Row 1: Draws / Drops / Mesh (y = 515)
+        let draws_s = format!(
+            "Draws: {}/f  Drop: {}  IndDrop: {}  Mesh: {}",
+            fmt_count(snap.draws_per_frame),
+            fmt_count(snap.draws_dropped_per_frame),
+            fmt_count(snap.indirect_dropped_per_frame),
+            fmt_count(snap.mesh_groups_per_frame)
+        );
+        self.draw_text(12, 515, &draws_s, TXT_PRIMARY, 1, true);
+
+        // Row 2: PSO / Bindless Tex Queue / Dynamic Descriptors (y = 531)
+        let desc_pct = if m.dyn_desc_total > 0 {
+            (100.0 * f64::from(m.dyn_desc_used) / f64::from(m.dyn_desc_total)).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let pso_s = format!(
+            "PSO: {}q ({})  TexQ: {}/{}/{}  Desc: {:2.0}%",
+            fmt_count(snap.pipelines_queued as f64),
+            fmt_count(m.pipelines_total_made as f64),
+            fmt_count(m.bindless_queued as f64),
+            fmt_count(m.bindless_due as f64),
+            fmt_count(m.bindless_waiting as f64),
+            desc_pct
+        );
+        let pso_col = if snap.pipelines_queued > 0 || desc_pct >= 75.0 {
+            COL_YELLOW
+        } else {
+            TXT_SECONDARY
+        };
+        self.draw_text(12, 531, &pso_s, pso_col, 1, true);
+
+        // Row 3: Ray Tracing & Render mode (y = 547)
+        let rt_s = if m.hwrt_active {
+            format!(
+                "RT: DXR 1.1  BLAS {}/f  TLAS {}/f  Prep {}ms",
+                fmt_count(snap.hwrt_blas_per_frame),
+                fmt_count(snap.hwrt_tlas_per_frame),
+                fmt_ms_compact(snap.hwrt_prep_ms)
+            )
+        } else if m.bvh_sw {
+            "RT: Software BVH Builder".to_owned()
+        } else if m.ambient_active {
+            "RT: Ambient Fallback (HW-RT off)".to_owned()
+        } else {
+            "RT: Off".to_owned()
+        };
+        self.draw_text(
+            12,
+            547,
+            &rt_s,
+            if m.hwrt_active { COL_GREEN } else { TXT_MUTED },
+            1,
+            true,
+        );
+
+        // Row 4: Self-measured HUD cost & scale controls (y = 563)
+        let scale_tag = match snap.active_scale {
+            Some(s) => format!("{:.2}x", s),
+            None => "Auto".to_owned(),
+        };
+        let hud_l = format!("HUD: {}/f  Scale: {}", fmt_us_short(snap.hud_cost_us), scale_tag);
+        self.draw_text(12, 563, &hud_l, TXT_MUTED, 1, false);
+        self.draw_text_right(PANEL_W - 12, 563, "Ctrl+Shift+ +/-/0 resize", TXT_MUTED, 1, false);
+    }
+
+    fn draw_header(&mut self, snap: &OverlaySnapshot, accent: Color, show_hints: bool) {
+        self.fill_rect(1, 1, PANEL_W - 2, 24, BG_HEADER);
+        self.fill_rect(1, 1, PANEL_W - 2, 2, accent);
+        self.hline(1, 25, PANEL_W - 2, BORDER_SUBTLE);
+
+        let rt_tag = if snap.memory.hwrt_active {
+            "HW-RT"
+        } else if snap.memory.bvh_sw {
+            "SW-RT"
+        } else {
+            "NO-RT"
+        };
+        let title = format!("VICTORY {}p {}", snap.resolution.1.min(9999), rt_tag);
+        self.draw_text(12, 8, &title, TXT_PRIMARY, 1, true);
+
+        let hint = if show_hints {
+            "S+F11:Mode F10:Pos F9:Sz"
+        } else {
+            "[S+F11] [S+F9]"
+        };
+        self.draw_text_right(PANEL_W - 10, 8, hint, TXT_MUTED, 1, false);
+    }
+
+    fn draw_hw_identity(&mut self, snap: &OverlaySnapshot, y: u32) {
+        let cpu_raw = if snap.cpu_name.is_empty() {
+            "Unknown CPU"
+        } else {
+            snap.cpu_name
+        };
+        let gpu_raw = if snap.gpu_name.is_empty() {
+            "Host D3D12 GPU"
+        } else {
+            &snap.gpu_name
+        };
+        let cpu = short_cpu_name(cpu_raw);
+        let gpu = short_gpu_name(gpu_raw);
+        let ram_part = if snap.memory.ram_total_mb >= 1024.0 {
+            format!(" | {} RAM", fmt_gb(snap.memory.ram_total_mb))
+        } else {
+            String::new()
+        };
+        // Max 60 chars across `PANEL_W - 24 = 480 px`: allocate room so both
+        // CPU and GPU remain visible even for very long hardware strings.
+        let max_total = 60usize;
+        let sep = " | ";
+        let budget = max_total.saturating_sub(ram_part.chars().count() + sep.len());
+        let cpu_len = cpu.chars().count();
+        let gpu_len = gpu.chars().count();
+        let (cpu_fit, gpu_fit) = if cpu_len + gpu_len <= budget {
+            (cpu, gpu)
+        } else {
+            let cpu_cap = budget.min(26).min(cpu_len);
+            let gpu_cap = budget.saturating_sub(cpu_cap);
+            (truncate_ascii(cpu, cpu_cap), truncate_ascii(gpu, gpu_cap))
+        };
+        let line = format!("{cpu_fit}{sep}{gpu_fit}{ram_part}");
+        self.draw_text(12, y, truncate_ascii(&line, max_total), TXT_MUTED, 1, false);
+    }
+
+    fn draw_hero_fps(&mut self, snap: &OverlaySnapshot, y: u32) {
+        let fps_col = fps_color(snap.fps, snap.target_interval_ms);
+        let fps_str = fmt_fps_short(snap.fps);
+        self.draw_text(12, y, &fps_str, fps_col, 2, true);
+        let fps_label_x = 12 + (fps_str.len() as u32) * GLYPH_W * 2 + 4;
+        self.draw_text(fps_label_x, y + 10, "FPS", TXT_MUTED, 1, true);
+
+        // Right-side timing & low-percentile rows
+        let col_x = 114;
+        let avg_s = format!("AVG {}ms", fmt_ms_compact(snap.avg_ms));
+        self.draw_text(col_x, y + 1, &avg_s, TXT_PRIMARY, 1, true);
+        let p_s = format!(
+            "P99 {}  MAX {}ms",
+            fmt_ms_compact(snap.p99_ms),
+            fmt_ms_compact(snap.worst_ms)
+        );
+        self.draw_text_right(PANEL_W - 12, y + 1, &p_s, TXT_SECONDARY, 1, true);
+
+        let low_s = format!(
+            "1%L {}  0.1%L {}",
+            fmt_fps_short(snap.low_1pct_fps).trim(),
+            fmt_fps_short(snap.low_01pct_fps).trim()
+        );
+        self.draw_text(col_x, y + 15, &low_s, TXT_SECONDARY, 1, true);
+        let cap_s = if snap.target_interval_ms >= 8.0 {
+            let cap = (1000.0 / snap.target_interval_ms).min(999.0);
+            format!("P95 {}  CAP {:.0}", fmt_ms_compact(snap.p95_ms), cap)
+        } else {
+            format!("P95 {}ms", fmt_ms_compact(snap.p95_ms))
+        };
+        self.draw_text_right(PANEL_W - 12, y + 15, &cap_s, TXT_MUTED, 1, true);
+
+        // Hitch (>80 ms in last 10 s) & stutter summary row
+        let hitch_col = if snap.hitches_10s > 0 {
+            COL_RED
+        } else if snap.last_hitch_ago_s.is_some() {
+            COL_YELLOW
+        } else {
+            COL_GREEN
+        };
+        let hitch_s = match snap.last_hitch_ago_s {
+            Some(ago) => format!(
+                "Hitch(10s):{}  Last:{}ms ({}s ago)",
+                snap.hitches_10s.min(999),
+                fmt_ms_compact(snap.last_hitch_ms),
+                ago.min(9999)
+            ),
+            None => "Hitch(10s): 0  (>80ms)".to_owned(),
+        };
+        self.draw_text(12, y + 29, &hitch_s, hitch_col, 1, true);
+        let stut_s = format!("Stut:{}", snap.stutters.min(999));
+        let stut_col = if snap.stutters > 0 { COL_ORANGE } else { TXT_MUTED };
+        self.draw_text_right(PANEL_W - 12, y + 29, &stut_s, stut_col, 1, true);
+    }
+
+    fn draw_bottleneck_banner(&mut self, snap: &OverlaySnapshot, y: u32, accent: Color) {
+        let bx = 12;
+        let bw = PANEL_W - 24;
+        let bh = 40;
+        let tint = Color::rgba(accent.r / 5, accent.g / 5, accent.b / 5, 224);
+        self.fill_rounded_rect(bx, y, bw, bh, 4, tint);
+        self.stroke_rect(bx, y, bw, bh, Color::rgba(accent.r, accent.g, accent.b, 170));
+        self.fill_rect(bx + 1, y + 1, 4, bh - 2, accent);
+
+        self.draw_text(bx + 10, y + 5, snap.bottleneck.badge(), accent, 1, true);
+        if !snap.bottleneck_right_tag.is_empty() {
+            let tag = truncate_ascii(&snap.bottleneck_right_tag, 16);
+            self.draw_text_right(bx + bw - 8, y + 5, tag, TXT_PRIMARY, 1, true);
+        }
+        let detail = truncate_ascii(&snap.bottleneck_detail, 57);
+        self.draw_text(bx + 10, y + 22, detail, TXT_PRIMARY, 1, true);
+    }
+
+    fn draw_frametime_graph(
+        &mut self,
+        snap: &OverlaySnapshot,
+        y: u32,
+        plot_h: u32,
+        show_header: bool,
+    ) {
+        let gx = 12;
+        let gw = PANEL_W - 24;
+        let max_sample = snap
+            .frame_history
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        // Quantized graph ceiling so the axis doesn't jitter every frame.
+        let ceil_ms: f32 = if max_sample <= 33.4 {
+            40.0
+        } else if max_sample <= 66.7 {
+            75.0
+        } else if max_sample <= 110.0 {
+            120.0
+        } else {
+            200.0
+        };
+
+        let plot_y = if show_header {
+            self.draw_text(gx, y, "FRAMETIME (180F)", TXT_ACCENT, 1, true);
+            let axis = format!("16.7 / 33.3ms  MAX {:.0}ms", ceil_ms);
+            self.draw_text_right(gx + gw, y, &axis, TXT_MUTED, 1, false);
+            y + 14
+        } else {
+            y
+        };
+
+        self.fill_rect(gx, plot_y, gw, plot_h, BG_INSET);
+        self.stroke_rect(gx, plot_y, gw, plot_h, BORDER_SUBTLE);
+
+        // Dashed horizontal guide lines at 16.7ms (60fps), 33.3ms (30fps), 50ms (20fps).
+        for &(ms_line, col) in &[
+            (16.67f32, Color::rgba(64, 228, 132, 95)),
+            (33.33f32, Color::rgba(252, 206, 64, 95)),
+            (50.0f32, Color::rgba(255, 80, 90, 85)),
+        ] {
+            if ms_line < ceil_ms * 0.95 {
+                let frac = (ms_line / ceil_ms).clamp(0.0, 1.0);
+                let ly = plot_y + plot_h - 2 - ((plot_h - 4) as f32 * frac) as u32;
+                self.hline_dashed(gx + 2, ly, gw - 4, col);
+            }
+        }
+
+        // Plot newest frames right-aligned across the inner width.
+        let inner_w = (gw - 4) as usize;
+        let inner_h = (plot_h - 4) as f32;
+        let samples = &snap.frame_history;
+        if samples.is_empty() || inner_w == 0 {
+            return;
+        }
+        let cols = inner_w;
+        let total = samples.len();
+        let mut prev_y: Option<u32> = None;
+        for px in 0..cols {
+            let s_idx = (px * super::metrics::HISTORY_LEN) / cols;
+            if s_idx + total < super::metrics::HISTORY_LEN {
+                continue;
+            }
+            let idx = s_idx + total - super::metrics::HISTORY_LEN;
+            let ms = samples[idx].clamp(0.0, ceil_ms);
+            let h_px = ((ms / ceil_ms) * inner_h).round() as u32;
+            let x = gx + 2 + px as u32;
+            let top_y = (plot_y + plot_h - 2).saturating_sub(h_px);
+            let bottom_y = plot_y + plot_h - 2;
+
+            let line_col = frametime_color(samples[idx]);
+            let fill_col = Color::rgba(line_col.r, line_col.g, line_col.b, 54);
+            if bottom_y > top_y {
+                self.fill_rect(x, top_y, 1, bottom_y - top_y, fill_col);
+            }
+            // Connect consecutive heights so spikes render as crisp continuous lines.
+            if let Some(py) = prev_y {
+                let y0 = py.min(top_y);
+                let y1 = py.max(top_y);
+                self.fill_rect(x, y0, 1, (y1 - y0).max(1), line_col);
+            } else {
+                self.fill_rect(
+                    x,
+                    top_y,
+                    1,
+                    2.min(bottom_y.saturating_sub(top_y).max(1)),
+                    line_col,
+                );
+            }
+            prev_y = Some(top_y);
+        }
+    }
+
+    fn draw_stacked_breakdown_bar(&mut self, snap: &OverlaySnapshot, y: u32, h: u32) {
+        let rect = Rect::new(12, y, PANEL_W - 24, h);
+        // Partition frame_ms into:
+        // [GPU Busy | Mem Sync (part of idle behind us) | Other Submit Idle | Game Idle]
+        let frame = snap.avg_ms.max(1e-3);
+        let gpu_frac = (snap.gpu_busy_ms / frame).clamp(0.0, 1.0) as f32;
+        let idle_behind_frac = (snap.gpu_idle_behind_ms / frame).clamp(0.0, 1.0) as f32;
+        let sync_share = if snap.submit_busy_ms > 1e-3 {
+            (snap.mem_sync_ms / snap.submit_busy_ms).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let sync_stall = idle_behind_frac * sync_share;
+        let sub_other_stall = idle_behind_frac * (1.0 - sync_share);
+        let game_idle_frac = (snap.gpu_idle_game_ms / frame).clamp(0.0, 1.0) as f32;
+
+        self.fill_stacked_bar(
+            rect,
+            &[
+                (gpu_frac, COL_GREEN),
+                (sync_stall, COL_ORANGE),
+                (sub_other_stall, COL_YELLOW),
+                (game_idle_frac, COL_BLUE),
+            ],
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2D Drawing Primitives (fast premultiplied RGBA8)
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    fn blend_premul_at(&mut self, idx: usize, pm: [u8; 4]) {
+        let sa = u32::from(pm[3]);
+        if sa == 255 {
+            self.pixels[idx..idx + 4].copy_from_slice(&pm);
+            return;
+        }
+        let inv = 255 - sa;
+        let dr = u32::from(self.pixels[idx]);
+        let dg = u32::from(self.pixels[idx + 1]);
+        let db = u32::from(self.pixels[idx + 2]);
+        let da = u32::from(self.pixels[idx + 3]);
+
+        let out_a = (sa + (da * inv + 127) / 255).min(255);
+        let out_r = (u32::from(pm[0]) + (dr * inv + 127) / 255).min(out_a);
+        let out_g = (u32::from(pm[1]) + (dg * inv + 127) / 255).min(out_a);
+        let out_b = (u32::from(pm[2]) + (db * inv + 127) / 255).min(out_a);
+
+        self.pixels[idx] = out_r as u8;
+        self.pixels[idx + 1] = out_g as u8;
+        self.pixels[idx + 2] = out_b as u8;
+        self.pixels[idx + 3] = out_a as u8;
+    }
+
+    /// Writes `c` (premultiplied) directly without alpha blending over dst.
+    fn fill_rect_overwrite(&mut self, x: u32, y: u32, w: u32, h: u32, c: Color) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let x1 = x.saturating_add(w).min(self.active_w);
+        let y1 = y.saturating_add(h).min(self.active_h);
+        if x >= x1 || y >= y1 {
+            return;
+        }
+        let pm = c.premul();
+        let stride = (MAX_TEX_W * 4) as usize;
+        let x0_b = (x * 4) as usize;
+        let x1_b = (x1 * 4) as usize;
+        for py in y..y1 {
+            let row = (py as usize) * stride;
+            self.pixels[row + x0_b..row + x1_b]
+                .as_chunks_mut::<4>()
+                .0
+                .fill(pm);
+        }
+    }
+
+    fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, c: Color) {
+        if w == 0 || h == 0 || c.a == 0 {
+            return;
+        }
+        if c.a == 255 {
+            self.fill_rect_overwrite(x, y, w, h, c);
+            return;
+        }
+        let x1 = x.saturating_add(w).min(self.active_w);
+        let y1 = y.saturating_add(h).min(self.active_h);
+        if x >= x1 || y >= y1 {
+            return;
+        }
+        let pm = c.premul();
+        let sr = u32::from(pm[0]);
+        let sg = u32::from(pm[1]);
+        let sb = u32::from(pm[2]);
+        let sa = u32::from(pm[3]);
+        let inv = 255 - sa;
+        let stride = (MAX_TEX_W * 4) as usize;
+        let x0_b = (x * 4) as usize;
+        let x1_b = (x1 * 4) as usize;
+        for py in y..y1 {
+            let row = (py as usize) * stride;
+            for dst in self.pixels[row + x0_b..row + x1_b].as_chunks_mut::<4>().0 {
+                let da = u32::from(dst[3]);
+                let out_a = (sa + (da * inv + 127) / 255).min(255);
+                let out_r = (sr + (u32::from(dst[0]) * inv + 127) / 255).min(out_a);
+                let out_g = (sg + (u32::from(dst[1]) * inv + 127) / 255).min(out_a);
+                let out_b = (sb + (u32::from(dst[2]) * inv + 127) / 255).min(out_a);
+                dst[0] = out_r as u8;
+                dst[1] = out_g as u8;
+                dst[2] = out_b as u8;
+                dst[3] = out_a as u8;
+            }
+        }
+    }
+
+    fn fill_rounded_rect_overwrite(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        radius: u32,
+        c: Color,
+    ) {
+        if w == 0 || h == 0 || c.a == 0 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2);
+        let x1 = x.saturating_add(w).min(self.active_w);
+        let y1 = y.saturating_add(h).min(self.active_h);
+        for py in y..y1 {
+            let inset = rounded_corner_inset(py - y, (y + h - 1).saturating_sub(py), r);
+            let row_x0 = x.saturating_add(inset);
+            let row_x1 = x1.saturating_sub(inset);
+            if row_x0 < row_x1 {
+                self.fill_rect_overwrite(row_x0, py, row_x1 - row_x0, 1, c);
+            }
+        }
+    }
+
+    fn fill_rounded_rect(&mut self, x: u32, y: u32, w: u32, h: u32, radius: u32, c: Color) {
+        if w == 0 || h == 0 || c.a == 0 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2);
+        let x1 = x.saturating_add(w).min(self.active_w);
+        let y1 = y.saturating_add(h).min(self.active_h);
+        for py in y..y1 {
+            let inset = rounded_corner_inset(py - y, (y + h - 1).saturating_sub(py), r);
+            let row_x0 = x.saturating_add(inset);
+            let row_x1 = x1.saturating_sub(inset);
+            if row_x0 < row_x1 {
+                self.fill_rect(row_x0, py, row_x1 - row_x0, 1, c);
+            }
+        }
+    }
+
+    fn stroke_rect(&mut self, x: u32, y: u32, w: u32, h: u32, c: Color) {
+        if w < 2 || h < 2 {
+            return;
+        }
+        self.hline(x, y, w, c);
+        self.hline(x, y + h - 1, w, c);
+        self.fill_rect(x, y + 1, 1, h - 2, c);
+        self.fill_rect(x + w - 1, y + 1, 1, h - 2, c);
+    }
+
+    fn hline(&mut self, x: u32, y: u32, w: u32, c: Color) {
+        self.fill_rect(x, y, w, 1, c);
+    }
+
+    fn hline_dashed(&mut self, x: u32, y: u32, w: u32, c: Color) {
+        let mut cur = x;
+        let end = x.saturating_add(w).min(self.active_w);
+        while cur < end {
+            let seg = 4.min(end - cur);
+            self.fill_rect(cur, y, seg, 1, c);
+            cur = cur.saturating_add(7);
+        }
+    }
+
+    fn fill_bar(&mut self, r: Rect, frac: f32, fg: Color) {
+        self.fill_rect(r.x, r.y, r.w, r.h, BG_TRACK);
+        self.stroke_rect(r.x, r.y, r.w, r.h, BORDER_SUBTLE);
+        let fill_w = ((r.w.saturating_sub(2) as f32) * frac.clamp(0.0, 1.0)).round() as u32;
+        if fill_w > 0 && r.h > 2 {
+            self.fill_rect(r.x + 1, r.y + 1, fill_w, r.h - 2, fg);
+        }
+    }
+
+    fn fill_stacked_bar(&mut self, r: Rect, segments: &[(f32, Color)]) {
+        self.fill_rect(r.x, r.y, r.w, r.h, BG_TRACK);
+        self.stroke_rect(r.x, r.y, r.w, r.h, BORDER_SUBTLE);
+        if r.w <= 2 || r.h <= 2 {
+            return;
+        }
+        let inner_w = (r.w - 2) as f32;
+        let mut cur = r.x + 1;
+        let end = r.x + r.w - 1;
+        for &(frac, col) in segments {
+            if cur >= end {
+                break;
+            }
+            let seg_w = (inner_w * frac.clamp(0.0, 1.0)).round() as u32;
+            let draw_w = seg_w.min(end - cur);
+            if draw_w > 0 {
+                self.fill_rect(cur, r.y + 1, draw_w, r.h - 2, col);
+                cur += draw_w;
+            }
+        }
+    }
+
+    fn draw_text(&mut self, x: u32, y: u32, text: &str, color: Color, scale: u32, shadow: bool) {
+        let scale = scale.max(1);
+        let adv = GLYPH_W * scale;
+        #[cfg(test)]
+        if !text.is_empty() {
+            let w = (text.chars().count() as u32).saturating_mul(adv);
+            let h = 12 * scale;
+            self.placed_texts
+                .push((x, y, x.saturating_add(w), y.saturating_add(h), text.to_owned()));
+        }
+        let fg_pm = color.premul();
+        let sh_pm = TXT_SHADOW.premul();
+        let mut cx = x;
+        for ch in text.chars() {
+            if cx >= self.active_w {
+                break;
+            }
+            if ch != ' ' {
+                let rows = glyph_rows(ch);
+                if shadow {
+                    self.draw_glyph_premul(cx + scale, y + scale, rows, TXT_SHADOW, sh_pm, scale);
+                }
+                self.draw_glyph_premul(cx, y, rows, color, fg_pm, scale);
+            }
+            cx = cx.saturating_add(adv);
+        }
+    }
+
+    fn draw_text_right(
+        &mut self,
+        right_x: u32,
+        y: u32,
+        text: &str,
+        color: Color,
+        scale: u32,
+        shadow: bool,
+    ) {
+        let scale = scale.max(1);
+        let width = (text.chars().count() as u32).saturating_mul(GLYPH_W * scale);
+        let x = right_x.saturating_sub(width);
+        self.draw_text(x, y, text, color, scale, shadow);
+    }
+
+    fn draw_glyph_premul(
+        &mut self,
+        x: u32,
+        y: u32,
+        rows: &[u8; 12],
+        color: Color,
+        pm: [u8; 4],
+        scale: u32,
+    ) {
+        if scale == 1 {
+            let active_w = self.active_w;
+            let active_h = self.active_h;
+            for (ry, &bits) in rows.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                let py = y + ry as u32;
+                if py >= active_h {
+                    break;
+                }
+                let row_off = (py * MAX_TEX_W) as usize;
+                for col in 0..GLYPH_W {
+                    if (bits >> (7 - col)) & 1 != 0 {
+                        let px = x + col;
+                        if px < active_w {
+                            self.blend_premul_at((row_off + px as usize) * 4, pm);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for (ry, &bits) in rows.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let py = y + (ry as u32) * scale;
+            if py >= self.active_h {
+                break;
+            }
+            for col in 0..GLYPH_W {
+                if (bits >> (7 - col)) & 1 != 0 {
+                    self.fill_rect(x + col * scale, py, scale, scale, color);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn rounded_corner_inset(dy_top: u32, dy_bot: u32, r: u32) -> u32 {
+    let dy = dy_top.min(dy_bot);
+    if dy < r {
+        let d = (r - dy) as i32;
+        let rr = r as i32;
+        (rr - (((rr * rr - d * d).max(0) as f32).sqrt().ceil() as i32)).max(0) as u32
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting & Semantic Color Helpers
+// ---------------------------------------------------------------------------
+
+fn bottleneck_color(b: Bottleneck) -> Color {
+    match b {
+        Bottleneck::WarmingUp => TXT_MUTED,
+        Bottleneck::FramePaced => COL_CYAN,
+        Bottleneck::GpuBound => COL_GREEN,
+        Bottleneck::Balanced => COL_CYAN,
+        Bottleneck::CpuSubmitBound | Bottleneck::CpuGameBound => COL_YELLOW,
+        Bottleneck::MemSyncBound => COL_ORANGE,
+        Bottleneck::MemVramBound | Bottleneck::MemRamBound => COL_RED,
+        Bottleneck::ShaderCompile => COL_MAGENTA,
+    }
+}
+
+fn fps_color(fps: f64, target_interval_ms: f64) -> Color {
+    let target_fps = if target_interval_ms >= 8.0 {
+        1000.0 / target_interval_ms
+    } else {
+        60.0
+    };
+    if fps >= (target_fps * 0.92).min(55.0) {
+        COL_GREEN
+    } else if fps >= 30.0 {
+        COL_CYAN
+    } else if fps >= 20.0 {
+        COL_YELLOW
+    } else if fps > 0.0 {
+        COL_ORANGE
+    } else {
+        TXT_MUTED
+    }
+}
+
+fn frametime_color(ms: f32) -> Color {
+    if ms <= 17.5 {
+        COL_GREEN
+    } else if ms <= 34.5 {
+        COL_YELLOW
+    } else if ms <= 55.0 {
+        COL_ORANGE
+    } else {
+        COL_RED
+    }
+}
+
+fn util_color(pct: f64, warn: f64, crit: f64) -> Color {
+    if pct >= crit {
+        COL_RED
+    } else if pct >= warn {
+        COL_ORANGE
+    } else {
+        COL_GREEN
+    }
+}
+
+fn effective_gpu_pct(snap: &OverlaySnapshot) -> f64 {
+    if snap.sys.has_gpu_hw {
+        f64::from(snap.sys.gpu_util_pct.min(100.0))
+    } else {
+        snap.gpu_busy_pct.clamp(0.0, 100.0)
+    }
+}
+
+fn displayed_vram_used_mb(snap: &OverlaySnapshot) -> f64 {
+    if snap.memory.vram_local_used_mb > 0.0 {
+        snap.memory.vram_local_used_mb
+    } else {
+        snap.sys.nvidia_vram_used_mb
+    }
+}
+
+fn displayed_vram_budget_mb(snap: &OverlaySnapshot) -> f64 {
+    if snap.memory.vram_local_budget_mb > 0.0 {
+        snap.memory.vram_local_budget_mb
+    } else {
+        snap.sys.nvidia_vram_total_mb
+    }
+}
+
+fn displayed_ram_used_mb(snap: &OverlaySnapshot) -> f64 {
+    if snap.sys.has_linux_mem && snap.sys.linux_rss_mb > 0.0 {
+        snap.sys.linux_rss_mb
+    } else if snap.memory.proc_working_set_mb > 0.0 {
+        snap.memory.proc_working_set_mb
+    } else {
+        snap.memory.proc_private_mb
+    }
+}
+
+fn displayed_ram_avail_mb(snap: &OverlaySnapshot) -> f64 {
+    if snap.sys.has_linux_mem && snap.sys.linux_mem_avail_mb > 0.0 {
+        snap.sys.linux_mem_avail_mb
+    } else {
+        snap.memory.ram_avail_mb
+    }
+}
+
+fn fmt_count(v: f64) -> String {
+    let v = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    if v >= 1_000_000_000.0 {
+        format!("{:.1}B", (v / 1_000_000_000.0).min(99.9))
+    } else if v >= 1_000_000.0 {
+        format!("{:.1}M", v / 1_000_000.0)
+    } else if v >= 10_000.0 {
+        format!("{:.0}k", v / 1_000.0)
+    } else if v >= 1_000.0 {
+        format!("{:.1}k", v / 1_000.0)
+    } else {
+        format!("{:.0}", v)
+    }
+}
+
+fn fmt_fps_short(fps: f64) -> String {
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps.min(9999.0)
+    } else {
+        0.0
+    };
+    if fps >= 100.0 {
+        format!("{:4.0}", fps)
+    } else {
+        format!("{:4.1}", fps)
+    }
+}
+
+fn fmt_ms_compact(ms: f64) -> String {
+    let ms = if ms.is_finite() && ms > 0.0 {
+        ms.min(9999.0)
+    } else {
+        0.0
+    };
+    if ms >= 100.0 {
+        format!("{:4.0}", ms)
+    } else {
+        format!("{:4.1}", ms)
+    }
+}
+
+fn fmt_gb(mb: f64) -> String {
+    let gb = if mb.is_finite() && mb > 0.0 {
+        (mb / 1024.0).min(999.0)
+    } else {
+        0.0
+    };
+    if gb >= 100.0 {
+        format!("{:.0}G", gb)
+    } else {
+        format!("{:.1}G", gb)
+    }
+}
+
+fn fmt_mb_short(mb: f64) -> String {
+    let mb = if mb.is_finite() && mb > 0.0 {
+        mb.min(999_999.0)
+    } else {
+        0.0
+    };
+    if mb >= 10_240.0 {
+        format!("{:.0}G", mb / 1024.0)
+    } else if mb >= 1024.0 {
+        format!("{:.1}G", mb / 1024.0)
+    } else {
+        format!("{:.0}M", mb)
+    }
+}
+
+fn fmt_us_short(us: f64) -> String {
+    let us = if us.is_finite() && us > 0.0 {
+        us.min(999_999.0)
+    } else {
+        0.0
+    };
+    if us >= 1000.0 {
+        format!("{:.1}ms", us / 1000.0)
+    } else {
+        format!("{:.0}us", us)
+    }
+}
+
+fn truncate_ascii(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::metrics::{FrameSample, MemorySnapshot, MetricsTracker, SystemTelemetry};
+
+    fn sample_snapshot() -> OverlaySnapshot {
+        let mut tracker = MetricsTracker::new();
+        for i in 0..90 {
+            let spike = if i % 25 == 0 { 92.0 } else { 48.0 };
+            tracker.push(FrameSample {
+                frame_ms: spike,
+                target_interval_ms: 16.67,
+                submit_busy_ms: 38.0,
+                gpu_idle_ms: 9.0,
+                gpu_idle_behind_us_ms: 7.5,
+                waits_for_gpu_ms: 1.2,
+                title_copy_ms: 16.5,
+                title_copy_mb: 155.0,
+                texture_refresh_ms: 0.4,
+                texture_mb: 22.0,
+                copy_back_ms: 19.2,
+                copy_back_mb: 41.0,
+                card_up_mb: 98.0,
+                heap_buf_ms: 0.3,
+                draws: 9420,
+                draws_dropped: 0,
+                indirect_dropped: 0,
+                mesh_groups: 42100,
+                pipelines_queued: 0,
+                pipelines_made: 0,
+                hwrt_blas_ops: 48,
+                hwrt_tlas_ops: 2,
+                hwrt_prep_ms: 0.8,
+                mapped_wait_count: 1,
+                mapped_wait_ms: 0.4,
+                sweep_ms: 0.1,
+            });
+        }
+        let mem = MemorySnapshot {
+            vram_local_used_mb: 11800.0,
+            vram_local_budget_mb: 15200.0,
+            vram_nonlocal_used_mb: 210.0,
+            vram_rt_mb: 1720.0,
+            vram_tex_mb: 6340.0,
+            vram_buf_mb: 1450.0,
+            vram_bvh_mb: 420.0,
+            tex_handles_alive: 55128,
+            host_lists_alive: 2961,
+            ram_total_mb: 128000.0,
+            ram_avail_mb: 94000.0,
+            commit_avail_mb: 78000.0,
+            proc_working_set_mb: 32200.0,
+            proc_private_mb: 31500.0,
+            shadow_card_mb: 1400.0,
+            tex_pool_held_mb: 4800.0,
+            tex_pool_free_mb: 190.0,
+            tex_staging_mb: 128.0,
+            scratch_live_mb: 64.0,
+            xmem_sections_mb: 12400.0,
+            xmem_views: 18420,
+            xmem_aliased_pages: 312,
+            dyn_desc_used: 48000,
+            dyn_desc_total: 262144,
+            flights_in_air: 2,
+            queue_depth: 1,
+            hwrt_active: true,
+            pipelines_total_made: 1842,
+            mapped_wait_total_count: 1420,
+            mapped_wait_total_ms: 420.5,
+            mapped_wait_max_ms: 18.2,
+            sweep_total_count: 42,
+            sweep_total_ms: 58.4,
+            sweep_max_ms: 12.6,
+            ..Default::default()
+        };
+        let sys = SystemTelemetry {
+            has_gpu_hw: true,
+            gpu_util_pct: 93.0,
+            gpu_mem_util_pct: 68.0,
+            gpu_clock_mhz: 2820,
+            gpu_temp_c: 45.0,
+            gpu_power_w: 240.0,
+            has_cpu_hw: true,
+            cpu_busy_pct: 21.0,
+            cpu_busiest_core_pct: 55.0,
+            cpu_temp_c: 62.0,
+            has_proc_cpu: true,
+            proc_cpu_pct: 28.0,
+            proc_cpu_cores: 4.5,
+            has_linux_mem: true,
+            linux_rss_mb: 32200.0,
+            linux_swap_mb: 0.0,
+            sys_swap_mb: 7.0,
+            linux_mem_avail_mb: 94100.0,
+            ..Default::default()
+        };
+        let mut snap = tracker.snapshot((2560, 1440), mem, sys);
+        snap.gpu_name = "NVIDIA GeForce RTX 5080".to_owned();
+        snap.hud_cost_us = 48.0;
+        snap
+    }
+
+    fn extreme_snapshot() -> OverlaySnapshot {
+        OverlaySnapshot {
+            resolution: (3840, 2160),
+            cpu_name: "AMD Ryzen 9 7950X3D 16-Core Ultra Long Brand String",
+            gpu_name: "AMD Radeon RX 7900 XTX (RADV NAVI31 Super Long Adapter Name)".to_owned(),
+            total_frames: 9_999_999,
+            fps: 9999.9,
+            avg_ms: 9999.9,
+            p95_ms: 9999.9,
+            p99_ms: 9999.9,
+            worst_ms: 9999.9,
+            low_1pct_fps: 9999.9,
+            low_01pct_fps: 9999.9,
+            stutters: 999,
+            hitches_10s: 999,
+            last_hitch_ms: 9999.9,
+            last_hitch_ago_s: Some(9999),
+            target_interval_ms: 16.67,
+            gpu_busy_ms: 9999.9,
+            gpu_busy_pct: 100.0,
+            submit_busy_ms: 9999.9,
+            gpu_idle_ms: 9999.9,
+            gpu_idle_behind_ms: 9999.9,
+            gpu_idle_game_ms: 9999.9,
+            waits_for_gpu_ms: 9999.9,
+            title_copy_ms: 9999.9,
+            title_copy_mb: 99999.0,
+            texture_refresh_ms: 9999.9,
+            texture_mb: 99999.0,
+            copy_back_ms: 9999.9,
+            copy_back_mb: 99999.0,
+            card_up_mb: 99999.0,
+            heap_buf_ms: 9999.9,
+            mapped_wait_ms: 9999.9,
+            mapped_stalls_per_s: 999_999.0,
+            sweep_ms: 9999.9,
+            mem_sync_ms: 9999.9,
+            draws_per_frame: 99_999_999.0,
+            draws_dropped_per_frame: 999_999.0,
+            indirect_dropped_per_frame: 999_999.0,
+            mesh_groups_per_frame: 99_999_999.0,
+            pipelines_queued: 999_999,
+            pipelines_made_per_s: 9999.0,
+            hwrt_blas_per_frame: 999_999.0,
+            hwrt_tlas_per_frame: 999_999.0,
+            hwrt_prep_ms: 9999.9,
+            hud_cost_us: 999_999.0,
+            active_scale: Some(2.75),
+            bottleneck: Bottleneck::MemRamBound,
+            bottleneck_detail: "A".repeat(120),
+            bottleneck_right_tag: "B".repeat(40),
+            memory: MemorySnapshot {
+                vram_local_used_mb: 999_999.0,
+                vram_local_budget_mb: 999_999.0,
+                vram_nonlocal_used_mb: 999_999.0,
+                vram_rt_mb: 999_999.0,
+                vram_tex_mb: 999_999.0,
+                vram_buf_mb: 999_999.0,
+                vram_bvh_mb: 999_999.0,
+                tex_handles_alive: 99_999_999,
+                host_lists_alive: 99_999_999,
+                ram_total_mb: 999_999.0,
+                ram_avail_mb: 999_999.0,
+                commit_avail_mb: 999_999.0,
+                proc_working_set_mb: 999_999.0,
+                proc_private_mb: 999_999.0,
+                residency_pressured: true,
+                residency_critical: true,
+                shadow_card_mb: 999_999.0,
+                shadow_window_mb: 999_999.0,
+                tex_pool_held_mb: 999_999.0,
+                tex_pool_free_mb: 999_999.0,
+                tex_staging_mb: 999_999.0,
+                scratch_live_mb: 999_999.0,
+                xmem_sections_mb: 999_999.0,
+                xmem_views: 99_999_999,
+                xmem_aliased_pages: 99_999_999,
+                bindless_queued: 99_999_999,
+                bindless_due: 99_999_999,
+                bindless_waiting: 99_999_999,
+                dyn_desc_used: 262_144,
+                dyn_desc_total: 262_144,
+                flights_in_air: 999,
+                queue_depth: 999,
+                hwrt_active: true,
+                bvh_sw: false,
+                ambient_active: false,
+                pipelines_total_made: 99_999_999,
+                mapped_wait_total_count: 99_999_999,
+                mapped_wait_total_ms: 99_999_999.0,
+                mapped_wait_max_ms: 9999.9,
+                sweep_total_count: 99_999_999,
+                sweep_total_ms: 99_999_999.0,
+                sweep_max_ms: 9999.9,
+            },
+            sys: SystemTelemetry {
+                has_gpu_hw: true,
+                gpu_util_pct: 100.0,
+                gpu_mem_util_pct: 100.0,
+                gpu_clock_mhz: 9999,
+                gpu_temp_c: 99.0,
+                gpu_power_w: 999.0,
+                nvidia_vram_used_mb: 999_999.0,
+                nvidia_vram_total_mb: 999_999.0,
+                has_cpu_hw: true,
+                cpu_busy_pct: 100.0,
+                cpu_busiest_core_pct: 100.0,
+                cpu_temp_c: 99.0,
+                has_proc_cpu: true,
+                proc_cpu_pct: 100.0,
+                proc_cpu_cores: 99.9,
+                has_linux_mem: true,
+                linux_rss_mb: 999_999.0,
+                linux_swap_mb: 999_999.0,
+                sys_swap_mb: 999_999.0,
+                linux_mem_avail_mb: 999_999.0,
+                ts_ms: 1,
+            },
+            frame_history: vec![0.0, 5000.0, 16.6, 999.0],
+        }
+    }
+
+    fn assert_no_clip_or_overlap(canvas: &Canvas, label: &str) {
+        let (aw, ah) = canvas.active_size();
+        for (i, a) in canvas.placed_texts.iter().enumerate() {
+            assert!(
+                a.2 <= aw && a.3 <= ah,
+                "[{label}] text {:?} clipped: box=({}..{}, {}..{}) active=({aw},{ah})",
+                a.4,
+                a.0,
+                a.2,
+                a.1,
+                a.3
+            );
+            for b in &canvas.placed_texts[i + 1..] {
+                let x_overlap = a.0 < b.2 && b.0 < a.2;
+                let y_overlap = a.1 < b.3 && b.1 < a.3;
+                assert!(
+                    !(x_overlap && y_overlap),
+                    "[{label}] text overlap between {:?} ({}..{}, {}..{}) and {:?} ({}..{}, {}..{})",
+                    a.4,
+                    a.0,
+                    a.2,
+                    a.1,
+                    a.3,
+                    b.4,
+                    b.0,
+                    b.2,
+                    b.1,
+                    b.3
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn renders_all_modes_with_valid_premultiplied_rgba_invariant() {
+        let snap = sample_snapshot();
+        let mut canvas = Canvas::new();
+
+        for mode in [
+            OverlayMode::Full,
+            OverlayMode::Compact,
+            OverlayMode::Minimal,
+            OverlayMode::Fps,
+        ] {
+            let (w, h) = canvas.render(&snap, mode);
+            assert!(w > 0 && w <= MAX_TEX_W);
+            assert!(h > 0 && h <= MAX_TEX_H);
+
+            let mut non_zero = 0usize;
+            let bytes = canvas.bytes();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * MAX_TEX_W + x) * 4) as usize;
+                    let (r, g, b, a) = (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+                    assert!(
+                        r <= a && g <= a && b <= a,
+                        "premultiplied alpha invariant violated at ({x},{y}) in {mode:?}: ({r},{g},{b},{a})"
+                    );
+                    if a > 0 {
+                        non_zero += 1;
+                    }
+                }
+            }
+            assert!(
+                non_zero > (w * h / 2) as usize,
+                "{mode:?} rendered too few pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_text_clipping_or_overlap_across_all_modes_and_worst_case_values() {
+        let mut win32_only = sample_snapshot();
+        win32_only.sys.has_gpu_hw = false;
+        win32_only.sys.has_cpu_hw = false;
+        win32_only.sys.has_linux_mem = false;
+        win32_only.sys.has_proc_cpu = true;
+
+        let cases = [
+            ("default", OverlaySnapshot::default()),
+            ("realistic", sample_snapshot()),
+            ("win32_only", win32_only),
+            ("extreme", extreme_snapshot()),
+        ];
+        let mut canvas = Canvas::new();
+        for (name, snap) in &cases {
+            for mode in [
+                OverlayMode::Full,
+                OverlayMode::Compact,
+                OverlayMode::Minimal,
+                OverlayMode::Fps,
+            ] {
+                canvas.render(snap, mode);
+                assert_no_clip_or_overlap(&canvas, &format!("{name}/{mode:?}"));
+            }
+        }
+        // Check every Bottleneck badge and short_tag at extreme values in Full and Fps modes.
+        let mut bn_snap = extreme_snapshot();
+        for bn in [
+            Bottleneck::WarmingUp,
+            Bottleneck::FramePaced,
+            Bottleneck::GpuBound,
+            Bottleneck::CpuSubmitBound,
+            Bottleneck::CpuGameBound,
+            Bottleneck::MemSyncBound,
+            Bottleneck::MemVramBound,
+            Bottleneck::MemRamBound,
+            Bottleneck::ShaderCompile,
+            Bottleneck::Balanced,
+        ] {
+            bn_snap.bottleneck = bn;
+            for mode in [OverlayMode::Full, OverlayMode::Fps, OverlayMode::Minimal] {
+                canvas.render(&bn_snap, mode);
+                assert_no_clip_or_overlap(&canvas, &format!("extreme/{bn:?}/{mode:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_rect_graph_only_update_matches_full_render_bit_for_bit() {
+        let snap1 = sample_snapshot();
+        let mut snap2 = snap1.clone();
+        snap2.frame_history = (0..180)
+            .map(|i| if i % 19 == 0 { 145.0 } else { 28.0 + (i % 7) as f32 })
+            .collect();
+
+        for mode in [OverlayMode::Full, OverlayMode::Compact] {
+            let mut full_canvas = Canvas::new();
+            full_canvas.render(&snap2, mode);
+
+            let mut inc_canvas = Canvas::new();
+            inc_canvas.render(&snap1, mode);
+            let band = inc_canvas
+                .render_graph_only(&snap2, mode)
+                .expect("dirty-rect graph update must succeed");
+            assert_eq!(Some(band), Canvas::graph_band(mode));
+            assert_eq!(
+                inc_canvas.bytes(),
+                full_canvas.bytes(),
+                "dirty-rect graph update diverged from full render in {mode:?}"
+            );
+        }
+
+        // Minimal and Fps modes have no graph and must return None.
+        let mut c = Canvas::new();
+        c.render(&snap1, OverlayMode::Minimal);
+        assert_eq!(c.render_graph_only(&snap2, OverlayMode::Minimal), None);
+        c.render(&snap1, OverlayMode::Fps);
+        assert_eq!(c.render_graph_only(&snap2, OverlayMode::Fps), None);
+    }
+
+    #[test]
+    fn screen_rect_stays_in_ndc_bounds_across_resolutions_and_corners() {
+        for (sw, sh) in [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (320, 240),
+        ] {
+            for pos in [
+                OverlayPos::TopLeft,
+                OverlayPos::TopRight,
+                OverlayPos::BottomLeft,
+                OverlayPos::BottomRight,
+            ] {
+                let r = compute_screen_rect(sw, sh, PANEL_W, FULL_H, pos, None).unwrap();
+                assert!(r.x >= 0.0 && r.y >= 0.0);
+                assert!(r.x + r.w <= sw as f32 + 1.0);
+                assert!(r.y + r.h <= sh as f32 + 1.0);
+                let [nx, ny, nw, nh] = r.ndc;
+                assert!(nx >= -1.01 && nx + nw <= 1.01, "ndc x out of range: {r:?}");
+                assert!(ny <= 1.01 && ny + nh >= -1.01, "ndc y out of range: {r:?}");
+                assert!(r.uv_scale[0] > 0.0 && r.uv_scale[0] <= 1.0);
+                assert!(r.uv_scale[1] > 0.0 && r.uv_scale[1] <= 1.0);
+            }
+        }
+        assert!(
+            compute_screen_rect(32, 32, PANEL_W, FULL_H, OverlayPos::TopLeft, None).is_none()
+        );
+    }
+
+    #[test]
+    fn handles_default_and_extreme_snapshots_without_panicking() {
+        let mut canvas = Canvas::new();
+        let (w, h) = canvas.render(&OverlaySnapshot::default(), OverlayMode::Full);
+        assert_eq!((w, h), (PANEL_W, FULL_H));
+
+        let extreme = extreme_snapshot();
+        let (w2, h2) = canvas.render(&extreme, OverlayMode::Full);
+        assert_eq!((w2, h2), (PANEL_W, FULL_H));
+    }
+}

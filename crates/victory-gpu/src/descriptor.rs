@@ -712,6 +712,12 @@ pub(crate) fn dynamic_low() -> bool {
     with_view_heap(host::HostHeap::dynamic_low).unwrap_or(false)
 }
 
+/// Non-blocking `(used, total)` dynamic descriptor slots in the primary view heap.
+#[cfg(windows)]
+pub(crate) fn dynamic_usage() -> Option<(u32, u32)> {
+    with_view_heap(host::HostHeap::dynamic_usage)
+}
+
 /// Waits up to `timeout` for the primary view heap to release dynamic slots.
 /// Returns `true` if slots were released or headroom recovered.
 #[cfg(windows)]

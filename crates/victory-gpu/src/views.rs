@@ -45,6 +45,21 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
 /// Lock-free mirror of `Views::pages_twice` so `shown_elsewhere` avoids taking
 /// `VIEWS.read()` whenever no physical page is mapped in multiple views.
 static PAGES_TWICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Lock-free mirrors for the performance overlay: total physical section bytes
+/// and active virtual views.
+static SECTIONS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VIEWS_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lock-free snapshot `(section_bytes, active_views, aliased_64k_pages)` for the
+/// performance overlay.
+pub(crate) fn overlay_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        SECTIONS_BYTES.load(Relaxed),
+        VIEWS_COUNT.load(Relaxed),
+        PAGES_TWICE.load(Relaxed) as u64,
+    )
+}
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
@@ -62,6 +77,8 @@ pub fn title_memory_section(section: usize, bytes: u64) {
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
     v.sections.push((section, bytes));
+    let total: u64 = v.sections.iter().map(|s| s.1).sum();
+    SECTIONS_BYTES.store(total, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -70,6 +87,8 @@ pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
+        let total: u64 = v.sections.iter().map(|s| s.1).sum();
+        SECTIONS_BYTES.store(total, std::sync::atomic::Ordering::Relaxed);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -94,6 +113,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
         PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
+        VIEWS_COUNT.store(v.views.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -131,6 +151,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         }
     }
     PAGES_TWICE.store(v.pages_twice, std::sync::atomic::Ordering::Release);
+    VIEWS_COUNT.store(v.views.len() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other

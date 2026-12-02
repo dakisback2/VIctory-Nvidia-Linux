@@ -410,6 +410,15 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// Non-blocking `(held_bytes, free_bytes)` snapshot of the texture pool for the
+/// performance overlay (`None` if the pool lock is currently contended).
+pub(crate) fn texture_pool_stats() -> Option<(u64, u64)> {
+    let pool = TEXTURES.try_lock().ok()?;
+    let total = pool.blocks() as u64 * BLOCK;
+    let held = HELD.load(Ordering::Relaxed);
+    Some((held, total.saturating_sub(held)))
+}
+
 /// Free bytes ready for immediate placement inside existing, partially-filled
 /// texture blocks: reusing these commits zero new VRAM and never re-occupies
 /// completely empty blocks that [`reclaim`] can return to D3D12/Vulkan.

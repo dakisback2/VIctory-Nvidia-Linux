@@ -733,6 +733,15 @@ impl HostHeap {
             || self.too_long.load(std::sync::atomic::Ordering::Relaxed) <= 64
     }
 
+    /// Lock-free `(used, total)` dynamic descriptor slots for the performance overlay.
+    pub(crate) fn dynamic_usage(&self) -> (u32, u32) {
+        if self.sampler || self.dynamic == 0 {
+            return (0, 0);
+        }
+        let free = self.free.load(std::sync::atomic::Ordering::Relaxed).min(self.dynamic);
+        (self.dynamic - free, self.dynamic)
+    }
+
     /// Waits up to `timeout` for [`HostHeap::release`] to return dynamic slots.
     /// Returns `true` if any slots were released or headroom recovered.
     pub(crate) fn wait_dynamic_release(&self, timeout: std::time::Duration) -> bool {

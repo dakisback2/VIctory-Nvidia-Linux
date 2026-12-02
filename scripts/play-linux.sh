@@ -22,7 +22,9 @@
 #   --texture-waits wait longer for textures in the first frames and the first cutscene
 #                   (VICTORY_EARLY_TEXTURES_MS=40, VICTORY_BAKE_TEXTURES_MS=10000)
 #   --stock-wineserver  Proton-GE Latest as it is, even where the view-tree copy is installed
-#   --mangohud      enable MangoHud overlay and frame log (off by default)
+#   --overlay [mode]    built-in VIctory D3D12 performance overlay (default: full; modes: full|compact|minimal|fps|hidden|off)
+#   --no-overlay        disable built-in VIctory performance overlay (VICTORY_OVERLAY=0)
+#   --mangohud          enable MangoHud overlay and frame log (off by default)
 #
 # Every game run leaves a folder in ~/.local/share/victory/runs/ (VICTORY_RUNS_DIR):
 # run.json, victory.log, frames.csv, system.csv, marks.csv, marks/ (mangohud.csv with --mangohud).
@@ -68,6 +70,17 @@ while (( $# )); do
     --skip-intro) export VICTORY_KEYS="${VICTORY_KEYS-12:Enter,16:Enter,20:A,25:Enter,30:A,35:Enter,40:A,50:Enter}" ;;
     --stock-wineserver) stock_wineserver=1 ;;
     --view-tree) ;; # the default where the copy is installed
+    --overlay)
+      if (( $# > 1 )) && [[ "$2" =~ ^(full|compact|minimal|fps|hidden|off|0|1)$ ]]; then
+        shift
+        export VICTORY_OVERLAY="$1"
+      else
+        export VICTORY_OVERLAY="full"
+      fi ;;
+    --overlay-compact) export VICTORY_OVERLAY="compact" ;;
+    --overlay-minimal) export VICTORY_OVERLAY="minimal" ;;
+    --overlay-fps) export VICTORY_OVERLAY="fps" ;;
+    --no-overlay) export VICTORY_OVERLAY="0" ;;
     --mangohud) mangohud=1 ;;
     --no-mangohud) mangohud=0 ;;
     -h|--help) sed -n '2,/^# The whole script is one block/p' "$0" | sed '$d'; exit 0 ;;
@@ -230,7 +243,7 @@ if [[ "$(cat "$vkd3d_stamp" 2>/dev/null)" != "${VKD3D_CONFIG:-}" ]]; then
   printf '%s\n' "${VKD3D_CONFIG:-}" > "$vkd3d_stamp"
 fi
 if [[ "${VICTORY_PREBUILD:-1}" != 0 ]]; then
-  switches=$(env | grep -E '^(VICTORY_|VKD3D_CONFIG=)' | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD)=' | sort)
+  switches=$(env | grep -E '^(VICTORY_|VKD3D_CONFIG=)' | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD|SYS_TELEMETRY|OVERLAY)' | sort)
   stamp="$(sha256sum "$exe" | cut -c1-16) $(printf '%s' "$switches" | sha256sum | cut -c1-16)"
   stamp_file="$cache/prebuilt"
   if [[ "$(cat "$stamp_file" 2>/dev/null)" != "$stamp" ]]; then
@@ -277,6 +290,7 @@ mkdir -p "$run/marks"
 ln -sfn "$run" "$runs/latest"
 : > "$run/marks.csv"
 export VICTORY_FRAMES_CSV="$(winpath "$run/frames.csv")"
+export VICTORY_SYS_TELEMETRY="$(winpath "$run/live-sys.txt")"
 if (( proton_log )); then export PROTON_LOG=1 PROTON_LOG_DIR="$run"; fi
 if (( mangohud )) && command -v mangohud >/dev/null; then
   export MANGOHUD=1

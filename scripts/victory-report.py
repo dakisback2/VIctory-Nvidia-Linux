@@ -263,7 +263,10 @@ def compare(a: Run, b: Run) -> None:
         change = f"{(y - x) / x * 100:+.0f}%" if isinstance(x, (int, float)) and isinstance(y, (int, float)) and x else ""
         print(f"{label:<28}{fmt(x, 2):>22}{fmt(y, 2):>22}{change:>10}")
     ea, eb = a.info.get("env", {}), b.info.get("env", {})
-    diff = sorted(k for k in set(ea) | set(eb) if ea.get(k) != eb.get(k) and not k.endswith(("_CSV", "_DIR", "CONFIG")))
+    diff = sorted(k for k in set(ea) | set(eb)
+                  if ea.get(k) != eb.get(k)
+                  and not k.endswith(("_CSV", "_DIR", "CONFIG", "_TELEMETRY"))
+                  and not k.startswith("VICTORY_OVERLAY"))
     if diff:
         print("settings that differ:")
         for k in diff:

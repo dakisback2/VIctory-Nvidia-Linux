@@ -34,6 +34,7 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static TARGET_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -53,6 +54,7 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
+    TARGET_INTERVAL_US.store(interval.as_micros() as u64, Ordering::Relaxed);
     tracing::info!(?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -82,6 +84,13 @@ pub(crate) extern "system" fn schedule(
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
+}
+
+/// Target frame interval requested by the title via `set_interval`, in
+/// microseconds (0 if the title has not set one yet).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn target_interval_us() -> u64 {
+    TARGET_INTERVAL_US.load(Ordering::Relaxed)
 }
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a

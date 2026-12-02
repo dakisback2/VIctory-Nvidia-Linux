@@ -47,6 +47,8 @@ mod list;
 mod memory;
 pub mod object;
 #[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod overlay;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod pipeline;
 #[cfg(windows)]
 mod pool;

@@ -746,10 +746,38 @@ fn working(on: bool) -> bool {
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
-fn worked() -> u64 {
+pub(crate) fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
     let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
     WORKING[0].load(Ordering::Relaxed) + now
+}
+
+/// Non-destructive raw snapshot of per-interval counters for the performance overlay:
+/// `[card_idle_us, card_idle_behind_us, waits_for_gpu_us, copy_back_us, copy_back_bytes, mesh_groups]`.
+pub(crate) fn overlay_raw_counters() -> [u64; 6] {
+    [
+        CARD_CLOCK_US[0].load(Ordering::Relaxed),
+        CARD_CLOCK_US[1].load(Ordering::Relaxed),
+        CARD_CLOCK_US[2].load(Ordering::Relaxed),
+        COPY_BACK[0].load(Ordering::Relaxed),
+        COPY_BACK[1].load(Ordering::Relaxed),
+        MESH_GROUPS[1].load(Ordering::Relaxed),
+    ]
+}
+
+/// Number of GPU submissions currently in flight (`STARTED - FINISHED`).
+pub(crate) fn in_flight_count() -> u64 {
+    STARTED.load(Ordering::Acquire).saturating_sub(FINISHED.load(Ordering::Acquire))
+}
+
+/// Lock-free snapshot of `host::mapped()` residency-barrier waits since start:
+/// `[count, total_us, max_us]`.
+pub(crate) fn mapped_wait_stats() -> [u64; 3] {
+    [
+        MAPPED[0].load(Ordering::Relaxed),
+        MAPPED[1].load(Ordering::Relaxed),
+        MAPPED[2].load(Ordering::Relaxed),
+    ]
 }
 
 /// The thread that holds the submission lock stood waiting for the card

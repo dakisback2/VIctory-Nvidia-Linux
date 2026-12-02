@@ -107,6 +107,9 @@ pub(crate) struct GpuConfig {
     /// ReBAR GPU-upload budget in MiB for loose 4 MiB windows (`VICTORY_WINDOWS_BAR_MB`, default `0`).
     #[cfg(windows)]
     pub(crate) windows_bar_mb: u64,
+    /// Built-in D3D12 performance overlay configuration (`VICTORY_OVERLAY*`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) overlay: crate::overlay::OverlayConfig,
 }
 
 static CONFIG: OnceLock<GpuConfig> = OnceLock::new();
@@ -119,8 +122,8 @@ pub(crate) fn get() -> &'static GpuConfig {
 impl GpuConfig {
     fn from_env() -> Self {
         let env = |name: &str| std::env::var(name).ok();
-        #[cfg(windows)]
         let prod = !cfg!(test);
+        let mangohud_active = env("MANGOHUD").as_deref().is_some_and(|v| v.trim() == "1");
         #[cfg(windows)]
         let hw_rt = victory_shader::emit::hw_rt();
         #[cfg(windows)]
@@ -190,6 +193,15 @@ impl GpuConfig {
             card_windows_mb: parse_u64(env("VICTORY_CARD_WINDOWS_MB").as_deref(), if prod { 1024 } else { 0 }),
             #[cfg(windows)]
             windows_bar_mb: parse_u64(env("VICTORY_WINDOWS_BAR_MB").as_deref(), 0),
+            overlay: crate::overlay::OverlayConfig {
+                mode: crate::overlay::parse_mode(env("VICTORY_OVERLAY").as_deref(), prod),
+                pos: crate::overlay::parse_pos(
+                    env("VICTORY_OVERLAY_POS").as_deref(),
+                    mangohud_active,
+                ),
+                scale: crate::overlay::parse_scale(env("VICTORY_OVERLAY_SCALE").as_deref()),
+                opacity: crate::overlay::parse_opacity(env("VICTORY_OVERLAY_ALPHA").as_deref()),
+            },
         }
     }
 }
