@@ -155,7 +155,16 @@ struct Card {
     pending_rehash: Mutex<Vec<u64>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Whether `size` was added to [`WINDOW_CARD_BYTES`] / [`CARD_BYTES`]
+    /// (false when `by_address` fell back to L0 host RAM instead of VRAM).
+    vram_counted: bool,
+    /// Whether `size` was reserved in [`BY_ADDRESS_USED`] and must be released
+    /// on drop.
+    by_address_vram: bool,
 }
+
+/// Bytes of VRAM currently reserved by [`by_address`] shadows.
+pub(super) static BY_ADDRESS_USED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the host copies of big title buffers are in the card's own
 /// memory (on by default since run 75 showed it holds: the BVH skinning
@@ -807,10 +816,15 @@ impl Drop for Shadow {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+            if card.vram_counted {
+                if window {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                } else {
+                    CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                }
+            }
+            if card.by_address_vram {
+                BY_ADDRESS_USED.fetch_sub(card.size, Ordering::Relaxed);
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);

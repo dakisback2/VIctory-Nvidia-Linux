@@ -228,6 +228,94 @@ impl<B: Clone> Pool<B> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
 
+    /// Attempts to satisfy `(len, align)` from existing blocks (without calling
+    /// `make`). Returns `(taken, need_ahead)` so callers can run expensive heap
+    /// creation / `MakeResident` / `mapped()` completely outside the pool mutex.
+    fn take_ripe_existing(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+    ) -> (Option<(Piece, B, bool)>, bool) {
+        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+            return (None, false);
+        }
+        self.rested(now);
+        let mut best: Option<(bool, u64, usize)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            if let Some(block) = block
+                && ripe.is(block)
+            {
+                let key = (block.free.whole(BLOCK), block.free.bytes, i);
+                if best.is_none_or(|b| key < b) && block.free.fits(len, align) {
+                    best = Some(key);
+                }
+            }
+        }
+        let mut found = best.and_then(|(_, _, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        if found.is_none() && ripe.ahead > 0 {
+            let mut unripe: Vec<(u64, usize)> =
+                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            unripe.sort_unstable();
+            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        }
+        let Some((i, start)) = found else {
+            return (None, false);
+        };
+        let need_ahead = if ripe.ahead > 0 {
+            if self.blocks[i].as_ref().is_some_and(|b| !ripe.is(b)) {
+                let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+                }
+            }
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            empty < ripe.ahead && now >= self.retry_growth_at
+        } else {
+            false
+        };
+        let Some(block) = self.blocks[i].as_mut() else {
+            return (None, false);
+        };
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        (Some((Piece { block: i, start, len }, block.memory.clone(), again)), need_ahead)
+    }
+
+    fn can_grow(&self, now: u64) -> bool {
+        now >= self.retry_growth_at
+    }
+
+    fn note_growth_failed(&mut self, now: u64) {
+        self.retry_growth_at = now.saturating_add(500);
+    }
+
+    fn needs_ahead(&self, now: u64, ripe: Ripe) -> bool {
+        if ripe.ahead == 0 || now < self.retry_growth_at {
+            return false;
+        }
+        let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+        empty < ripe.ahead
+    }
+
+    /// Inserts a newly allocated block and immediately carves `(len, align)`
+    /// out of it.
+    fn add_and_take(&mut self, memory: B, len: u64, align: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
+        let i = self.add(memory, ripe.started);
+        let start = self.blocks[i].as_mut()?.free.take(len, align)?;
+        if ripe.ahead > 0 && self.blocks[i].as_ref().is_some_and(|b| !ripe.is(b)) {
+            let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
+            }
+        }
+        let block = self.blocks[i].as_mut()?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty.
     fn take_ripe(
@@ -395,6 +483,11 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+/// Serializes slow `CreateHeap + MakeResident + mapped()` growth for `TEXTURES`
+/// outside the `TEXTURES` lock so `Reclaim::release()` and pool-hit allocations
+/// never block behind a 10–110 ms Copy-queue residency wait.
+/// Lock order: ALWAYS `GROWING` -> `TEXTURES` (never reverse).
+static GROWING: Mutex<()> = Mutex::new(());
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -633,30 +726,72 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let align = info.Alignment.max(1);
+    let size = info.SizeInBytes;
+    let tick = now();
+    let ripe = Ripe::now();
+    let make_heap = || -> Option<ID3D12Heap> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "no block of texture memory");
+        }
+        if let Some(h) = &heap
+            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+        {
+            tracing::warn!(error = %e, "a block of texture memory is not resident");
+            return None;
+        }
+        heap
+    };
     let (piece, heap, _) = if reuse_only() {
-        lock(&TEXTURES).take_existing(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now())?
+        lock(&TEXTURES).take_existing(size, align, tick, ripe)?
     } else {
-        lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: BLOCK,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain creation.
-            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, "no block of texture memory");
+        let max_len = if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 };
+        if size == 0 || size > max_len {
+            return None;
+        }
+        let (mut taken, need_ahead) = lock(&TEXTURES).take_ripe_existing(size, align, tick, ripe);
+        if taken.is_none() {
+            let _grow = lock(&GROWING);
+            let (retry_taken, _) = lock(&TEXTURES).take_ripe_existing(size, align, tick, ripe);
+            if retry_taken.is_some() {
+                taken = retry_taken;
+            } else if lock(&TEXTURES).can_grow(tick) {
+                // Allocate and wait for GPU VA mapping OUTSIDE `TEXTURES` lock.
+                match make_heap() {
+                    Some(new_heap) => {
+                        taken = lock(&TEXTURES).add_and_take(new_heap, size, align, ripe);
+                    }
+                    None => {
+                        lock(&TEXTURES).note_growth_failed(tick);
+                        return None;
+                    }
+                }
             }
-            if let Some(h) = &heap
-                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-            {
-                tracing::warn!(error = %e, "a block of texture memory is not resident");
-                return None;
+        }
+        if taken.is_some()
+            && (need_ahead || (ripe.ahead > 0 && lock(&TEXTURES).needs_ahead(tick, ripe)))
+            && let Ok(_grow) = GROWING.try_lock()
+            && lock(&TEXTURES).needs_ahead(tick, ripe)
+        {
+            match make_heap() {
+                Some(new_heap) => {
+                    lock(&TEXTURES).add(new_heap, ripe.started);
+                }
+                None => {
+                    lock(&TEXTURES).note_growth_failed(tick);
+                }
             }
-            heap
-        })?
+        }
+        taken?
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
@@ -909,5 +1044,34 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn decoupled_pool_growth_preserves_backoff_and_ahead_refill() {
+        let mut pool: Pool<u32> = Pool::new(4);
+        let ripe = Ripe { started: 10, finished: 10, ahead: 1 };
+        let (taken, need_ahead) = pool.take_ripe_existing(BLOCK / 4, 65536, 100, ripe);
+        assert!(taken.is_none());
+        assert!(!need_ahead);
+        assert!(pool.can_grow(100));
+
+        // Simulated allocation failure sets a 500 ms retry backoff.
+        pool.note_growth_failed(100);
+        assert!(!pool.can_grow(100));
+        assert!(!pool.can_grow(599));
+        assert!(pool.can_grow(600));
+
+        // Adding a block outside the pool lock satisfies the allocation and
+        // signals that 1 ahead empty block is still wanted.
+        let (piece, id, again) = pool.add_and_take(7, BLOCK / 4, 65536, ripe).unwrap();
+        assert_eq!((id, again, piece.len), (7, false, BLOCK / 4));
+        assert!(pool.needs_ahead(600, ripe));
+
+        // Adding the ahead empty block clears `needs_ahead`.
+        pool.add(8, ripe.started);
+        assert!(!pool.needs_ahead(600, ripe));
+        let (taken2, need_ahead2) = pool.take_ripe_existing(BLOCK / 4, 65536, 600, ripe);
+        assert_eq!(taken2.unwrap().1, 7);
+        assert!(!need_ahead2);
     }
 }

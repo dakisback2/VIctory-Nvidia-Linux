@@ -1252,12 +1252,23 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset. Pooled via [`SHARED_UPLOADS`] when `card_steps` may fill it on
+    /// the GPU (`size <= 4 MiB`), avoiding per-copy `CreateCommittedResource`
+    /// and `mapped()` Copy-queue stalls.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        if card_steps::stage() > 1 {
+            let (chunk, bucket, pooled) = take_shared_upload(host, size)?;
+            let buffer = chunk.buffer.clone();
+            let data = chunk.data as *mut u8;
+            if pooled {
+                self.deferred().shared_uploads.push((chunk, bucket));
+            } else {
+                self.deferred().hold_upload(buffer.clone(), bucket);
+            }
+            return Some((buffer, data));
+        }
+        let (buffer, data) = host.upload_buffer(size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -1330,7 +1341,7 @@ impl HostList {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
+                let (b, d) = host()?.shared_buffer_local(256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
@@ -1374,7 +1385,7 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = host()?.uav_buffer_local(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -1451,7 +1462,7 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let buffer = host()?.uav_buffer_local(alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -1503,7 +1514,7 @@ impl HostList {
         let slot = (in_bank / RING) as u32;
         while args.0.len() <= buf_idx {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
+            let made = host()?.uav_buffer_local(size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }

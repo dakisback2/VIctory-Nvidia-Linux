@@ -960,7 +960,23 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    ///
+    /// Waits for [`mapped`] so bindless descriptor slots written while earlier
+    /// submissions are still in flight cannot fault on an unmapped GPU VA.
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_inner(size, true)
+    }
+
+    /// As [`Self::shared_buffer`], for buffers that are only referenced by
+    /// command lists submitted *after* creation (never written into a bindless
+    /// descriptor slot read by already-in-flight lists), matching
+    /// [`Self::upload_buffer`] by skipping the synchronous [`mapped`] Copy-queue
+    /// fence barrier.
+    pub(crate) fn shared_buffer_local(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_inner(size, false)
+    }
+
+    fn shared_buffer_inner(&self, size: u64, wait_mapped: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -999,7 +1015,9 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if wait_mapped {
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -1097,7 +1115,22 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    ///
+    /// Waits for [`mapped`] so bindless descriptor slots written while earlier
+    /// submissions are still in flight cannot fault on an unmapped GPU VA.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_inner(size, true)
+    }
+
+    /// As [`Self::uav_buffer`], for internal command-list / future-submission
+    /// scratch buffers never inserted into bindless descriptor slots read by
+    /// already-in-flight lists (skips the synchronous [`mapped`] Copy-queue
+    /// fence barrier).
+    pub(crate) fn uav_buffer_local(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_inner(size, false)
+    }
+
+    fn uav_buffer_inner(&self, size: u64, wait_mapped: bool) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -1130,7 +1163,9 @@ impl Host {
                 &mut buffer,
             )
         };
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made
+            .and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b)))
+            .and_then(|()| if wait_mapped { mapped(&self.device) } else { Ok(()) });
         match made {
             Ok(()) => buffer,
             Err(e) => {

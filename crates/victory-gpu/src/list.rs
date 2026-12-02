@@ -1174,6 +1174,7 @@ extern "system" fn copy_texture_region(
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
+        let mut release_place: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
@@ -1185,7 +1186,10 @@ extern "system" fn copy_texture_region(
             };
             let buffer = match list.place_source(data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
+                Some(buffer) => {
+                    release_place = Some(buffer.clone());
+                    buffer
+                }
                 None => {
                     let Some((buffer, staging)) = list.upload(host, bytes) else {
                         return;
@@ -1309,6 +1313,9 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        if let Some(buffer) = release_place {
+            list.release_place_source(&buffer);
+        }
         list.note_alias_dirty(dst.resource);
     }
     #[cfg(not(windows))]

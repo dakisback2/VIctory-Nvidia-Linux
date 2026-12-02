@@ -483,6 +483,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::hwrt::title_memory_freed(at, len);
     crate::texback::remapped(at, len);
     let mut set = title_memory_changed(at, len);
     // `title_memory_changed` cleared `aliased` across `[at, at + len)`, so all
@@ -496,6 +497,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::hwrt::title_memory_freed(at, len);
     crate::texback::remapped(at, len);
     let mut set = title_memory_changed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -529,9 +531,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    crate::hwrt::title_memory_freed(at, len);
     let first = at / BLOCK;
     if len != 0 {
+        crate::hwrt::title_memory_freed(at, len);
         let end = at.saturating_add(len).div_ceil(BLOCK);
         VIEW_BLOCKS.clear_range(first, end);
         NON_WATCHED.clear_range(first, end);
@@ -576,9 +578,16 @@ pub fn title_memory_freed(at: usize, len: usize) {
             return;
         }
     }
+    // Resolve the full Win32 allocation extent BEFORE taking all 64 guard shard
+    // locks so `VirtualFree(addr, 0, MEM_RELEASE)` evicts DXR BLAS/IBs covering
+    // the entire freed allocation instead of bailing on `len == 0`.
+    let alloc_end = allocation_end(at, at);
+    if alloc_end > at {
+        crate::hwrt::title_memory_freed(at, alloc_end - at);
+    }
     let mut set = GuardSet::lock(u64::MAX);
     if VIEW_BLOCKS.any(first, first + 1) || NON_WATCHED.any(first, first + 1) {
-        let end = allocation_end(at, at).div_ceil(BLOCK).max(first + 1);
+        let end = alloc_end.div_ceil(BLOCK).max(first + 1);
         VIEW_BLOCKS.clear_range(first, end);
         NON_WATCHED.clear_range(first, end);
         clear_reservations(first, end);

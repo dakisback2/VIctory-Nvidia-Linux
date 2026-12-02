@@ -218,7 +218,7 @@ fn alias_through(
     if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
         return None;
     }
-    let buffer = host.uav_buffer(bytes[0])?;
+    let buffer = host.uav_buffer_local(bytes[0])?;
     crate::host::name(&buffer, || {
         format!(
             "alias copy {}x{} f{} to f{}",

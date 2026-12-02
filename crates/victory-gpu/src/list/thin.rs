@@ -82,7 +82,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
-        drop_untranslated_hwrt(&self.words);
+        drop_untranslated_boxed(&self.words);
         self.words.clear();
     }
 
@@ -352,9 +352,11 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        /// Maximum idle closed backing lists retained in [`BACKS`].
+        const BACKS_CAP: usize = 256;
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         for chunk in &inner.chunks {
-            drop_untranslated_hwrt(chunk);
+            drop_untranslated_boxed(chunk);
         }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
@@ -363,7 +365,13 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let mut backs = held(&BACKS);
+            if backs.len() < BACKS_CAP {
+                backs.push(inner.back);
+            } else {
+                drop(backs);
+                crate::object::release_boxed::<List>(inner.back as This);
+            }
         }
     }
 }
@@ -598,14 +606,20 @@ pub(super) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
     f.put(HWRT, &[raw]);
 }
 
-/// Drops any untranslated `HWRT` boxed ops in an abandoned chunk.
-fn drop_untranslated_hwrt(stream: &[u64]) {
+/// Drops any untranslated boxed ops (`HWRT` and `UPLOAD`) in an abandoned or
+/// reset thin-list chunk so `Upload` arena slots never leak.
+fn drop_untranslated_boxed(stream: &[u64]) {
     let mut i = 0;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
-        if op == HWRT && len >= 1 && i + 1 < stream.len() {
-            // SAFETY: boxed by `record_hwrt` and never consumed by `translate`.
-            drop(unsafe { Box::from_raw(stream[i + 1] as *mut crate::hwrt::HwRtOp) });
+        if len >= 1 && i + 1 < stream.len() {
+            if op == HWRT {
+                // SAFETY: boxed by `record_hwrt` and never consumed by `translate`.
+                drop(unsafe { Box::from_raw(stream[i + 1] as *mut crate::hwrt::HwRtOp) });
+            } else if op == UPLOAD {
+                // SAFETY: boxed by `allocate_upload` and never consumed by `translate`.
+                drop(unsafe { Box::from_raw(stream[i + 1] as *mut Upload) });
+            }
         }
         i += 1 + len;
     }
@@ -1090,5 +1104,21 @@ mod tests {
         // Once pressure clears, remaining speculative work resumes.
         let third = q.pop_next(true).expect("speculative work resumes");
         assert!(Arc::ptr_eq(&third, &spec_a));
+    }
+
+    /// Abandoned thin-list chunks must drop boxed `UPLOAD` ops so arena slots
+    /// are reclaimed instead of leaking permanently.
+    #[test]
+    fn abandoned_upload_ops_reclaim_arena_slots() {
+        let mut block = Upload::new(64 << 10).expect("upload block");
+        let addr = block.start() as usize;
+        let words = [UPLOAD | (1u64 << 16), Box::into_raw(Box::new(block)) as u64];
+        drop_untranslated_boxed(&words);
+        let mut reused = Upload::new(64 << 10).expect("reused upload block");
+        assert_eq!(
+            reused.start() as usize,
+            addr,
+            "dropped untranslated UPLOAD op should return its slot to upload::ARENAS"
+        );
     }
 }

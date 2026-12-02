@@ -219,11 +219,18 @@ pub(super) fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(window);
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        // memory, and the CPU-side staging buffer is never read by shaders
+        // directly (so it skips `mapped()` via `shared_buffer_local`).
+        let on_card = card_for(size);
+        let host = host()?;
+        let (buffer, data) = if on_card.is_some() {
+            host.shared_buffer_local(size)?
+        } else {
+            host.shared_buffer(size)?
+        };
+        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        let (buffer, card) = match on_card {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -240,6 +247,8 @@ pub(super) fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     self_weak: std::sync::OnceLock::new(),
                     pending_rehash: Mutex::default(),
                     size,
+                    vram_counted: true,
+                    by_address_vram: false,
                 };
                 (on_card, Some(card))
             }
@@ -435,26 +444,34 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
-    } else {
-        None
-    };
+    let (staging, data) = host.shared_buffer_local(len)?;
+    let mut on_card = None;
+    if room {
+        let prev = BY_ADDRESS_USED.fetch_add(len, Ordering::Relaxed);
+        if prev.saturating_add(len) <= most {
+            on_card = host.uav_buffer(len);
+        }
+        if on_card.is_none() {
+            BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
+        }
+    }
+    let has_vram = on_card.is_some();
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // Count only actual VRAM-backed allocations in `WINDOW_CARD_BYTES` so RAM
+    // fallbacks never poison VRAM window budgeting.
+    if has_vram {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -469,6 +486,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         self_weak: std::sync::OnceLock::new(),
         pending_rehash: Mutex::default(),
         size: len,
+        vram_counted: has_vram,
+        by_address_vram: has_vram,
     });
     let shadow = Arc::new(shadow);
     register_carded(&shadow);
@@ -555,7 +574,12 @@ pub(super) fn loose_inner(address: u64, end: u64, unsized_ask: bool, any: bool, 
     if require_card && on_card.is_none() {
         return None;
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let host = host()?;
+    let (buffer, data) = if on_card.is_some() {
+        host.shared_buffer_local(len)?
+    } else {
+        host.shared_buffer(len)?
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     let (buffer, card) = match on_card {
         Some(on_card) => {
@@ -569,6 +593,8 @@ pub(super) fn loose_inner(address: u64, end: u64, unsized_ask: bool, any: bool, 
                 self_weak: std::sync::OnceLock::new(),
                 pending_rehash: Mutex::default(),
                 size: len,
+                vram_counted: true,
+                by_address_vram: false,
             };
             (on_card, Some(card))
         }
@@ -620,8 +646,8 @@ pub(super) static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2]
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
+    const MANY: usize = 512;
+    const LATELY: u64 = 2048;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {

@@ -1150,6 +1150,35 @@ mod batch_tests {   // Batch::texture_due lives here; `mod tests` is already tak
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
     }
+
+    #[test]
+    fn local_buffers_and_pooled_list_uploads_skip_mapped_barrier() {
+        let Some(host) = super::host() else { return };
+        let before = super::mapped_wait_stats()[0];
+        let (_s, _) = host.shared_buffer_local(64 << 10).unwrap();
+        let _u = host.uav_buffer_local(64 << 10).unwrap();
+        assert_eq!(
+            super::mapped_wait_stats()[0],
+            before,
+            "local buffers must not trigger synchronous mapped() Copy-queue fence stalls"
+        );
+        // Verify HostList::upload pools L0 buffers across resets without calling mapped().
+        let list = host.new_list().unwrap();
+        let (b1, _) = list.upload(host, 4096).unwrap();
+        let raw1 = windows::core::Interface::as_raw(&b1) as usize;
+        drop(b1);
+        list.close();
+        list.reset();
+        let (b2, _) = list.upload(host, 4096).unwrap();
+        let raw2 = windows::core::Interface::as_raw(&b2) as usize;
+        drop(b2);
+        list.close();
+        list.reset();
+        if super::card_steps::stage() > 1 {
+            assert_eq!(raw1, raw2, "HostList::upload should reuse pooled shared buffer across resets");
+        }
+        assert_eq!(super::mapped_wait_stats()[0], before);
+    }
 }
 
 

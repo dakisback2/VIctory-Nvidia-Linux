@@ -763,6 +763,8 @@ mod land_tests {
             self_weak: std::sync::OnceLock::new(),
             pending_rehash: Mutex::default(),
             size: len as u64,
+            vram_counted: false,
+            by_address_vram: false,
         });
         Some(shadow)
     }

@@ -394,7 +394,7 @@ impl HostList {
         }
         let prev = slot.as_ref().map_or(0, |(_, _, cap, _)| *cap);
         let alloc = prev.saturating_mul(2).max(cbv_size).max(64 << 10).next_multiple_of(1 << 16);
-        let buf = host.uav_buffer(alloc)?;
+        let buf = host.uav_buffer_local(alloc)?;
         name(&buf, || format!("placed constant copies {alloc:#x}"));
         // SAFETY: live D3D12 buffer.
         let gpu = unsafe { buf.GetGPUVirtualAddress() };
@@ -406,8 +406,11 @@ impl HostList {
         Some((buf, gpu, 0))
     }
 
-    /// For a copy of `[src, src + len)` into a texture: a buffer (readable by
-    /// copies) that holds what shaders wrote there, at this place of the list.
+    /// For a copy of `[src, src + len)` into a texture: a reusable buffer
+    /// (left in `COPY_SOURCE`) that holds what shaders wrote there, at this
+    /// place of the list. Call [`Self::release_place_source`] right after
+    /// recording the consuming `CopyTextureRegion` so the buffer returns to
+    /// `COMMON` for reuse on later copies in the same recording.
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
         if !on() {
@@ -415,7 +418,7 @@ impl HostList {
         }
         let host = host()?;
         let from = shaders_own(src, len)?;
-        let between = self.between(host, len as u64)?;
+        let between = self.between_reused(host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         let sync_all_buf = D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY;
@@ -428,8 +431,22 @@ impl HostList {
         Some(between)
     }
 
-    /// A reusable buffer on the card for same-buffer copies on this list,
-    /// grown by doubling as needed (older smaller buffers stay alive until reset).
+    /// Transitions the reusable [`Self::place_source`] intermediate buffer back
+    /// from `COPY_SOURCE` to `COMMON` once its `CopyTextureRegion` is recorded.
+    pub(crate) fn release_place_source(&self, buffer: &ID3D12Resource) {
+        // SAFETY: an open list; `buffer` was left in `COPY_SOURCE` by `place_source`.
+        unsafe {
+            self.list.ResourceBarrier(&[transition(
+                buffer,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+    }
+
+    /// A reusable buffer on the card for same-buffer and texture-source copies
+    /// on this list, grown by doubling as needed (older smaller buffers stay
+    /// alive until reset).
     fn between_reused(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let needed = len.max(64 << 10).next_multiple_of(1 << 16);
         let mut slot = self.place_between.lock().unwrap_or_else(|e| e.into_inner());
@@ -440,21 +457,13 @@ impl HostList {
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
         let alloc = prev.saturating_mul(2).max(needed).next_multiple_of(1 << 16);
-        let buffer = host.uav_buffer(alloc)?;
+        let buffer = host.uav_buffer_local(alloc)?;
         name(&buffer, || format!("bytes between copies {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }
-        Some(buffer)
-    }
-
-    /// A buffer on the card for this recording alone.
-    fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
-        name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
         Some(buffer)
     }
 }

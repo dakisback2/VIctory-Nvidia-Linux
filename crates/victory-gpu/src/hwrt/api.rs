@@ -329,6 +329,10 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
+///
+/// Uses a read-lock probe before taking any write lock so high-frequency
+/// physical-page unmaps unrelated to BLAS/IB ranges never contend with active
+/// DXR builds.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
@@ -336,22 +340,39 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let Some(mgr) = manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
-    let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
-    let before = map.len();
-    map.retain(|&va, _| !(lo <= va && va < hi));
-    let removed = before - map.len();
-    drop(map);
-    {
+
+    let has_as = {
+        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        !map.is_empty() && map.keys().any(|&va| lo <= va && va < hi)
+    };
+    if has_as {
+        let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
+        let before = map.len();
+        map.retain(|&va, _| !(lo <= va && va < hi));
+        let removed = before - map.len();
+        drop(map);
+        if removed > 0 {
+            mgr.as_map_version.fetch_add(1, Ordering::Release);
+            STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
+        }
+    }
+
+    let has_ib = {
+        let ibs = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
+        !ibs.is_empty() && ibs.keys().any(|&(ib_va, ..)| lo <= ib_va && ib_va < hi)
+    };
+    if has_ib {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
         ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
     }
-    {
+
+    let has_vib = {
+        let vibs = mgr.validated_ibs.read().unwrap_or_else(|e| e.into_inner());
+        !vibs.is_empty() && vibs.keys().any(|&(ib_va, ..)| lo <= ib_va && ib_va < hi)
+    };
+    if has_vib {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
         vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
-    }
-    if removed > 0 {
-        mgr.as_map_version.fetch_add(1, Ordering::Release);
-        STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
 }
 

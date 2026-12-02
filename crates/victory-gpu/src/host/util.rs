@@ -1136,17 +1136,80 @@ pub(super) fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
+            Vec::new()
+        } else {
+            spare.bytes = 0;
+            std::mem::take(&mut spare.kept)
+        }
+    };
+    if !freed.is_empty() {
+        let count = freed.len() as u64;
+        let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+        drop(freed);
+    }
+    trim_shared_uploads();
+}
+
+/// Power-of-two bucketed pool of reusable L0 shared upload buffers for
+/// `HostList::upload` when `card_steps::stage() > 1` (capped at 64 MiB).
+const SHARED_UPLOAD_MIN: u64 = 64 << 10;
+const SHARED_UPLOAD_MAX: u64 = 4 << 20;
+const SHARED_UPLOAD_POOL_MOST: u64 = 64 << 20;
+static SHARED_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+pub(super) fn shared_upload_bucket(size: u64) -> Option<u64> {
+    if size == 0 || size > SHARED_UPLOAD_MAX {
+        return None;
+    }
+    Some(size.max(SHARED_UPLOAD_MIN).next_power_of_two())
+}
+
+pub(super) fn take_shared_upload(host: &Host, size: u64) -> Option<(Chunk, u64, bool)> {
+    if let Some(bucket) = shared_upload_bucket(size) {
+        if let Some(chunk) = SHARED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).take(bucket) {
+            return Some((chunk, bucket, true));
+        }
+        let (buffer, data) = host.shared_buffer_local(bucket)?;
+        name(&buffer, || format!("list upload pool {bucket:#x}"));
+        return Some((Chunk { buffer, data: data as usize }, bucket, true));
+    }
+    let (buffer, data) = host.shared_buffer_local(size)?;
+    name(&buffer, || format!("list upload {size:#x}"));
+    Some((Chunk { buffer, data: data as usize }, size, false))
+}
+
+pub(super) fn give_shared_uploads(chunks: Vec<(Chunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let pressured = crate::residency::limited_host_ram();
+    let mut freed = Vec::new();
+    {
+        let mut pool = SHARED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, size) in chunks {
+            if pressured {
+                freed.push(chunk);
+            } else if let Some(back) = pool.give(chunk, size, SHARED_UPLOAD_POOL_MOST) {
+                freed.push(back);
+            }
+        }
+    }
+    drop(freed);
+}
+
+fn trim_shared_uploads() {
+    let freed = {
+        let mut pool = SHARED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.kept.is_empty() {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        pool.bytes = 0;
+        std::mem::take(&mut pool.kept)
     };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
 }
 
@@ -1699,6 +1762,8 @@ pub(super) struct Deferred {
     pub(super) uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     pub(super) plane_uploads: Vec<(Chunk, u64)>,
+    /// Pooled L0 shared upload buffers returned to [`SHARED_UPLOADS`] on reset.
+    pub(super) shared_uploads: Vec<(Chunk, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     pub(super) upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -1764,6 +1829,7 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
+        give_shared_uploads(std::mem::take(&mut self.shared_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }

@@ -1797,6 +1797,8 @@ impl Shadow {
                 self_weak: std::sync::OnceLock::new(),
                 pending_rehash: Mutex::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                vram_counted: false,
+                by_address_vram: false,
             });
         }
         let shadow = Arc::new(shadow);
