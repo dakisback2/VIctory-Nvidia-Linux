@@ -505,63 +505,101 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
+        let quick_on = host.quick_enabled();
+        let waits = host.copied_waits();
+        let direct_step_ok = (step as usize) >= 12 && (step as usize).is_multiple_of(4);
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(SYNC_PAGES).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             thread_local! {
                 static SYNC_PAGE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
             }
             let mut out = SyncPart::default();
-            let mut changed: Vec<u32> = Vec::new();
+            let mut changed: Vec<(u32, [u32; 3])> = Vec::new();
             SYNC_PAGE_BUF.with(|buf| {
                 let mut page_bytes = buf.borrow_mut();
                 for &(from, to) in parts.chunks(SYNC_PAGES).nth(n).unwrap_or_default() {
                     let len = to - from;
-                    if page_bytes.len() < len {
-                        page_bytes.resize(len, 0);
-                    }
-                    // The page's records are read through the kernel, into a
-                    // copy: a page the title unmaps meanwhile fails the read
-                    // where 2,048 reads in place would fault.
-                    let slice = &mut page_bytes[..len];
-                    if !crate::host::read_into(from as *const u8, slice) {
-                        continue;
-                    }
-                    out.pages += 1;
-                    out.views += u64::from(heap_guarded);
-                    out.bytes += len as u64;
                     let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                     // A record that straddles the range's ends is left
                     // to the range that holds its first byte.
                     let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                    let Some(records) = slice.get((start + first * step) as usize - from..) else {
+                    let first_addr = (start + first * step) as usize;
+                    let Some(rel) = first_addr.checked_sub(from).filter(|&r| r <= len) else {
                         continue;
                     };
-                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                    out.looked += count;
-                    // Only the records that are not the ones last seen
-                    // there (`host::Copied::changes`).
+                    let count = ((len - rel) as u64 / step).min(slots.end.saturating_sub(first));
                     changed.clear();
-                    // SAFETY: the parts are ranges of the heap apart from one
-                    // another, and only records that lie whole in one are its.
-                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                    for &index in &changed {
-                        let at = (u64::from(index) - first) as usize * step as usize;
-                        let word = |n: usize| {
-                            records
-                                .get(at + 4 * n..at + 4 * n + 4)
-                                .and_then(|b| b.try_into().ok())
-                                .map_or(0, u32::from_le_bytes)
-                        };
-                        let rec = [word(0), word(1), word(2)];
-                        // Skip slots already mirrored in place (e.g. by `Create*View`
-                        // or `CopyDescriptorsSimple` on the same dirty page).
-                        if rec[0] == VIEW_TAG {
-                            let key = u64::from(rec[2]) << 32 | u64::from(rec[1]);
-                            if host.quick_key(index) == key && view_alive(rec[1], rec[2]) {
-                                continue;
+                    // Fast zero-copy direct page scan for guarded physical-page
+                    // views (100% of GTA 6's placed descriptor heap pages):
+                    // pins mappings via non-blocking `title_memory_reading_now()`
+                    // and verifies mapping lock-free via `views::shown_bytes()`,
+                    // avoiding 14–21 MB/frame of `read_into` memcpy traffic.
+                    let direct = if heap_guarded
+                        && direct_step_ok
+                        && first_addr.is_multiple_of(4)
+                        && let Some(_mapped) = crate::watch::title_memory_reading_now()
+                        && crate::views::shown_bytes(from, len) == Some(len as u64)
+                    {
+                        if count > 0 {
+                            // SAFETY: `[from, from + len)` is an active physical-page
+                            // view pinned while `_mapped` is held, `first_addr` is
+                            // 4-byte aligned, `count * step <= len - rel`, and parts
+                            // cover disjoint slot ranges of `copied`.
+                            unsafe {
+                                copied.changes_headers_live(
+                                    first as u32,
+                                    first_addr as *const u8,
+                                    count as usize,
+                                    &mut changed,
+                                );
                             }
                         }
-                        if !samplers && rec[0] == VIEW_TAG {
+                        true
+                    } else {
+                        false
+                    };
+                    if !direct {
+                        if page_bytes.len() < len {
+                            page_bytes.resize(len, 0);
+                        }
+                        // Fallback: read the page's records through the kernel into a
+                        // copy so an unmapped page fails cleanly instead of faulting.
+                        let slice = &mut page_bytes[..len];
+                        if !crate::host::read_into(from as *const u8, slice) {
+                            continue;
+                        }
+                        if count > 0
+                            && let Some(records) = slice.get(rel..rel + (count * step) as usize)
+                        {
+                            // SAFETY: the parts are ranges of the heap apart from one
+                            // another, and only records that lie whole in one are its.
+                            unsafe { copied.changes_headers(first as u32, records, &mut changed) };
+                        }
+                    }
+                    out.pages += 1;
+                    out.views += u64::from(heap_guarded);
+                    out.bytes += len as u64;
+                    out.looked += count;
+                    for &(index, rec) in &changed {
+                        if rec[0] != VIEW_TAG {
+                            // No view, in a slot that shows none: nothing to make or
+                            // unmake (32,000 of 41,000 a frame on the water, run
+                            // b2-water).
+                            if host.shows_none(index) {
+                                out.nothing += 1;
+                                continue;
+                            }
+                            out.make.push((index, rec));
+                            out.kinds[if samplers { 3 } else { 0 }] += 1;
+                            continue;
+                        }
+                        // Skip slots already mirrored in place (e.g. by `Create*View`
+                        // or `CopyDescriptorsSimple` on the same dirty page).
+                        let key = u64::from(rec[2]) << 32 | u64::from(rec[1]);
+                        if quick_on && host.quick_key_raw(index) == key && view_alive(rec[1], rec[2]) {
+                            continue;
+                        }
+                        if !samplers {
                             // A draw's own table: the draw makes what it
                             // reads of it (`draw.rs` `tables`).
                             if host.copied_tabled(index, frame) {
@@ -575,7 +613,7 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
                             // During a bake sync, mirror `PLACED` immediately
                             // so newly copied bindless texture views enter the
                             // texture queue right away.
-                            if host.copied_waits() {
+                            if waits {
                                 match rec[2] >> KIND_SHIFT {
                                     CONSTANT => {
                                         out.wait.push(index);
@@ -592,18 +630,9 @@ fn sync_heaps_inner(flush_placed: bool) -> u64 {
                                 }
                             }
                         }
-                        // No view, in a slot that shows none: nothing to make or
-                        // unmake (32,000 of 41,000 a frame on the water, run
-                        // b2-water).
-                        if rec[0] != VIEW_TAG && host.shows_none(index) {
-                            out.nothing += 1;
-                            continue;
-                        }
                         out.make.push((index, rec));
                         out.kinds[if samplers {
                             3
-                        } else if rec[0] != VIEW_TAG {
-                            0
                         } else if rec[2] >> KIND_SHIFT == 0 {
                             1
                         } else {
@@ -691,13 +720,15 @@ struct SyncPart {
     kinds: [u64; 5],
 }
 
-/// Pages [`sync_heaps`] gives a thread at a time.
+/// Pages [`sync_heaps`] gives a thread at a time (higher threshold avoids
+/// waking worker threads via futex on small 1–4 page zero-copy scans).
 #[cfg(windows)]
-const SYNC_PAGES: usize = 2;
+const SYNC_PAGES: usize = 4;
 
-/// Records [`sync_heaps`] gives a thread at a time.
+/// Records [`sync_heaps`] gives a thread at a time (improves per-thread
+/// `SyncSrvCache` locality and halves `retire_resources` lock acquisitions).
 #[cfg(windows)]
-const SYNC_AT_A_TIME: usize = 32;
+const SYNC_AT_A_TIME: usize = 64;
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was

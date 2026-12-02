@@ -65,10 +65,10 @@ fn beside_on() -> bool {
 }
 
 /// Whether pieces an earlier fetch holds as they are now are left out
-/// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
+/// ([`Had`]; `VICTORY_LAND_SKIP=0` to disable; counted either way).
 pub(crate) fn skip_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line; microseconds first.
@@ -270,6 +270,9 @@ impl Pool {
             let work = state.work.expect("checked above");
             let count = state.count;
             seen = state.generation;
+            if self.next.load(Ordering::Relaxed) >= count {
+                continue;
+            }
             state.running += 1;
             drop(state);
             let mut panicked = false;
@@ -381,7 +384,7 @@ pub(crate) fn each_wide(count: usize, f: &(dyn Fn(usize) + Sync)) {
 pub(crate) fn each_wide_sub(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).clamp(4, 12));
+        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(4, 16));
         Pool::new("victory-wide-sub", default)
     })
     .each(count, f);
@@ -474,8 +477,10 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
 /// whole, behind the flight that flags it, has nothing more of that flight.
 /// (Bytes left out of that merge, the title's that went up behind the
 /// fetch, went up behind that flight too, and stand over what it wrote.)
+type HadMap = std::collections::HashMap<(u64, usize), (usize, usize), std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
 #[derive(Default)]
-pub(crate) struct Had(Vec<(u64, std::collections::HashMap<(u64, usize), (usize, usize)>)>);
+pub(crate) struct Had(Vec<(u64, HadMap)>);
 
 impl Had {
     /// Whether no earlier fetches are tracked.
@@ -492,7 +497,7 @@ impl Had {
     /// A fetch that ran behind every flight up to `fence` brought (copy,
     /// title address, bytes) `pieces`. They are merged before the next ask.
     pub(crate) fn fetched(&mut self, fence: u64, pieces: impl Iterator<Item = Piece>) {
-        let mut all = std::collections::HashMap::new();
+        let mut all = HadMap::with_capacity_and_hasher(pieces.size_hint().0, Default::default());
         for (copy, at, len) in pieces {
             // (Two parts of a block that do not touch: the longer one.)
             let had = all.entry((copy, at / BLOCK)).or_insert((at, at + len));
@@ -509,6 +514,23 @@ impl Had {
         self.0.iter().any(|(behind, all)| {
             *behind >= fence && all.get(&(copy, at / BLOCK)).is_some_and(|had| had.0 <= at && at + len <= had.1)
         })
+    }
+
+    /// Drops any tracked pieces overlapping sorted disjoint `ranges` written to
+    /// title memory after the fetch (`hand_back`, deferred readbacks, or
+    /// `Late::Write`), ensuring later flights re-fetch and re-merge those bytes.
+    pub(crate) fn invalidate_ranges(&mut self, ranges: &[(usize, usize)]) {
+        if self.0.is_empty() || ranges.is_empty() {
+            return;
+        }
+        let overlaps = |lo: usize, hi: usize| {
+            let at = ranges.partition_point(|r| r.1 <= lo);
+            ranges.get(at).is_some_and(|r| r.0 < hi)
+        };
+        for (_, all) in &mut self.0 {
+            all.retain(|_, &mut (lo, hi)| !overlaps(lo, hi));
+        }
+        self.0.retain(|(_, all)| !all.is_empty());
     }
 }
 
@@ -847,7 +869,7 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
-    let since = crate::watch::changes();
+    let since = if beside.is_none() { crate::watch::changes() } else { 0 };
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {

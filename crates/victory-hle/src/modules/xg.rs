@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
 
@@ -482,6 +482,14 @@ fn result(r: Result<(), Error>) -> HRESULT {
     }
 }
 
+fn copy_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        (cpus / 4).clamp(1, 8)
+    })
+}
+
 /// `(tiled base, plane, subresource, linear, row pitch, depth pitch)`.
 extern "system" fn copy_into(
     this: This,
@@ -507,9 +515,15 @@ extern "system" fn copy_into(
             std::slice::from_raw_parts(linear, a.linear),
         )
     };
-    let r = a
-        .layout
-        .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+    let r = a.layout.tile_parallel(
+        tiled,
+        a.mip,
+        a.slice,
+        linear,
+        row as usize,
+        depth as usize,
+        copy_threads(),
+    );
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
     }
@@ -544,9 +558,15 @@ extern "system" fn copy_from(
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
-    let r = a
-        .layout
-        .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+    let r = a.layout.detile_parallel(
+        tiled,
+        a.mip,
+        a.slice,
+        linear,
+        row as usize,
+        depth as usize,
+        copy_threads(),
+    );
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy out of a texture failed");
     }
@@ -928,5 +948,37 @@ mod tests {
         assert_eq!(release(b), 0);
         assert_eq!(release(plain), 0);
         assert_eq!(release(depth), 0);
+    }
+
+    #[test]
+    fn parallel_copy_into_and_from_round_trip_large_bc7_texture() {
+        // 4096x4096 BC7 (16 MiB mip 0 > 12 MiB parallel threshold) exercises
+        // multi-band `tile_parallel` / `detile_parallel` workers.
+        let c = create(&desc(4096, 4096, 1, 98, 0x10a));
+        // SAFETY: plain data filled by `layout`.
+        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
+        assert_eq!(get(c, &mut *l), S_OK);
+        let m = &l.plane[0].mips[0];
+        let row = m.elements[0] * 16;
+        let linear: Vec<u8> = (0..(row * m.elements[1]) as usize)
+            .map(|i| ((i * 31) ^ (i >> 9)) as u8)
+            .collect();
+        let mut tiled = vec![0u8; l.size as usize];
+        let mut back = vec![0u8; linear.len()];
+        type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        type From =
+            extern "system" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
+        let (into, from): (Into, From) = (slot(c, 8), slot(c, 9));
+        assert_eq!(
+            into(c, tiled.as_mut_ptr(), 0, 0, linear.as_ptr(), row, 0),
+            S_OK
+        );
+        assert_eq!(
+            from(c, back.as_mut_ptr(), 0, 0, 0, tiled.as_ptr(), row, 0),
+            S_OK
+        );
+        assert_eq!(back, linear);
+        assert_eq!(release(c), 0);
     }
 }

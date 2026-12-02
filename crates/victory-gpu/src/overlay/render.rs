@@ -603,6 +603,72 @@ const KEY_SCALE_UP: u8 = 1 << 3;
 const KEY_SCALE_DOWN: u8 = 1 << 4;
 const KEY_SCALE_RESET: u8 = 1 << 5;
 
+/// Draws/frame threshold signaling in-world 3D gameplay for auto-triggered overlay dumps.
+const DUMP_WORLD_DRAWS: f64 = 1_000.0;
+/// Seconds to wait after entering in-world gameplay before auto-dumping so initial
+/// world-load hitches have cleared from the 1 s rolling window.
+const DUMP_WORLD_SETTLE: Duration = Duration::from_secs(5);
+/// Fallback delay (seconds) for auto-dumping when an app never reaches `DUMP_WORLD_DRAWS`.
+const DUMP_AUTO_FALLBACK: Duration = Duration::from_secs(60);
+
+/// Opt-in single-frame PNG/PPM dump of the rendered overlay canvas
+/// (`VICTORY_OVERLAY_DUMP=<path>`, optional `VICTORY_OVERLAY_DUMP_AT=<secs>`).
+/// Zero runtime overhead when `OverlayController::dump` is `None`.
+struct OverlayDump {
+    path: std::path::PathBuf,
+    at_secs: Option<u64>,
+    world_seen_at: Option<Instant>,
+}
+
+impl OverlayDump {
+    fn from_env() -> Option<Self> {
+        let path = std::env::var_os("VICTORY_OVERLAY_DUMP").filter(|p| !p.is_empty())?;
+        let at_secs = std::env::var("VICTORY_OVERLAY_DUMP_AT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        Some(Self {
+            path: std::path::PathBuf::from(path),
+            at_secs,
+            world_seen_at: None,
+        })
+    }
+
+    fn should_dump(&mut self, now: Instant, started_at: Instant, snap: &OverlaySnapshot) -> bool {
+        let elapsed = now.duration_since(started_at);
+        if let Some(at_s) = self.at_secs {
+            if at_s == 0 {
+                return snap.fps > 0.0 || elapsed >= Duration::from_secs(2);
+            }
+            return elapsed >= Duration::from_secs(at_s);
+        }
+        if snap.draws_per_frame >= DUMP_WORLD_DRAWS {
+            self.world_seen_at.get_or_insert(now);
+        }
+        self.world_seen_at
+            .is_some_and(|w| now.duration_since(w) >= DUMP_WORLD_SETTLE)
+            || elapsed >= DUMP_AUTO_FALLBACK
+    }
+}
+
+/// Atomically writes `bytes` to `path` via a sibling `.tmp` file + rename
+/// (with direct-write fallback).
+fn write_dump_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    std::fs::write(&tmp, bytes)?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
 /// Stateful controller owning rolling metrics, CPU canvas, hotkeys, and
 /// lazily-created `OverlayGpu` pipeline.
 pub(crate) struct OverlayController {
@@ -634,6 +700,7 @@ pub(crate) struct OverlayController {
     dirty_text: bool,
     dirty_graph: bool,
     force_render: bool,
+    dump: Option<OverlayDump>,
     cost_ns: u64,
     cost_frames: u32,
     hud_cost_us: f64,
@@ -679,6 +746,11 @@ impl OverlayController {
             dirty_text: true,
             dirty_graph: true,
             force_render: true,
+            dump: if cfg.enabled() {
+                OverlayDump::from_env()
+            } else {
+                None
+            },
             cost_ns: 0,
             cost_frames: 0,
             hud_cost_us: 0.0,
@@ -857,6 +929,9 @@ impl OverlayController {
             self.full_gen = self.full_gen.wrapping_add(1).max(1);
             self.generation = self.generation.wrapping_add(1).max(1);
             self.dirty_band = None;
+            if self.dump.is_some() {
+                self.maybe_dump_canvas(now);
+            }
         } else if should_render_graph {
             // Fast dirty-rect graph-only update: avoid clearing/redrawing static text
             // and upload only the sparkline rows to slots already on `full_gen`.
@@ -1104,6 +1179,41 @@ impl OverlayController {
             sweep_max_ms: sweep_max_us as f64 / 1e3,
         };
         (mem, os.sys)
+    }
+
+    fn maybe_dump_canvas(&mut self, now: Instant) {
+        let should = self
+            .dump
+            .as_mut()
+            .is_some_and(|d| d.should_dump(now, self.started_at, &self.snapshot));
+        if !should {
+            return;
+        }
+        let Some(dump) = self.dump.take() else {
+            return;
+        };
+        let bytes = self.canvas.encode_for_path(&dump.path);
+        if bytes.is_empty() {
+            return;
+        }
+        let (w, h) = self.canvas.active_size();
+        match write_dump_file(&dump.path, &bytes) {
+            Ok(()) => tracing::info!(
+                path = %dump.path.display(),
+                width = w,
+                height = h,
+                bytes = bytes.len(),
+                fps = format_args!("{:.1}", self.snapshot.fps),
+                avg_ms = format_args!("{:.2}", self.snapshot.avg_ms),
+                cur_ms = format_args!("{:.2}", self.snapshot.cur_ms),
+                "dumped performance overlay canvas"
+            ),
+            Err(e) => tracing::warn!(
+                path = %dump.path.display(),
+                error = %e,
+                "could not write performance overlay canvas dump"
+            ),
+        }
     }
 
     /// Unused helper kept strictly for HWND-aware future extensions without warnings.
@@ -1482,5 +1592,65 @@ mod tests {
             "D3D12 overlay GPU test passed: adapter={:?}, outside={outside:?}, inside={inside:?}, bright_pixels={bright_pixels}, red_graph_pixels={red_graph_pixels}",
             snap.gpu_name
         );
+    }
+
+    #[test]
+    fn overlay_dump_triggers_and_writes_atomically() {
+        let start = Instant::now();
+        let mut snap = OverlaySnapshot::default();
+
+        // Explicit `at_secs = Some(0)` waits for first real FPS sample.
+        let mut d0 = OverlayDump {
+            path: std::path::PathBuf::from("a.png"),
+            at_secs: Some(0),
+            world_seen_at: None,
+        };
+        assert!(!d0.should_dump(start, start, &snap));
+        snap.fps = 60.0;
+        assert!(d0.should_dump(start, start, &snap));
+
+        // Explicit `at_secs = Some(10)` triggers once elapsed >= 10 s.
+        let mut d10 = OverlayDump {
+            path: std::path::PathBuf::from("b.png"),
+            at_secs: Some(10),
+            world_seen_at: None,
+        };
+        assert!(!d10.should_dump(start + Duration::from_secs(9), start, &snap));
+        assert!(d10.should_dump(start + Duration::from_secs(10), start, &snap));
+
+        // Auto mode waits 5 s after first in-world frame (`draws_per_frame >= 1000`),
+        // or falls back at 60 s.
+        let mut auto = OverlayDump {
+            path: std::path::PathBuf::from("c.png"),
+            at_secs: None,
+            world_seen_at: None,
+        };
+        snap.draws_per_frame = 20.0;
+        assert!(!auto.should_dump(start + Duration::from_secs(30), start, &snap));
+        snap.draws_per_frame = 2_500.0;
+        let t_world = start + Duration::from_secs(35);
+        assert!(!auto.should_dump(t_world, start, &snap));
+        assert!(!auto.should_dump(t_world + Duration::from_secs(4), start, &snap));
+        assert!(auto.should_dump(t_world + Duration::from_secs(5), start, &snap));
+
+        let mut auto_fb = OverlayDump {
+            path: std::path::PathBuf::from("d.png"),
+            at_secs: None,
+            world_seen_at: None,
+        };
+        snap.draws_per_frame = 5.0;
+        assert!(auto_fb.should_dump(start + Duration::from_secs(60), start, &snap));
+
+        // Atomic write & overwrite round-trip into a temp directory.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("nested").join("overlay.png");
+        let mut canvas = Canvas::new();
+        canvas.render(&snap, OverlayMode::Fps);
+        let bytes = canvas.encode_for_path(&out);
+        write_dump_file(&out, &bytes).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), bytes);
+        // Overwriting an existing dump file succeeds cleanly too.
+        write_dump_file(&out, &bytes).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), bytes);
     }
 }

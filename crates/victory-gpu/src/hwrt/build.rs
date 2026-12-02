@@ -459,10 +459,169 @@ impl HwRtManager {
             return;
         };
         let started = std::time::Instant::now();
+
+        enum DecodeJob {
+            Quant24 {
+                build_i: usize,
+                geom_i: usize,
+                vb_va: u64,
+                vcount: u32,
+                stride: u64,
+            },
+            MeshletIb {
+                build_i: usize,
+                geom_i: usize,
+                ib_va: u64,
+                icount: u32,
+                vertex_count: u32,
+                flip_winding: bool,
+            },
+            StdIbMax {
+                build_i: usize,
+                geom_i: usize,
+                ib_va: u64,
+                icount: u32,
+                is_u16: bool,
+            },
+        }
+        impl DecodeJob {
+            #[inline]
+            fn key(&self) -> (usize, usize, u8) {
+                match *self {
+                    Self::Quant24 { build_i, geom_i, .. } => (build_i, geom_i, 0),
+                    Self::MeshletIb { build_i, geom_i, .. } | Self::StdIbMax { build_i, geom_i, .. } => {
+                        (build_i, geom_i, 1)
+                    }
+                }
+            }
+        }
+        enum DecodeOut {
+            Quant24(Vec<u8>, [f32; 3], [f32; 3], u32, [f32; 3]),
+            MeshletIb(Vec<u8>, u32),
+            StdIbMax(Option<u32>),
+            Failed,
+        }
+
+        // Parallelize pure CPU geometry decoding/validation across worker threads
+        // for multi-BLAS world-load bursts and large multi-geometry BLASes.
+        let mut jobs: Vec<DecodeJob> = Vec::new();
+        let mut outputs: Vec<Mutex<Option<DecodeOut>>> = Vec::new();
+        if builds.len() >= 4 || builds.iter().any(|b| b.geometries.len() >= 4) {
+            for (build_i, b) in builds.iter().enumerate() {
+                if b.dest_va == 0 || b.is_tlas {
+                    continue;
+                }
+                let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
+                let flags = pc_build_flags(b.flags, want_compaction);
+                let was_update_req = (flags.0 as u32
+                    & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32)
+                    != 0;
+                let dynamic_blas = !b.is_rehydrate
+                    && ((flags.0
+                        & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0)
+                        != 0
+                        || was_update_req);
+                for (geom_i, g) in b.geometries.iter().enumerate() {
+                    if let OwnedGeometry::Triangles {
+                        index_format,
+                        vertex_format,
+                        index_count,
+                        vertex_count,
+                        index_buffer,
+                        vertex_buffer,
+                        vertex_stride,
+                        ..
+                    } = *g
+                    {
+                        if vertex_buffer == 0 || vertex_count == 0 {
+                            continue;
+                        }
+                        let flip_winding = (vertex_stride & 0x8000) != 0;
+                        let actual_stride = vertex_stride & 0x7FFF;
+                        if vertex_format == ROCKSTAR_QUANT24_VFMT {
+                            jobs.push(DecodeJob::Quant24 {
+                                build_i,
+                                geom_i,
+                                vb_va: vertex_buffer,
+                                vcount: vertex_count,
+                                stride: actual_stride,
+                            });
+                        }
+                        if index_format == ROCKSTAR_MESHLET_IFMT {
+                            if !dynamic_blas && index_buffer != 0 && index_count >= 3 {
+                                jobs.push(DecodeJob::MeshletIb {
+                                    build_i,
+                                    geom_i,
+                                    ib_va: index_buffer,
+                                    icount: index_count,
+                                    vertex_count,
+                                    flip_winding,
+                                });
+                            }
+                        } else if !was_update_req && index_buffer != 0 && index_count >= 3 {
+                            let ifmt = pc_index_format(index_format);
+                            if matches!(ifmt, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
+                                jobs.push(DecodeJob::StdIbMax {
+                                    build_i,
+                                    geom_i,
+                                    ib_va: index_buffer,
+                                    icount: (index_count / 3) * 3,
+                                    is_u16: ifmt == DXGI_FORMAT_R16_UINT,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if jobs.len() >= 4 {
+                outputs = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
+                crate::land::each_under(jobs.len(), &|j| {
+                    let res = match jobs[j] {
+                        DecodeJob::Quant24 { vb_va, vcount, stride, .. } => {
+                            let mut buf = Vec::new();
+                            match decode_rockstar_quant24_vb(vb_va, vcount, stride, &mut buf) {
+                                Some((_, bias, scale, swizzle, first_pos)) => {
+                                    DecodeOut::Quant24(buf, bias, scale, swizzle, first_pos)
+                                }
+                                None => DecodeOut::Failed,
+                            }
+                        }
+                        DecodeJob::MeshletIb { ib_va, icount, vertex_count, flip_winding, .. } => {
+                            let mut buf = Vec::new();
+                            match decode_rockstar_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut buf) {
+                                Some((_, decoded_icount)) => DecodeOut::MeshletIb(buf, decoded_icount),
+                                None => DecodeOut::Failed,
+                            }
+                        }
+                        DecodeJob::StdIbMax { ib_va, icount, is_u16, .. } => {
+                            DecodeOut::StdIbMax(scan_std_ib_max(ib_va, icount, is_u16))
+                        }
+                    };
+                    *outputs[j].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                });
+            } else {
+                jobs.clear();
+            }
+        }
+        let mut next_job = 0usize;
+        let mut take_predecoded = |build_i: usize, geom_i: usize, slot: u8| -> Option<DecodeOut> {
+            let want = (build_i, geom_i, slot);
+            while next_job < jobs.len() && jobs[next_job].key() < want {
+                next_job += 1;
+            }
+            if next_job < jobs.len() && jobs[next_job].key() == want {
+                let out = outputs[next_job].lock().unwrap_or_else(|e| e.into_inner()).take();
+                next_job += 1;
+                out
+            } else {
+                None
+            }
+        };
+
         let mut stage: Vec<u8> = Vec::new();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
 
-        for b in builds {
+        for (build_i, b) in builds.iter().enumerate() {
             if b.dest_va == 0 || b.is_tlas {
                 continue;
             }
@@ -488,7 +647,7 @@ impl HwRtManager {
                 Vec::with_capacity(b.geometries.len());
             let mut patches: Vec<(usize, u8)> = Vec::new();
 
-            for g in &b.geometries {
+            for (geom_i, g) in b.geometries.iter().enumerate() {
                 match *g {
                     OwnedGeometry::Triangles {
                         flags: gflags,
@@ -511,13 +670,21 @@ impl HwRtManager {
 
                         let (vfmt, host_vb, vstride, vb_staged) =
                             if vertex_format == ROCKSTAR_QUANT24_VFMT {
-                                let Some((vb_off, bias, scale, swizzle, first_pos)) =
-                                    decode_rockstar_quant24_vb(
+                                let decoded = match take_predecoded(build_i, geom_i, 0) {
+                                    Some(DecodeOut::Quant24(bytes, bias, scale, swizzle, first_pos)) => {
+                                        let vb_off = align_stage(&mut stage);
+                                        stage.extend_from_slice(&bytes);
+                                        Some((vb_off, bias, scale, swizzle, first_pos))
+                                    }
+                                    Some(DecodeOut::Failed) => None,
+                                    _ => decode_rockstar_quant24_vb(
                                         vertex_buffer,
                                         vertex_count,
                                         actual_stride,
                                         &mut stage,
-                                    )
+                                    ),
+                                };
+                                let Some((vb_off, bias, scale, swizzle, first_pos)) = decoded
                                 else {
                                     static BAD_Q24: AtomicU64 = AtomicU64::new(0);
                                     if BAD_Q24.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -619,13 +786,22 @@ impl HwRtManager {
                                 } else {
                                     // Static rehydrated BLASes are built once: pack into the
                                     // shared batch upload chunk without allocating per-mesh buffers.
-                                    let Some((ib_off, decoded_icount)) = decode_rockstar_meshlet_ib(
-                                        index_buffer,
-                                        index_count,
-                                        vertex_count,
-                                        flip_winding,
-                                        &mut stage,
-                                    ) else {
+                                    let decoded = match take_predecoded(build_i, geom_i, 1) {
+                                        Some(DecodeOut::MeshletIb(bytes, decoded_icount)) => {
+                                            let ib_off = align_stage(&mut stage);
+                                            stage.extend_from_slice(&bytes);
+                                            Some((ib_off, decoded_icount))
+                                        }
+                                        Some(DecodeOut::Failed) => None,
+                                        _ => decode_rockstar_meshlet_ib(
+                                            index_buffer,
+                                            index_count,
+                                            vertex_count,
+                                            flip_winding,
+                                            &mut stage,
+                                        ),
+                                    };
+                                    let Some((ib_off, decoded_icount)) = decoded else {
                                         static BAD_MIB: AtomicU64 = AtomicU64::new(0);
                                         if BAD_MIB.fetch_add(1, Ordering::Relaxed) < 16 {
                                             tracing::warn!(
@@ -688,41 +864,24 @@ impl HwRtManager {
                                     };
                                     let scanned_max = if let Some(m) = cached_max {
                                         Some(m)
-                                    } else if title_readable(index_buffer, ibytes) {
-                                        let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
-                                            // SAFETY: `title_readable` verified `ibytes`.
-                                            unsafe {
-                                                std::slice::from_raw_parts(
-                                                    index_buffer as *const u16,
-                                                    icount as usize,
-                                                )
-                                            }
-                                            .iter()
-                                            .copied()
-                                            .max()
-                                            .map_or(0, u32::from)
-                                        } else {
-                                            // SAFETY: `title_readable` verified `ibytes`.
-                                            unsafe {
-                                                std::slice::from_raw_parts(
-                                                    index_buffer as *const u32,
-                                                    icount as usize,
-                                                )
-                                            }
-                                            .iter()
-                                            .copied()
-                                            .max()
-                                            .unwrap_or(0)
+                                    } else {
+                                        let m_opt = match take_predecoded(build_i, geom_i, 1) {
+                                            Some(DecodeOut::StdIbMax(m)) => m,
+                                            _ => scan_std_ib_max(
+                                                index_buffer,
+                                                icount,
+                                                ifmt == DXGI_FORMAT_R16_UINT,
+                                            ),
                                         };
-                                        if dynamic_blas {
+                                        if let Some(m) = m_opt
+                                            && dynamic_blas
+                                        {
                                             self.validated_ibs
                                                 .write()
                                                 .unwrap_or_else(|e| e.into_inner())
                                                 .insert(ib_key, m);
                                         }
-                                        Some(m)
-                                    } else {
-                                        None
+                                        m_opt
                                     };
                                     if let Some(max_idx) = scanned_max
                                         && max_idx >= vertex_count
@@ -966,7 +1125,7 @@ impl HwRtManager {
                 // Rebuilt in cached CPU RAM only when `as_map_version` changes and
                 // sequentially copied into the upload chunk (zero WC memory reads).
                 let approx_blas = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
-                let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
+                let cap = self.tlas_table_cap(approx_blas);
                 let table_bytes = u64::from(cap) * 16;
 
                 let (stats_buf, sample_plan) = {

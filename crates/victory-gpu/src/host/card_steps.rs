@@ -1706,6 +1706,15 @@ impl Taken {
         }
     }
 
+    /// Raw `ID3D12Resource` pointers of carded shadows whose buffer `own.list`
+    /// populates via GPU cross-copy refresh.
+    pub(super) fn refreshed_buffer_ptrs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.refreshed
+            .iter()
+            .filter(|(s, ..)| s.carded())
+            .map(|(s, ..)| s.buffer.as_raw() as usize)
+    }
+
     fn copied(&self) -> impl Iterator<Item = Writer> {
         self.copied.iter().map(|(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),
@@ -2146,6 +2155,7 @@ impl Host {
             });
         }
         let mut taken_pairs: Vec<(u32, u32)> = Vec::with_capacity(chosen_count);
+        let mut max_level = 0u32;
         match chosen_steps {
             ChosenSteps::FillsOnly(fills) => {
                 for (src, len, list_idx, step_idx, fto) in fills {
@@ -2212,6 +2222,7 @@ impl Host {
                 // Cursor into sorted sparse `fill_tos` (entries are in strictly ascending `does` index order).
                 let mut fill_cursor = 0usize;
                 for &(i, level) in &chosen {
+                    max_level = max_level.max(level);
                     taken_pairs.push(steps[i]);
                     let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                         continue;
@@ -2316,27 +2327,67 @@ impl Host {
             }
         }
         #[cfg(feature = "diagnostics")]
-        {
-            PHASE_US[1].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
-            phase_t = std::time::Instant::now();
-        }
+        PHASE_US[1].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
-        // First every refresh, then the writes: the bytes compared with are
-        // the title's. Track source spans in a flat vec indexed by `shadow_pool`
-        // (1–3 entries) instead of hashing every op through a `ByCopy` table.
+        // SAFETY: a live buffer; its GPU VA is immutable.
+        let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+        // Fuse span tracking, copy collection, level-0 read/write extraction,
+        // and descriptor-slot bucketing into a single cache-hot pass over `ops`
+        // (11,000+ entries/frame on the 99.9% `max_level == 0` fast path).
+        let parts = if ops.len() < 32 { 1 } else { (ops.len() / 32).min(16) };
+        let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+            (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
         let mut pool_spans: Vec<(usize, usize)> = vec![(usize::MAX, 0); shadow_pool.len()];
         let mut extra_spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
+        let mut copied: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
+        let mut level0_reads: Vec<(&ID3D12Resource, u64, u64, u64)> =
+            Vec::with_capacity(if max_level == 0 { places.len() } else { 0 });
+        let mut level0_writes: Vec<(&ID3D12Resource, u64, u64, u64)> = Vec::new();
+        let mut slot_ops = 0usize;
+        let mut copies = 0usize;
+        let mut total_bytes = 0u64;
         for op in &ops {
             let ps = &mut pool_spans[op.from.0];
             ps.0 = ps.0.min(op.from.1);
             ps.1 = ps.1.max(op.from.1 + op.len);
-            if let To::Copy(to, dst) = &op.to {
-                let span = extra_spans.entry(Arc::as_ptr(to) as usize).or_insert_with(|| (to.clone(), *dst, *dst + op.len));
-                (span.1, span.2) = (span.1.min(*dst), span.2.max(*dst + op.len));
+            let len_u64 = op.len as u64;
+            total_bytes += len_u64;
+            if max_level == 0 && op.first_read {
+                let src_shadow = &shadow_pool[op.from.0];
+                level0_reads.push((&src_shadow.buffer, src_shadow.offset(op.from.1 as u64), op.at, len_u64));
+            }
+            match &op.to {
+                To::Slot(heap, index) => {
+                    let bucket = *index as usize / 64 % parts;
+                    buckets[bucket].push((*heap, *index, gpu + op.at, op.len as u32));
+                    slot_ops += 1;
+                }
+                To::Copy(to, dst) => {
+                    let span = extra_spans.entry(Arc::as_ptr(to) as usize).or_insert_with(|| (to.clone(), *dst, *dst + op.len));
+                    (span.1, span.2) = (span.1.min(*dst), span.2.max(*dst + op.len));
+                    copied.push((to.clone(), *dst, *dst + op.len));
+                    copies += 1;
+                    if max_level == 0 {
+                        level0_writes.push((&to.buffer, to.offset(*dst as u64), op.at, len_u64));
+                    }
+                }
+                To::Refresh(to, dst) => {
+                    copies += 1;
+                    if max_level == 0 {
+                        level0_writes.push((&to.buffer, to.offset(*dst as u64), op.at, len_u64));
+                    }
+                }
+                To::Buffer(buffer) => {
+                    if max_level == 0 {
+                        level0_writes.push((buffer, 0, op.at, len_u64));
+                    }
+                }
             }
         }
+        // First every refresh, then the writes: the bytes compared with are
+        // the title's.
         for (shadow, (from, to)) in shadow_pool.iter().zip(pool_spans) {
             if from < to {
                 if let Some((_, efrom, eto)) = extra_spans.remove(&(Arc::as_ptr(shadow) as usize)) {
@@ -2351,73 +2402,73 @@ impl Host {
         for (shadow, from, to) in extra_spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
-        let mut copied = Vec::new();
-        for op in &ops {
-            if let To::Copy(to, dst) = &op.to {
-                to.gpu_writes(&own.list, *dst as u64, op.len as u64);
-                copied.push((to.clone(), *dst, *dst + op.len));
-            }
+        for (to, dst, dst_end) in &copied {
+            to.gpu_writes(&own.list, *dst as u64, (*dst_end - *dst) as u64);
         }
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
-        let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        for level in 0..=levels {
-            let mut reads = Vec::with_capacity(if levels == 0 { places.len() } else { 0 });
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
-                let len = op.len as u64;
-                if op.first_read {
-                    let src_shadow = &shadow_pool[op.from.0];
-                    reads.push((&src_shadow.buffer, src_shadow.offset(op.from.1 as u64), op.at, len));
-                }
-                match &op.to {
-                    To::Copy(to, dst) | To::Refresh(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
-                    To::Slot(..) => {}
+        let record_and_close = || {
+            #[cfg(feature = "diagnostics")]
+            let rec_t = std::time::Instant::now();
+            if max_level == 0 {
+                record(self, true, &own.list, &own.between, &level0_reads, &level0_writes);
+            } else {
+                for level in 0..=max_level {
+                    let mut reads = Vec::new();
+                    let mut writes = Vec::new();
+                    for op in ops.iter().filter(|op| op.level == level) {
+                        let len = op.len as u64;
+                        if op.first_read {
+                            let src_shadow = &shadow_pool[op.from.0];
+                            reads.push((&src_shadow.buffer, src_shadow.offset(op.from.1 as u64), op.at, len));
+                        }
+                        match &op.to {
+                            To::Copy(to, dst) | To::Refresh(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                            To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                            To::Slot(..) => {}
+                        }
+                    }
+                    record(self, level == 0, &own.list, &own.between, &reads, &writes);
                 }
             }
-            record(self, level == 0, &own.list, &own.between, &reads, &writes);
-        }
-        own.list.close();
-        // SAFETY: a live buffer.
-        let gpu = unsafe { own.between.GetGPUVirtualAddress() };
-        #[cfg(feature = "diagnostics")]
-        {
-            PHASE_US[2].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
-            phase_t = std::time::Instant::now();
-        }
-        // (11,000+ slots a frame in a street, two descriptors each: on
-        // several threads, a slot always on the same one, in the steps'
-        // order, pre-bucketed so each worker locks `SHADER_HEAPS` and `RETIRED` once.)
-        let parts = if ops.len() < 32 { 1 } else { (ops.len() / 32).min(16) };
-        let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
-            (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
-        let mut slot_ops = 0usize;
-        let mut copies = 0usize;
-        let mut total_bytes = 0u64;
-        for op in &ops {
-            total_bytes += op.len as u64;
-            match &op.to {
-                To::Slot(heap, index) => {
-                    let bucket = *index as usize / 64 % parts;
-                    buckets[bucket].push((*heap, *index, gpu + op.at, op.len as u32));
-                    slot_ops += 1;
-                }
-                To::Copy(..) | To::Refresh(..) => {
-                    copies += 1;
-                }
-                To::Buffer(..) => {}
-            }
-        }
+            own.list.close();
+            #[cfg(feature = "diagnostics")]
+            PHASE_US[2].fetch_add(rec_t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        };
         if slot_ops > 0 {
-            crate::land::each_under(parts, &|part| {
-                if !buckets[part].is_empty() {
-                    crate::descriptor::constant_slots(&buckets[part], &own.between, gpu);
+            // Overlap recording + closing `own.list` (task 0, started immediately
+            // on this thread) with the parallel descriptor `constant_slots`
+            // buckets (tasks 1..=parts) on `victory-under`: `own.list` is only
+            // touched by task 0 and `own.between` is an immutable COM resource.
+            struct SyncTask<F>(F);
+            // SAFETY: `task == 0` runs at most once inside `each_under` (which
+            // joins before returning), exclusively accessing `own.list` and the
+            // read-only slices while tasks `1..=parts` only touch `buckets` and
+            // immutable `&own.between`.
+            unsafe impl<F> Sync for SyncTask<F> {}
+            impl<F: Fn()> SyncTask<F> {
+                fn run(&self) {
+                    (self.0)();
+                }
+            }
+            let rec_task = SyncTask(record_and_close);
+            #[cfg(feature = "diagnostics")]
+            let slots_t = std::time::Instant::now();
+            crate::land::each_under(parts + 1, &|task| {
+                if task == 0 {
+                    rec_task.run();
+                } else {
+                    let part = task - 1;
+                    if !buckets[part].is_empty() {
+                        crate::descriptor::constant_slots(&buckets[part], &own.between, gpu);
+                    }
                 }
             });
+            #[cfg(feature = "diagnostics")]
+            PHASE_US[3].fetch_add(slots_t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        } else {
+            record_and_close();
         }
-        #[cfg(feature = "diagnostics")]
-        PHASE_US[3].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(total_bytes, Ordering::Relaxed);

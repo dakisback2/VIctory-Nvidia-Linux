@@ -972,6 +972,220 @@ pub(super) fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// Result of looking up or creating a per-frame cached CPU SRV descriptor for
+/// a `View::Shader` texture object ([`cached_object_srv`]).
+pub(super) enum CachedSrv {
+    /// Cached CPU descriptor ready to copy into a shader-visible heap slot.
+    Handle(D3D12_CPU_DESCRIPTOR_HANDLE),
+    /// Host refused the view (`fits` returned false); caller should write null.
+    Refused,
+    /// Caching disabled (`VICTORY_VIEW_COPY=0`), unavailable, or thread cache full.
+    Bypass,
+}
+
+/// Writes an SRV of texture object `resource` (`copy`) into `at`. Returns `true`
+/// if created, `false` if the host refuses the view format/flags.
+pub(super) fn make_object_texture_srv(
+    device: &ID3D12Device,
+    resource: crate::object::This,
+    copy: &crate::resource::HostTexture,
+    desc: &Option<[u32; 10]>,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let texture = &copy.texture;
+    // The title's views of textures with a stencil plane, as it
+    // describes them (format, dimension, component mapping, a
+    // pad, then first level, levels, plane): each distinct one
+    // once. They say how its shaders read the stencil plane
+    // (the lighting takes each pixel's material class and its
+    // "inside a room" bit from it).
+    #[cfg(feature = "diagnostics")]
+    {
+        // SAFETY: a live resource.
+        let own = unsafe { texture.GetDesc() }.Format.0;
+        if matches!(own, 19..=22 | 44..=47) {
+            static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 64 && !seen.contains(&(own, *desc)) {
+                seen.push((own, *desc));
+                tracing::info!(
+                    ?resource,
+                    texture_format = own,
+                    view = ?desc,
+                    "shader view of a depth-stencil texture"
+                );
+            }
+        }
+    }
+    let mut desc = desc.as_ref().map(srv_desc);
+    if copy.castable_r9g9b9e5
+        && crate::resource::texture_format(resource) == Some(67)
+    {
+        match &mut desc {
+            Some(d) if d.Format == DXGI_FORMAT_UNKNOWN => {
+                d.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+            }
+            None => {
+                // SAFETY: a live texture.
+                let td = unsafe { texture.GetDesc() };
+                let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    ..Default::default()
+                };
+                match td.Dimension {
+                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                        d.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+                            MipLevels: u32::from(td.MipLevels),
+                            ..Default::default()
+                        };
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D if td.DepthOrArraySize > 1 => {
+                        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                        d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                            MipLevels: u32::from(td.MipLevels),
+                            ArraySize: u32::from(td.DepthOrArraySize),
+                            ..Default::default()
+                        };
+                    }
+                    _ => {
+                        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        d.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                            MipLevels: u32::from(td.MipLevels),
+                            ..Default::default()
+                        };
+                    }
+                }
+                desc = Some(d);
+            }
+            _ => {}
+        }
+    }
+    if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.castable_r9g9b9e5) {
+        return false;
+    }
+    if copy.base > 0
+        && let Some(desc) = &mut desc
+    {
+        from_base(desc, copy.base);
+    }
+    // SAFETY: a live texture and a slot of our heap.
+    unsafe {
+        device.CreateShaderResourceView(
+            texture,
+            desc.as_ref().map(std::ptr::from_ref),
+            at,
+        )
+    };
+    true
+}
+
+/// Per-thread, per-frame CPU-only descriptor cache for repeated `View::Shader`
+/// object texture mirrors (`sync_heaps` / `mirror`). Stores zero `ID3D12Resource`
+/// handles (never pins VRAM) and clears at every frame boundary; keyed by
+/// `(view_key, copy.serial)` (`HostTexture::serial` is monotonically unique per
+/// `ID3D12Resource` creation with immutable `base`/`castable_r9g9b9e5`), making
+/// ABA mathematically impossible even during boot/loading while `frame == 0`.
+pub(super) fn cached_object_srv(
+    key: u64,
+    resource: crate::object::This,
+    copy: &crate::resource::HostTexture,
+    desc: &Option<[u32; 10]>,
+) -> CachedSrv {
+    static COPY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*COPY_ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_COPY").is_none_or(|v| v != "0")) {
+        return CachedSrv::Bypass;
+    }
+    let Some(host) = host() else {
+        return CachedSrv::Bypass;
+    };
+    const SLOTS: u32 = 2048;
+    type SrvMap = std::collections::HashMap<
+        (u64, u64),
+        u32,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >;
+    struct SyncSrvCache {
+        _heap: ID3D12DescriptorHeap,
+        start: usize,
+        step: usize,
+        frame: u64,
+        next: u32,
+        map: SrvMap,
+    }
+    impl SyncSrvCache {
+        fn new(host: &crate::host::Host) -> Option<Self> {
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            }
+            .ok()?;
+            // SAFETY: live heap, plain queries.
+            let (start, step) = unsafe {
+                (
+                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device.GetDescriptorHandleIncrementSize(kind) as usize,
+                )
+            };
+            Some(Self {
+                _heap: heap,
+                start,
+                step,
+                frame: u64::MAX,
+                next: 0,
+                map: SrvMap::with_capacity_and_hasher(256, Default::default()),
+            })
+        }
+
+        #[inline]
+        fn slot(&self, idx: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.start + idx as usize * self.step,
+            }
+        }
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<Option<SyncSrvCache>>> = const { std::cell::RefCell::new(None) };
+    }
+    let frame = crate::frame::current();
+    let cache_key = (key, copy.serial);
+    CACHE
+        .try_with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let cache = opt.get_or_insert_with(|| SyncSrvCache::new(host)).as_mut();
+            let Some(cache) = cache else {
+                return CachedSrv::Bypass;
+            };
+            if cache.frame != frame {
+                cache.frame = frame;
+                cache.next = 0;
+                cache.map.clear();
+            }
+            if let Some(&idx) = cache.map.get(&cache_key) {
+                return CachedSrv::Handle(cache.slot(idx));
+            }
+            if cache.next >= SLOTS {
+                return CachedSrv::Bypass;
+            }
+            let idx = cache.next;
+            let handle = cache.slot(idx);
+            if !make_object_texture_srv(&host.device, resource, copy, desc, handle) {
+                return CachedSrv::Refused;
+            }
+            cache.next = idx + 1;
+            cache.map.insert(cache_key, idx);
+            CachedSrv::Handle(handle)
+        })
+        .unwrap_or(CachedSrv::Bypass)
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -1015,93 +1229,10 @@ pub(super) fn make_twinned(
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
-                let texture = &copy.texture;
-                // The title's views of textures with a stencil plane, as it
-                // describes them (format, dimension, component mapping, a
-                // pad, then first level, levels, plane): each distinct one
-                // once. They say how its shaders read the stencil plane
-                // (the lighting takes each pixel's material class and its
-                // "inside a room" bit from it).
-                #[cfg(feature = "diagnostics")]
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
-                    if matches!(own, 19..=22 | 44..=47) {
-                        static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
-                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                        if seen.len() < 64 && !seen.contains(&(own, *desc)) {
-                            seen.push((own, *desc));
-                            tracing::info!(
-                                ?resource,
-                                texture_format = own,
-                                view = ?desc,
-                                "shader view of a depth-stencil texture"
-                            );
-                        }
-                    }
-                }
-                let mut desc = desc.as_ref().map(srv_desc);
-                if copy.castable_r9g9b9e5
-                    && crate::resource::texture_format(resource) == Some(67)
-                {
-                    match &mut desc {
-                        Some(d) if d.Format == DXGI_FORMAT_UNKNOWN => {
-                            d.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
-                        }
-                        None => {
-                            // SAFETY: a live texture.
-                            let td = unsafe { texture.GetDesc() };
-                            let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                ..Default::default()
-                            };
-                            match td.Dimension {
-                                D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
-                                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-                                    d.Anonymous.Texture3D = D3D12_TEX3D_SRV {
-                                        MipLevels: u32::from(td.MipLevels),
-                                        ..Default::default()
-                                    };
-                                }
-                                D3D12_RESOURCE_DIMENSION_TEXTURE2D if td.DepthOrArraySize > 1 => {
-                                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-                                    d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
-                                        MipLevels: u32::from(td.MipLevels),
-                                        ArraySize: u32::from(td.DepthOrArraySize),
-                                        ..Default::default()
-                                    };
-                                }
-                                _ => {
-                                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                                    d.Anonymous.Texture2D = D3D12_TEX2D_SRV {
-                                        MipLevels: u32::from(td.MipLevels),
-                                        ..Default::default()
-                                    };
-                                }
-                            }
-                            desc = Some(d);
-                        }
-                        _ => {}
-                    }
-                }
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.castable_r9g9b9e5) {
+                if !make_object_texture_srv(device, resource, &copy, desc, at) {
                     return None;
                 }
-                if copy.base > 0
-                    && let Some(desc) = &mut desc
-                {
-                    from_base(desc, copy.base);
-                }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
-                };
-                Some(Some(texture.clone()))
+                Some(Some(copy.texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -1444,43 +1575,143 @@ pub(super) fn quick_mirror() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
 }
 
-/// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
+/// The 12-byte `[tag, i, generation]` record headers last seen of a heap, held
+/// ([`HostHeap::copied_begin`]). Storing only the 12-byte header cuts the
+/// comparison array by 62.5% (7.3 MiB vs 19.4 MiB) and ignores trailing bytes
+/// that `HostHeap::mirror` never reads.
 pub(crate) struct Copied<'a> {
-    pub(super) at: *mut u8,
+    pub(super) at: *mut [u32; 3],
     pub(super) len: usize,
     pub(super) step: usize,
-    pub(super) _held: std::sync::MutexGuard<'a, Vec<u8>>,
+    pub(super) _held: std::sync::MutexGuard<'a, Vec<[u32; 3]>>,
 }
 
-// SAFETY: the bytes are reached through `changes` alone, whose callers take
-// parts apart from one another; the guard stays with the thread that has it.
+// SAFETY: the entries are reached through `changes_headers*` alone, whose
+// callers take slot ranges disjoint from one another; the guard stays with the
+// thread that holds it.
 unsafe impl Sync for Copied<'_> {}
 
 impl Copied<'_> {
-    /// The slots of `records` (as the title has them now, from slot `first`
-    /// on) that are not the ones last seen, which they are from here on.
-    /// (`records`: as the caller read them, through the kernel, which fails on
-    /// a page the title unmapped meanwhile where a read in place would fault:
-    /// the title unmaps heap pages too.)
+    /// Compares the 12-byte `[tag, i, generation]` headers of `records` (`step`
+    /// bytes per slot from `first` on) copied into a staging buffer against the
+    /// last-seen headers, updating them and appending `(slot, header)` to `out`.
     ///
     /// # Safety
-    /// No other call beside this one has any of these slots.
-    pub(crate) unsafe fn changes(&self, first: u32, records: &[u8], out: &mut Vec<u32>) {
-        let at = first as usize * self.step;
-        let end = (at + records.len()).min(self.len);
-        if at >= end {
+    /// No other concurrent call overlaps `[first, first + records.len() / step)`.
+    pub(crate) unsafe fn changes_headers(
+        &self,
+        first: u32,
+        records: &[u8],
+        out: &mut Vec<(u32, [u32; 3])>,
+    ) {
+        let start = first as usize;
+        let count = (records.len() / self.step).min(self.len.saturating_sub(start));
+        if count == 0 {
             return;
         }
-        // SAFETY: within the records held; the caller's slots alone.
-        let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(at), end - at) };
-        changed_records(last, &records[..end - at], self.step, first, out);
+        // SAFETY: within `self.len`; caller guarantees disjoint slot ranges.
+        let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(start), count) };
+        changed_headers(last, &records[..count * self.step], self.step, first, out);
+    }
+
+    /// Zero-copy direct comparison of `count` live title descriptor slots
+    /// (`step` bytes each, starting at 4-byte-aligned `base`) pinned under
+    /// `watch::title_memory_reading_now()` + `views::shown_bytes()`.
+    ///
+    /// # Safety
+    /// - `[base, base + count * step)` must remain mapped and readable for the
+    ///   entire call, with `base` 4-byte aligned and `step >= 12 && step % 4 == 0`.
+    /// - No other concurrent call overlaps `[first, first + count)`.
+    pub(crate) unsafe fn changes_headers_live(
+        &self,
+        first: u32,
+        base: *const u8,
+        count: usize,
+        out: &mut Vec<(u32, [u32; 3])>,
+    ) {
+        let start = first as usize;
+        let count = count.min(self.len.saturating_sub(start));
+        if count == 0 {
+            return;
+        }
+        // SAFETY: within `self.len`; caller guarantees disjoint slot ranges and live memory.
+        let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(start), count) };
+        // SAFETY: caller's preconditions on `base`, `count`, and `step`.
+        unsafe { changed_headers_live(last, base, self.step, first, out) };
+    }
+}
+
+/// Compares 12-byte `[tag, i, generation]` headers of `step`-byte records in
+/// `records` against `last`, updating `last` and appending `(slot, header)` to
+/// `out` for every slot whose header changed.
+pub(super) fn changed_headers(
+    last: &mut [[u32; 3]],
+    records: &[u8],
+    step: usize,
+    first: u32,
+    out: &mut Vec<(u32, [u32; 3])>,
+) {
+    if step < 12 {
+        return;
+    }
+    let count = last.len().min(records.len() / step);
+    let base = records.as_ptr();
+    for (idx, old) in last[..count].iter_mut().enumerate() {
+        // SAFETY: `idx < count` and `step >= 12`, so `idx * step + 12 <= records.len()`.
+        let cur = unsafe {
+            let p = base.add(idx * step);
+            [
+                p.cast::<u32>().read_unaligned(),
+                p.add(4).cast::<u32>().read_unaligned(),
+                p.add(8).cast::<u32>().read_unaligned(),
+            ]
+        };
+        if *old != cur {
+            *old = cur;
+            out.push((first + idx as u32, cur));
+        }
+    }
+}
+
+/// Live-memory variant of [`changed_headers`] reading each 32-bit header word
+/// via relaxed `AtomicU32` loads so concurrent title writes to the same heap
+/// page cause neither Rust data-race UB nor torn 32-bit reads.
+///
+/// # Safety
+/// `[base, base + last.len() * step)` must be mapped and readable for the call,
+/// `base` must be 4-byte aligned, and `step >= 12 && step.is_multiple_of(4)`.
+pub(super) unsafe fn changed_headers_live(
+    last: &mut [[u32; 3]],
+    base: *const u8,
+    step: usize,
+    first: u32,
+    out: &mut Vec<(u32, [u32; 3])>,
+) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    debug_assert!(step >= 12 && step.is_multiple_of(4) && (base as usize).is_multiple_of(4));
+    let stride_u32 = step / 4;
+    let words = base.cast::<AtomicU32>();
+    for (idx, old) in last.iter_mut().enumerate() {
+        // SAFETY: `idx < last.len()`, `stride_u32 >= 3`, and `words` is 4-byte aligned
+        // within the caller-verified mapped range.
+        let cur = unsafe {
+            let p = words.add(idx * stride_u32);
+            [
+                (*p).load(Relaxed),
+                (*p.add(1)).load(Relaxed),
+                (*p.add(2)).load(Relaxed),
+            ]
+        };
+        if *old != cur {
+            *old = cur;
+            out.push((first + idx as u32, cur));
+        }
     }
 }
 
 /// The records (`step` bytes each, the first is slot `first`) that differ
 /// between `last` and `records` (of one length) go into `out` and `last`.
-/// Most of a changed page is as it was: it is looked at sixteen records at a
-/// time.
+#[cfg(test)]
 pub(super) fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
     pub(super) const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;

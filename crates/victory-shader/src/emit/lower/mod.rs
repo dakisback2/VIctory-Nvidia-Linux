@@ -455,6 +455,8 @@ struct Lower<'a> {
     /// Candidate trailing LDS-reuse barriers from unique-slot exchanges:
     /// `(store_block, store_inst, barrier_block, barrier_inst)`.
     trailing_exchange_barriers: Vec<(usize, u32, usize, u32)>,
+    /// Same-block unique-slot half-wave LDS exchanges eligible for barrier batching.
+    exchange_sites: Vec<super::bitcode::ExchangeSite>,
     /// DXIL `f32` values statically guaranteed to be finite and in `[+0.0, 1e18]`
     /// (so `a * b` can never produce `NaN`, `Inf`, or `-0.0` in `legacy_mul`).
     bounded_nonneg_f32: HashSet<V>,
@@ -1455,6 +1457,7 @@ impl<'a> Lower<'a> {
             exchange_lds_cap,
             exchange_wave: None,
             trailing_exchange_barriers: Vec::new(),
+            exchange_sites: Vec::new(),
             bounded_nonneg_f32: HashSet::new(),
             halves,
             ticket,
@@ -1634,6 +1637,13 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if !self.exchange_sites.is_empty() {
+            let dropped = self.s.m.batch_exchange_barriers(&self.exchange_sites);
+            if !dropped.is_empty() {
+                self.trailing_exchange_barriers
+                    .retain(|&(_, _, _, b)| !dropped.contains(&b));
+            }
+        }
         if !self.trailing_exchange_barriers.is_empty() {
             self.s
                 .m

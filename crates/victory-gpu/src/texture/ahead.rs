@@ -179,7 +179,7 @@ pub(crate) fn drain() -> usize {
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
+    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, std::sync::atomic::Ordering::Acquire) != Err(PENDING) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
@@ -352,7 +352,7 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
-        for (i, footprint) in s.footprints.iter().enumerate() {
+        for (i, footprint) in s.fp.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -382,7 +382,7 @@ fn finish(jobs: &mut Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy.ahead.store(DONE, std::sync::atomic::Ordering::Release);
         if job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed) {
             crate::descriptor::host::levels_changed_after(job.staging.memory as u64);
         }
@@ -436,7 +436,8 @@ fn finish(jobs: &mut Vec<Arc<Job>>) {
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource)
+        .is_some_and(|copy| copy.ahead.load(std::sync::atomic::Ordering::Acquire) == DONE)
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.

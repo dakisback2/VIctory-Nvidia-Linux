@@ -541,6 +541,18 @@ pub fn XTaskQueueCloseHandle(handle: *const Queue) {
 /// or none can come: the queue was terminated (which ends a wait under way,
 /// as a dispatcher thread's loop expects).
 pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> bool {
+    if !handle.is_null() && timeout_ms == 0 {
+        // Fast path for non-blocking per-frame polls on an empty manual port:
+        // avoids `Arc` refcount atomic RMW, mutex lock, and condvar checks.
+        // SAFETY: non-null handle stays open for the duration of this call.
+        let q = unsafe { &*handle };
+        let Some(p) = q.ports.get(port as usize) else {
+            return false;
+        };
+        if p.mode != Mode::Manual || p.pending.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+    }
     let Some(queue) = queue(handle) else {
         return false;
     };

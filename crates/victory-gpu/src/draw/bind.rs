@@ -709,7 +709,7 @@ impl State {
             let t = stage.translated();
             STORES.set(t.stores);
             IMAGE_STORES.set(t.image_stores);
-            let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+            let made = self.tables_with_written(list, &t.tables, &t.written_uavs, &t.host.half_views, compute);
             STORES.set(true);
             IMAGE_STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -928,7 +928,8 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                let slot_writes = writes && (!write_skip() || t.written_uavs.writes_root_buffer(slot));
+                if !self.root_uav(list, address, param, compute, slot_writes) {
                     return false;
                 }
             }

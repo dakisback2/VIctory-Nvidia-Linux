@@ -896,7 +896,11 @@ impl<'a> Lower<'a> {
                         let ny = neg(self, y);
                         let (my, mz) = (minus(self, y), minus(self, z));
                         let yf = self.s.m.select(c, ny, mz, z);
-                        pick(self, my, yf, my)
+                        // `pick(my, yf, my)` = `zmaj ? my : (ymaj ? yf : my)` = `(!zmaj && ymaj) ? yf : my`.
+                        let yes = self.s.m.bool(true);
+                        let not_z = self.s.m.bin(c, Bin::Xor, zmaj, yes);
+                        let use_y = self.s.m.bin(c, Bin::And, not_z, ymaj);
+                        self.s.m.select(c, use_y, yf, my)
                     }
                     _ => {
                         let t = pick(self, z, y, x);

@@ -227,12 +227,31 @@ pub(super) static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// copies' pieces, microseconds of landing in all.
 pub(super) static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Whether post-submission `CARD_COMPARE` dispatches run on a dedicated async
+/// compute queue when [`relay`] is on (`VICTORY_ASYNC_COMPARE=1`, default `0`;
+/// opt-in until Wave 3 resolves RTX 5080 `Xid 109` CTX SWITCH TIMEOUT seen in
+/// run `20261202-012527`).
+pub(super) fn async_compare_on() -> bool {
+    crate::config::get().async_compare
+}
+
+/// Of the line's things in order (a flight: `(direct_fence, compare_fence)`;
+/// a write or a signal behind a flight: `None`): how many, from the front, can
+/// be landed when the direct queue has reached `completed` and the async
+/// compare queue has reached `completed_compare`.
+pub(super) fn landable_pair(line: &[Option<(u64, u64)>], completed: u64, completed_compare: u64) -> usize {
+    line.iter()
+        .position(|f| f.is_some_and(|(d, c)| d > completed || c > completed_compare))
+        .unwrap_or(line.len())
+}
+
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
 /// how many, from the front, can be landed when the card has reached
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
@@ -290,11 +309,19 @@ pub(super) struct Sent {
     /// Its number among the submissions started.
     pub(super) number: u64,
     pub(super) card: Option<CardPlan>,
+    /// Fence value signalled on the async compute `CARD_COMPARE` queue behind
+    /// this flight's compare (`0` when no async compare was queued).
+    pub(super) compare_fence: u64,
+    /// Compute-queue allocator/list used by this flight's async compare,
+    /// returned to the async compare pool on landing.
+    pub(super) compare_list: Option<Prelude>,
     pub(super) back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     pub(super) own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
     pub(super) texture_back_ranges: Vec<(usize, usize)>,
+    /// Whether any host list in this submission recorded small read-backs (`Deferred::backs`).
+    pub(super) has_small_backs: bool,
     /// Its bottom-of-pipe writes.
     pub(super) writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -306,6 +333,10 @@ pub(super) struct Flight {
     pub(super) number: u64,
     /// The value signalled on the host's fence behind it.
     pub(super) fence: u64,
+    /// The value signalled on the async compute compare fence behind it (`0` if none).
+    pub(super) compare_fence: u64,
+    /// Compute-queue allocator/list to return to the async compare pool once landed.
+    pub(super) compare_list: Option<Prelude>,
     pub(super) lists: Vec<crate::list::Detached>,
     pub(super) order: Vec<usize>,
     pub(super) card: Option<CardPlan>,
@@ -313,6 +344,7 @@ pub(super) struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     pub(super) own: Option<card_steps::Taken>,
     pub(super) texture_back_ranges: Vec<(usize, usize)>,
+    pub(super) has_small_backs: bool,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -1172,20 +1204,26 @@ pub(super) fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
+                let fences: Vec<Option<(u64, u64)>> = line
                     .line
                     .iter()
                     .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
+                        Late::Run(flight) => Some((flight.fence, flight.compare_fence)),
                         _ => None,
                     })
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let completed_compare = submit::async_compare_completed();
+                let n = landable_pair(&fences, completed, completed_compare);
                 if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    // The first thing is a flight whose direct-queue work or
+                    // async compute compare has not finished yet.
+                    let (direct_target, compare_target) = fences[0].unwrap_or((0, 0));
+                    if direct_target > completed {
+                        break Err((false, direct_target));
+                    }
+                    break Err((true, compare_target));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -1202,54 +1240,65 @@ pub(super) fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err(target) => {
+            Err((is_compare, target)) => {
                 let waiting = std::time::Instant::now();
                 let mut removed = false;
-                // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        removed = host.wait_fence_event(event, |elapsed| {
-                            let completed = host.fence.GetCompletedValue();
-                            let line = line();
-                            let flights: Vec<&Flight> = line
-                                .line
-                                .iter()
-                                .filter_map(|l| match l {
-                                    Late::Run(f) => Some(f.as_ref()),
-                                    _ => None,
-                                })
-                                .collect();
-                            let stuck: Vec<&Flight> = flights
-                                .iter()
-                                .copied()
-                                .filter(|f| f.fence == target)
-                                .collect();
-                            let inspect = if stuck.is_empty() { &flights } else { &stuck };
-                            let runs: Vec<&HostList> = inspect
-                                .iter()
-                                .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
-                                .collect();
-                            let per_list: Vec<(usize, std::collections::BTreeSet<String>)> = runs
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, l)| {
-                                    (idx, l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                                })
-                                .collect();
-                            let dred = host.removal_data(&runs);
-                            let notes = last_notes(&runs);
-                            let crumbs = breadcrumb_report(&runs);
-                            tracing::warn!(
-                                target,
-                                completed,
-                                elapsed_ms = elapsed.as_millis() as u64,
-                                flights_in_line = flights.len(),
-                                target_lists = runs.len(),
-                                ?per_list,
-                                "relay fence wait stalled; GPU may have hung{crumbs}{dred}{notes}"
-                            );
-                        });
-                    })
+                let wait_fence = if is_compare {
+                    submit::async_compare_fence()
+                } else {
+                    Some(host.fence.clone())
+                };
+                let waited = match wait_fence {
+                    Some(fence) => {
+                        // SAFETY: the target fence and this thread's event.
+                        unsafe {
+                            fence.SetEventOnCompletion(target, event).map(|()| {
+                                removed = host.wait_fence_event(event, |elapsed| {
+                                    let completed = fence.GetCompletedValue();
+                                    let line = line();
+                                    let flights: Vec<&Flight> = line
+                                        .line
+                                        .iter()
+                                        .filter_map(|l| match l {
+                                            Late::Run(f) => Some(f.as_ref()),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    let stuck: Vec<&Flight> = flights
+                                        .iter()
+                                        .copied()
+                                        .filter(|f| if is_compare { f.compare_fence == target } else { f.fence == target })
+                                        .collect();
+                                    let inspect = if stuck.is_empty() { &flights } else { &stuck };
+                                    let runs: Vec<&HostList> = inspect
+                                        .iter()
+                                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                                        .collect();
+                                    let per_list: Vec<(usize, std::collections::BTreeSet<String>)> = runs
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(idx, l)| {
+                                            (idx, l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                                        })
+                                        .collect();
+                                    let dred = host.removal_data(&runs);
+                                    let notes = last_notes(&runs);
+                                    let crumbs = breadcrumb_report(&runs);
+                                    tracing::warn!(
+                                        is_compare,
+                                        target,
+                                        completed,
+                                        elapsed_ms = elapsed.as_millis() as u64,
+                                        flights_in_line = flights.len(),
+                                        target_lists = runs.len(),
+                                        ?per_list,
+                                        "relay fence wait stalled; GPU may have hung{crumbs}{dred}{notes}"
+                                    );
+                                });
+                            })
+                        }
+                    }
+                    None => Ok(()),
                 };
                 if removed {
                     let line = line();
@@ -1625,5 +1674,36 @@ pub(super) fn hand_back(back: &[Declared]) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         }
         shadow.copy_back_done(declared);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landable_pair_waits_for_both_direct_and_async_compare_fences() {
+        let line = [
+            Some((10, 1)),
+            None,
+            Some((11, 0)),
+            None,
+            Some((12, 2)),
+            None,
+        ];
+        // Direct flight 1 done, async compare 1 still pending: nothing can land.
+        assert_eq!(landable_pair(&line, 10, 0), 0);
+        // Async compare 1 done, direct flight 1 still pending: nothing can land.
+        assert_eq!(landable_pair(&line, 9, 1), 0);
+        // Flight 1 + trailing write/signal land once both fences complete.
+        assert_eq!(landable_pair(&line, 10, 1), 2);
+        // Flight 2 has compare_fence=0 (no async compare): lands as soon as direct reaches 11.
+        assert_eq!(landable_pair(&line, 11, 1), 4);
+        // Flight 3 direct done (12), compare 2 pending: stops before flight 3.
+        assert_eq!(landable_pair(&line, 12, 1), 4);
+        // Both direct and compare done: entire line lands.
+        assert_eq!(landable_pair(&line, 12, 2), 6);
+        // Leading writes/signals with no preceding flight always land.
+        assert_eq!(landable_pair(&[None, None, Some((5, 1))], 0, 0), 2);
     }
 }

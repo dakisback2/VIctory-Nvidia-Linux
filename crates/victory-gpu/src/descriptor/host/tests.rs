@@ -1540,5 +1540,71 @@ mod bake_flip_tests {
         tp.forget(9);
         assert!(tp.slots_at(0x1000).is_empty());
     }
+
+    #[test]
+    fn changed_headers_and_live_ignore_trailing_bytes_and_match() {
+        for (step, count) in [(32usize, 128usize), (16, 77), (32, 19)] {
+            let mut seed = 17u64;
+            let mut random = move || {
+                seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+                (seed >> 33) as u32
+            };
+            let words_per_slot = step / 4;
+            let mut buf = vec![0u32; count * words_per_slot];
+            for w in &mut buf {
+                *w = random();
+            }
+            let bytes = |slice: &[u32]| -> &[u8] {
+                // SAFETY: `u32` slice reinterpreted as bytes of equal byte length.
+                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
+            };
+            let mut last_copy = vec![[0u32; 3]; count];
+            let mut last_live = vec![[0u32; 3]; count];
+            for slot in 0..count {
+                let base = slot * words_per_slot;
+                let hdr = [buf[base], buf[base + 1], buf[base + 2]];
+                last_copy[slot] = hdr;
+                last_live[slot] = hdr;
+            }
+            // Mutate only trailing bytes (`12..step`): neither scanner may report a change.
+            for slot in 0..count {
+                for w in 3..words_per_slot {
+                    buf[slot * words_per_slot + w] ^= 0xA5A5_5A5A;
+                }
+            }
+            let mut out_copy = Vec::new();
+            let mut out_live = Vec::new();
+            changed_headers(&mut last_copy, bytes(&buf), step, 500, &mut out_copy);
+            // SAFETY: `buf` is 4-byte aligned, mapped, and holds `count * step` bytes.
+            unsafe { changed_headers_live(&mut last_live, buf.as_ptr().cast::<u8>(), step, 500, &mut out_live) };
+            assert!(out_copy.is_empty(), "trailing bytes past 12 must be ignored (step={step})");
+            assert!(out_live.is_empty(), "live scanner must ignore trailing bytes (step={step})");
+
+            // Mutate selected 12-byte headers: both scanners must agree identically.
+            let mut expected = Vec::new();
+            for slot in 0..count {
+                if random() % 7 == 0 {
+                    let base = slot * words_per_slot;
+                    buf[base + (random() as usize % 3)] ^= 0x1234_5678;
+                    expected.push((500 + slot as u32, [buf[base], buf[base + 1], buf[base + 2]]));
+                }
+            }
+            changed_headers(&mut last_copy, bytes(&buf), step, 500, &mut out_copy);
+            // SAFETY: `buf` is 4-byte aligned, mapped, and holds `count * step` bytes.
+            unsafe { changed_headers_live(&mut last_live, buf.as_ptr().cast::<u8>(), step, 500, &mut out_live) };
+            assert_eq!(out_copy, expected);
+            assert_eq!(out_live, expected);
+            assert_eq!(last_copy, last_live);
+
+            // Second pass with no changes must report empty.
+            out_copy.clear();
+            out_live.clear();
+            changed_headers(&mut last_copy, bytes(&buf), step, 500, &mut out_copy);
+            // SAFETY: `buf` is 4-byte aligned, mapped, and holds `count * step` bytes.
+            unsafe { changed_headers_live(&mut last_live, buf.as_ptr().cast::<u8>(), step, 500, &mut out_live) };
+            assert!(out_copy.is_empty());
+            assert!(out_live.is_empty());
+        }
+    }
 }
 

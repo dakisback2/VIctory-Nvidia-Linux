@@ -162,7 +162,7 @@ pub(super) fn step_reads(step: &Step, ranges: &[(usize, usize)]) -> bool {
     }
 }
 
-fn enhanced_barriers(host: &Host) -> bool {
+pub(super) fn enhanced_barriers(host: &Host) -> bool {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -176,6 +176,19 @@ fn enhanced_barriers(host: &Host) -> bool {
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
     })
+}
+
+/// Returns `list` as [`ID3D12GraphicsCommandList7`] when Enhanced Barriers are
+/// supported on `host` (ensuring every buffer-barrier caller uses the exact
+/// same enhanced-vs-legacy decision on a given command list).
+#[inline]
+pub(super) fn enhanced_list7(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+) -> Option<ID3D12GraphicsCommandList7> {
+    enhanced_barriers(host)
+        .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+        .flatten()
 }
 
 #[inline]

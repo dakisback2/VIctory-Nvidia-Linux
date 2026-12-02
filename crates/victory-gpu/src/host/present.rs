@@ -352,6 +352,8 @@ impl Meter {
                     crate::pool::texture_pool_detail().unwrap_or((0, 0, 0, 0, 0));
                 let (s_empty, s_total, l_empty, l_total) =
                     crate::pool::texture_pool_classes().unwrap_or((0, 0, 0, 0));
+                let (buf_held, buf_total, buf_empty, buf_blks, buf_hits) =
+                    crate::pool::buffer_pool_detail().unwrap_or((0, 0, 0, 0, 0));
                 let pool_total = pool_held + pool_free;
                 let bvh_bytes = crate::hwrt::vram_bytes();
                 let bvh_mb = bvh_bytes >> 20;
@@ -363,6 +365,8 @@ impl Meter {
                 let window_card_mb = crate::shadow::window_card_bytes() >> 20;
                 let retired_len = crate::host::retired_len();
                 let replaced_len = crate::resource::replaced_len();
+                let lists_alive = ALIVE[0].load(Ordering::Relaxed);
+                let lists_made = LISTS[0].load(Ordering::Relaxed);
                 let made_up_cnt = MADE[0].load(Ordering::Relaxed);
                 let made_up_mb = MADE[1].load(Ordering::Relaxed) >> 20;
                 let made_sh_cnt = MADE[2].load(Ordering::Relaxed);
@@ -373,6 +377,7 @@ impl Meter {
                 // which includes VRAM-backed `shadow::by_address` mirrors (no double-count).
                 let accounted = committed_tex_bytes
                     .saturating_add(pool_total)
+                    .saturating_add(buf_total)
                     .saturating_add(card[8])
                     .saturating_add(card[9])
                     .saturating_add(bvh_bytes)
@@ -382,9 +387,10 @@ impl Meter {
                     "vram breakdown: dxgi {}/{} MB (shared {} MB, unacct {} MB), targets {} MB, \
                      tex_filled {} MB, committed_tex {} MB, \
                      tex_pool {}/{} MB ({} MB free, {}/{} empty [S:{}/{} L:{}/{}], {} resting), \
+                     buf_pool {}/{} MB ({}/{} empty, {} hits), \
                      card_shadows {} MB (win {} MB, by_addr {} MB), \
                      hwrt_bvh {} MB (pool {} MB, scratch {} MB, {} MB upload IBs), \
-                     retired {} replaced {}, made_def {}/{} MB made_up {}/{} MB made_sh {}/{} MB",
+                     lists {}/{}, retired {} replaced {}, made_def {}/{} MB made_up {}/{} MB made_sh {}/{} MB",
                     dxgi_used >> 20,
                     dxgi_budget >> 20,
                     shared_used >> 20,
@@ -402,6 +408,11 @@ impl Meter {
                     l_empty,
                     l_total,
                     resting,
+                    buf_held >> 20,
+                    buf_total >> 20,
+                    buf_empty,
+                    buf_blks,
+                    buf_hits,
                     card[8] >> 20,
                     window_card_mb,
                     by_address_mb,
@@ -409,6 +420,8 @@ impl Meter {
                     bvh_pool_mb,
                     hwrt_scratch_mb,
                     decoded_ib_mb,
+                    lists_alive,
+                    lists_made,
                     retired_len,
                     replaced_len,
                     made_def_cnt,
@@ -1262,6 +1275,11 @@ impl Host {
     }
 
     fn uav_buffer_inner(&self, size: u64, wait_mapped: bool) -> Option<ID3D12Resource> {
+        if !wait_mapped
+            && let Some(pooled) = crate::pool::local_uav_buffer(&self.device, size)
+        {
+            return Some(pooled);
+        }
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

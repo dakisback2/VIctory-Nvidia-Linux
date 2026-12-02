@@ -286,6 +286,21 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    /// Returns the closed backing `List` shell to [`BACKS`] immediately after
+    /// `detach` / `detach_parts` has extracted its `HostList`, avoiding keeping
+    /// hundreds of idle backing `HostList`s pinned until the title resets the
+    /// front list frames later.
+    pub(crate) fn return_back(&self) {
+        let back = {
+            let mut inner = held(&self.inner);
+            if !inner.closed || inner.back == 0 {
+                return;
+            }
+            std::mem::replace(&mut inner.back, 0)
+        };
+        recycle_back(back);
+    }
+
     /// Translates what there is.
     fn run(self: &Arc<Self>) {
         loop {
@@ -350,10 +365,39 @@ impl Recording {
     }
 }
 
+/// Maximum idle closed backing lists retained in [`BACKS`].
+const BACKS_CAP: usize = 512;
+
+/// Returns a closed backing `List` shell (`refs == 0`, allocated via
+/// `Box::into_raw` in [`back_list`]) to [`BACKS`], or recycles its warm
+/// `HostList`s into `list::IDLE` and drops the `Box<List>` directly when
+/// [`BACKS`] is full.
+fn recycle_back(back: usize) {
+    let mut backs = held(&BACKS);
+    if backs.len() < BACKS_CAP {
+        backs.push(back);
+        return;
+    }
+    drop(backs);
+    // `back_list()` constructs `List` via `Box::into_raw` (leaving COM
+    // `refs == 0`), so `object::release_boxed` would underflow-bail and
+    // permanently leak the `Box<List>` + `HostList` + VRAM buffers. Reclaim
+    // ownership directly via `Box::from_raw` and return any warm `HostList`s
+    // to `IDLE` first.
+    // SAFETY: `back` was created by `Box::into_raw(super::boxed(...))` in
+    // `back_list()`, is uniquely owned here, and is never exposed to the title.
+    let mut boxed = unsafe { Box::from_raw(back as *mut List) };
+    if let Some(host) = boxed.host.take() {
+        super::return_idle_host(host);
+    }
+    for part in std::mem::take(&mut boxed.earlier) {
+        super::return_idle_host(part.host);
+    }
+    drop(boxed);
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
-        /// Maximum idle closed backing lists retained in [`BACKS`].
-        const BACKS_CAP: usize = 256;
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         for chunk in &inner.chunks {
             drop_untranslated_boxed(chunk);
@@ -365,13 +409,8 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            let mut backs = held(&BACKS);
-            if backs.len() < BACKS_CAP {
-                backs.push(inner.back);
-            } else {
-                drop(backs);
-                crate::object::release_boxed::<List>(inner.back as This);
-            }
+            let back = std::mem::replace(&mut inner.back, 0);
+            recycle_back(back);
         }
     }
 }

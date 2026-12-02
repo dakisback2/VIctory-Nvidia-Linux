@@ -13,6 +13,7 @@
 //! alone, times the executions that read them.
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::{Clamp, uav_barrier};
 use crate::host::transition;
@@ -56,16 +57,17 @@ RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[1024];
-groupshared uint sum_costs[64];
-groupshared uint max_cost[64];
-groupshared uint mesh_max[64];
-groupshared uint mesh_sum[64];
-groupshared uint fits[1024];
+groupshared uint sum_costs[16];
+groupshared uint max_cost[16];
+groupshared uint mesh_max[16];
+groupshared uint mesh_sum[16];
+groupshared uint fits_bits[32];
 groupshared uint fast_all_fit;
 uint load1(uint source, uint at) {
+    if (source == 0u) return src0.Load(at);
     if (source < 8u) {
         if (source < 4u) {
-            if (source < 2u) return source == 0u ? src0.Load(at) : src1.Load(at);
+            if (source < 2u) return src1.Load(at);
             return source == 2u ? src2.Load(at) : src3.Load(at);
         }
         if (source < 6u) return source == 4u ? src4.Load(at) : src5.Load(at);
@@ -79,9 +81,10 @@ uint load1(uint source, uint at) {
     return source == 14u ? src14.Load(at) : src15.Load(at);
 }
 uint3 load3(uint source, uint at) {
+    if (source == 0u) return src0.Load3(at);
     if (source < 8u) {
         if (source < 4u) {
-            if (source < 2u) return source == 0u ? src0.Load3(at) : src1.Load3(at);
+            if (source < 2u) return src1.Load3(at);
             return source == 2u ? src2.Load3(at) : src3.Load3(at);
         }
         if (source < 6u) return source == 4u ? src4.Load3(at) : src5.Load3(at);
@@ -95,9 +98,10 @@ uint3 load3(uint source, uint at) {
     return source == 14u ? src14.Load3(at) : src15.Load3(at);
 }
 uint4 load4(uint source, uint at) {
+    if (source == 0u) return src0.Load4(at);
     if (source < 8u) {
         if (source < 4u) {
-            if (source < 2u) return source == 0u ? src0.Load4(at) : src1.Load4(at);
+            if (source < 2u) return src1.Load4(at);
             return source == 2u ? src2.Load4(at) : src3.Load4(at);
         }
         if (source < 6u) return source == 4u ? src4.Load4(at) : src5.Load4(at);
@@ -182,7 +186,7 @@ uint clamp_job(uint slot, out uint out_kind, out uint out_words, out uint out_ds
     return cost * (job.x >> 16);
 }
 [RootSignature(RS)]
-[numthreads(256, 1, 1)]
+[numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = min(jobs.Load(0), 1024u);
     if (count == 0u) {
@@ -190,7 +194,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     uint lane_count = WaveGetLaneCount();
     // Uniform single-wave fast path for small batches (<= 32 jobs on RTX 5080):
-    // warps 1..7 exit immediately; wave 0 runs with zero LDS traffic, zero
+    // warp 1 exits immediately; wave 0 runs with zero LDS traffic, zero
     // group barriers, and a single global budget atomic in the common case.
     if (count <= min(lane_count, 32u)) {
         if (gi >= lane_count) {
@@ -310,9 +314,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint local_max = 0u;
     uint local_mesh_max = 0u;
     uint local_mesh_sum = 0u;
-    // Clamp up to 1024 jobs in 4 strided passes of 256 threads and store
+    // Clamp up to 1024 jobs in strided passes of 64 threads and store
     // optimistically; budget overflow (rare slow path) zeroes rejected slots.
-    for (uint slot = gi; slot < count; slot += 256u) {
+    for (uint slot = gi; slot < count; slot += 64u) {
         uint kind;
         uint words;
         uint job_z;
@@ -327,8 +331,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     // SM 6.0 wave-level reduction (split-16-bit exact saturating sum prevents
-    // u32 overflow for up to 128-lane waves), collapsing 8 tree barriers to 1.
-    uint wave_count = 256u / lane_count;
+    // u32 overflow for up to 128-lane waves), collapsing tree barriers to 1.
+    uint wave_count = max(1u, 64u / lane_count);
     uint active_waves = min(wave_count, (count + lane_count - 1u) / lane_count);
     uint wave_id = gi / lane_count;
     if (wave_id < active_waves) {
@@ -402,16 +406,25 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 uint at = before;
                 uint refused = 0;
                 uint biggest = 0;
-                for (uint k = 0; k < count; k++) {
-                    uint c = costs[k];
-                    uint fit = 1;
-                    if (c > 0) {
-                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                        at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                        refused += 1 - fit;
-                        biggest = max(biggest, c);
+                uint words_n = (count + 31u) >> 5u;
+                for (uint w = 0u; w < words_n; w++) {
+                    uint mask = 0u;
+                    uint base = w << 5u;
+                    uint end = min(base + 32u, count);
+                    for (uint k = base; k < end; k++) {
+                        uint c = costs[k];
+                        uint fit = 1u;
+                        if (c > 0u) {
+                            fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                            at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                            refused += 1u - fit;
+                            biggest = max(biggest, c);
+                        }
+                        if (fit != 0u) {
+                            mask |= (1u << (k - base));
+                        }
                     }
-                    fits[k] = fit;
+                    fits_bits[w] = mask;
                 }
                 uint told;
                 if (refused > 0) {
@@ -433,8 +446,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (fast_all_fit != 0u) {
         return;
     }
-    for (uint slot = gi; slot < count; slot += 256u) {
-        if (fits[slot] == 0u) {
+    for (uint slot = gi; slot < count; slot += 64u) {
+        if (((fits_bits[slot >> 5u] >> (slot & 31u)) & 1u) == 0u) {
             uint4 job = jobs.Load4(16 + slot * 16);
             uint kind = (job.x >> 4) & 15;
             uint words = min((job.x >> 8) & 15, 5);
@@ -639,5 +652,117 @@ pub(super) fn record(
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);
+    }
+}
+
+/// Enhanced-Barrier variant of [`record`]: keeps `dst`, `budget_buf`, and
+/// `source_bufs` in `COMMON`, replacing legacy global `UAV` + `UAV -> INDIRECT_ARGUMENT`
+/// full-pipeline drains (`ALL_GRAPHICS | COMPUTE | RT`) with stage-scoped
+/// `D3D12_BUFFER_BARRIER` calls (`COMPUTE_SHADING/UAV -> EXECUTE_INDIRECT/INDIRECT_ARGUMENT`
+/// on `dst`, `COMPUTE_SHADING/UAV -> COMPUTE_SHADING/UAV` on `budget_buf` when reused,
+/// and `ALL_SHADING|COPY -> COMPUTE_SHADING/SRV` on distinct `source_bufs` when dirty).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_enhanced(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    (budget_buf, budget_gpu, budget_used): (&ID3D12Resource, u64, bool),
+    sources: [u64; SOURCES],
+    source_bufs: &[&ID3D12Resource],
+    jobs: u64,
+    need_uav_barrier: bool,
+) {
+    let mut pre: [D3D12_BUFFER_BARRIER; SOURCES + 2] =
+        std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
+    let mut pre_n = 0usize;
+    let dst_raw = dst.as_raw();
+    let budget_raw = budget_buf.as_raw();
+    if need_uav_barrier {
+        for &src_buf in source_bufs {
+            let raw = src_buf.as_raw();
+            if raw == dst_raw || raw == budget_raw {
+                continue;
+            }
+            // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
+            let p_res = unsafe { std::mem::transmute_copy(src_buf) };
+            pre[pre_n] = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                pResource: p_res,
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            pre_n += 1;
+        }
+    }
+    if before != D3D12_RESOURCE_STATE_COMMON {
+        // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
+        let p_res = unsafe { std::mem::transmute_copy(dst) };
+        pre[pre_n] = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            pResource: p_res,
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        pre_n += 1;
+    }
+    if budget_used {
+        // SAFETY: borrowed COM pointer held in `ManuallyDrop`, live for `Barrier`.
+        let p_res = unsafe { std::mem::transmute_copy(budget_buf) };
+        pre[pre_n] = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            pResource: p_res,
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        pre_n += 1;
+    }
+    // SAFETY: an open list; our root signature and pipeline; live buffers kept
+    // in `COMMON` under Enhanced Barriers (`Offset = 0, Size = u64::MAX`).
+    unsafe {
+        if pre_n > 0 {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: pre_n as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: pre.as_ptr(),
+                },
+            }]);
+        }
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        for (i, source) in sources.into_iter().enumerate() {
+            l.SetComputeRootShaderResourceView(i as u32, source);
+        }
+        l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget_gpu);
+        l.Dispatch(1, 1, 1);
+        let post = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            pResource: std::mem::transmute_copy(dst),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        list7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &post,
+            },
+        }]);
     }
 }

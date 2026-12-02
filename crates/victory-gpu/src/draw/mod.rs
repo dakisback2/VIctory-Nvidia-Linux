@@ -55,8 +55,11 @@ struct TableGroup {
     has_uav: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
+    /// Index of each entry in `Translated::used`, matching `victory_shader::WrittenUavs`.
+    used_indices: Vec<usize>,
     indexed: Vec<RootIndexedView>,
-    // Descriptor number -> first declaration, matching the bind-time search.
+    // Sorted `(descriptor_number, entry_index)` pairs (retaining duplicates if
+    // multiple declarations share one descriptor so per-UAV write checks union all).
     by_descriptor: Vec<(u32, usize)>,
 }
 
@@ -77,12 +80,13 @@ impl TablePlan {
                 has_uav: false,
                 max_dword: 0,
                 entries: Vec::new(),
+                used_indices: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
             .collect();
         let mut direct = Vec::new();
-        for &u in used.iter().filter(|u| u.root == RootType::Table) {
+        for (used_idx, &u) in used.iter().enumerate().filter(|(_, u)| u.root == RootType::Table) {
             let i = slots
                 .binary_search(&u.slot)
                 .expect("table slot collected from these declarations");
@@ -95,10 +99,10 @@ impl TablePlan {
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, group.entries.len()));
             group.entries.push(u);
+            group.used_indices.push(used_idx);
         }
         for group in &mut groups {
-            group.by_descriptor.sort_unstable();
-            group.by_descriptor.dedup_by_key(|item| item.0);
+            group.by_descriptor.sort_by_key(|item| item.0);
         }
         Self { groups, direct }
     }
@@ -106,11 +110,47 @@ impl TablePlan {
 
 impl TableGroup {
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
-        let i = self
-            .by_descriptor
-            .binary_search_by_key(&descriptor, |item| item.0)
-            .ok()?;
-        Some(&self.entries[self.by_descriptor[i].1])
+        let i = self.by_descriptor.partition_point(|item| item.0 < descriptor);
+        let &(desc, entry_idx) = self.by_descriptor.get(i)?;
+        (desc == descriptor).then(|| &self.entries[entry_idx])
+    }
+
+    /// Whether any declaration at `descriptor` in this table may be written as
+    /// `(buffer_uav, image_uav)` according to `written`.
+    fn descriptor_uav_writes(&self, descriptor: u32, written: &victory_shader::WrittenUavs) -> (bool, bool) {
+        let i = self.by_descriptor.partition_point(|item| item.0 < descriptor);
+        let mut buf = false;
+        let mut img = false;
+        for &(desc, entry_idx) in &self.by_descriptor[i..] {
+            if desc != descriptor {
+                break;
+            }
+            let used_idx = self.used_indices[entry_idx];
+            buf |= written.writes_used_buffer(used_idx);
+            img |= written.writes_used_image(used_idx);
+        }
+        (buf, img)
+    }
+
+    /// Conservative `(buffer_uav, image_uav)` write flags for a dynamically
+    /// indexed descriptor (`RootIndexedView`) that has no static `entry(k)`:
+    /// `victory_shader::written_uavs` marks either all UAVs in this table slot
+    /// or sets `all_*_uavs` whenever any dynamic store targets this table.
+    fn dynamic_uav_writes(&self, written: &victory_shader::WrittenUavs) -> (bool, bool) {
+        let mut buf = written.all_buffer_uavs;
+        let mut img = written.all_image_uavs;
+        if !buf || !img {
+            for (u, &used_idx) in self.entries.iter().zip(&self.used_indices) {
+                if u.kind == ResourceType::Uav {
+                    buf |= written.writes_used_buffer(used_idx);
+                    img |= written.writes_used_image(used_idx);
+                    if buf && img {
+                        break;
+                    }
+                }
+            }
+        }
+        (buf, img)
     }
 
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
@@ -1035,6 +1075,67 @@ mod heap_range_tests {
             best(&mut || join::<std::hash::RandomState>(&mut table.values())),
             best(&mut || join::<std::hash::BuildHasherDefault<crate::host::AddressHash>>(&mut slots.ranges())),
         );
+    }
+
+    #[test]
+    fn table_plan_tracks_per_uav_and_dynamic_writes() {
+        use super::{ResourceType, RootType, TablePlan, UsedResource};
+        use victory_shader::WrittenUavs;
+
+        let mk = |kind: ResourceType, root: RootType, slot: u8, dwords_off: u32| UsedResource {
+            kind,
+            root,
+            table_offset_dwords: dwords_off,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        // idx 0: root UAV (not a table entry)
+        // idx 1: table slot 2, desc 0 (read-only UAV)
+        // idx 2: table slot 2, desc 1 (written buffer UAV)
+        // idx 3: table slot 2, desc 2 (SRV + duplicate UAV at same desc 2: idx 4)
+        // idx 4: table slot 2, desc 2 (written image UAV sharing desc 2)
+        // idx 5: table slot 3, desc 0 (read-only UAV in separate table)
+        let used = [
+            mk(ResourceType::Uav, RootType::Descriptor, 0, 0),
+            mk(ResourceType::Uav, RootType::Table, 2, 0),
+            mk(ResourceType::Uav, RootType::Table, 2, 8),
+            mk(ResourceType::Srv, RootType::Table, 2, 16),
+            mk(ResourceType::Uav, RootType::Table, 2, 16),
+            mk(ResourceType::Uav, RootType::Table, 3, 0),
+        ];
+        let plan = TablePlan::new(&used, &[]);
+        assert_eq!(plan.groups.len(), 2);
+
+        let mut written = WrittenUavs::none();
+        written.buffer_uavs.push(2);
+        written.image_uavs.push(4);
+
+        let g2 = &plan.groups[0];
+        assert_eq!(g2.slot, 2);
+        // Desc 0 (idx 1): read-only UAV -> neither buffer nor image written.
+        assert_eq!(g2.descriptor_uav_writes(0, &written), (false, false));
+        // Desc 1 (idx 2): written buffer UAV.
+        assert_eq!(g2.descriptor_uav_writes(1, &written), (true, false));
+        // Desc 2 (idx 3 SRV + idx 4 image UAV): union detects idx 4's image write!
+        assert_eq!(g2.descriptor_uav_writes(2, &written), (false, true));
+        // Dynamic lookup on table 2 conservatively unions all written UAVs in table 2.
+        assert_eq!(g2.dynamic_uav_writes(&written), (true, true));
+
+        let g3 = &plan.groups[1];
+        assert_eq!(g3.slot, 3);
+        assert_eq!(g3.descriptor_uav_writes(0, &written), (false, false));
+        assert_eq!(g3.dynamic_uav_writes(&written), (false, false));
+
+        // Conservative fallback (`all_buffer_uavs = true`) marks every descriptor and dynamic slot.
+        let all_buf = WrittenUavs {
+            all_buffer_uavs: true,
+            ..WrittenUavs::none()
+        };
+        assert_eq!(g3.descriptor_uav_writes(0, &all_buf), (true, false));
+        assert_eq!(g3.dynamic_uav_writes(&all_buf), (true, false));
     }
 }
 

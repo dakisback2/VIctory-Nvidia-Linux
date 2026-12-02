@@ -2,9 +2,26 @@
 
 use super::*;
 
+/// Whether per-4 KiB `LANDED` frame stamps need to be recorded. Only read by
+/// `landed_lately` under opt-in `VICTORY_FILL_TITLE=1` (and unit tests);
+/// skipping it in default runs avoids ~25,000 atomic touches/frame across 16
+/// landing threads and multi-MiB `LandedPiece` allocations.
+#[inline]
+fn track_landed() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"))
+    }
+}
+
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
-    {
+    if track_landed() {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
         (first..=last).for_each(|page| LANDED.note(page, frame));
@@ -39,12 +56,11 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
     debug_assert!(pages.windows(2).all(|w| w[0] <= w[1]), "landed_beside requires sorted pages");
-    let mut before = Vec::with_capacity(spans.len());
-    let noted;
     // The same pages at other addresses: copies of the memory there have not
-    // what was put in either. Query all spans under a single `VIEWS` lock.
+    // what was put in either. Lock-free fast-reject when unaliased; otherwise
+    // query all spans under a single `VIEWS` lock.
     let elsewhere: Vec<(usize, Vec<usize>)> = elsewhere_spans(spans);
-    {
+    if track_landed() {
         let frame = crate::frame::current();
         for &page in pages {
             LANDED.note(page, frame);
@@ -61,27 +77,30 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
-    {
+    // Fold sorted 4 KiB pages into `(64 KiB block, 16-bit part mask)` outside
+    // the global `JOURNAL` write lock to minimize hold time.
+    let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
+    for &page in pages {
+        let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
+        match blocks.last_mut() {
+            Some((last, parts)) if *last == block => *parts |= part,
+            _ => blocks.push((block, part)),
+        }
+    }
+    let mut before = Vec::with_capacity(blocks.len());
+    let noted = {
         let mut j = journal_mut();
         let now = next_asking();
-        noted = now;
-        let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
-        for &page in pages {
-            let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
-            match blocks.last_mut() {
-                Some((last, parts)) if *last == block => *parts |= part,
-                _ => blocks.push((block, part)),
-            }
-        }
         for (block, parts) in blocks {
             before.push((block, j.note(block, parts, now)));
         }
         for (_, others) in &elsewhere {
-            for other in others {
+            for &other in others {
                 j.note(other / PAGE, WHOLE, now);
             }
         }
-    }
+        now
+    };
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped_all(spans);
     if !elsewhere.is_empty() {
@@ -168,34 +187,52 @@ pub(super) fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<us
     let mut all_written = Vec::new();
     let mut all_publishable = Vec::new();
     let mut all_clean = true;
-    // Process `[first, last)` one 4 MiB shard stripe at a time so concurrent
-    // refresh, landing, heap-sync, and VEH threads run `VirtualProtect` in
-    // parallel across independent shards without global lock contention.
+    // Process `[first, last)` one 4 MiB shard stripe (one 64-block word) at a
+    // time so concurrent refresh, landing, heap-sync, and VEH threads run
+    // `VirtualProtect` in parallel across independent shards.
     let mut cur = first;
+    let mut need: Vec<usize> = Vec::new();
+    let mut deferred_aliases: Vec<(usize, Vec<usize>)> = Vec::new();
     while cur < last {
-        let to = (((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT).min(last);
+        let w = cur >> STRIPE_SHIFT;
+        let word_base = w << STRIPE_SHIFT;
+        let to = (word_base + 64).min(last);
+        let stripe_mask = in_word(word_base, cur, to);
         // Lock-free skip for clean/held stripes: every block with its bit in
         // `PUBLISHED` is guaranteed clean or a known placeholder hole (`held`),
         // so `guard()` has no work to do on `[cur, to)`.
-        if light_on && PUBLISHED.all(cur, to) {
+        if light_on && (PUBLISHED.word_load(w) & stripe_mask) == stripe_mask {
             cur = to;
             continue;
         }
         let s = guard_shard(cur);
         let mut g = guard_lock_timed(s);
-        if g.clean.all(cur, to) {
+        let mut clean_w = g.clean.word(w) & stripe_mask;
+        if clean_w == stripe_mask {
+            if light_on {
+                let missing = clean_w & !PUBLISHED.word_load(w);
+                if missing != 0 {
+                    all_publishable.extend(BitsOf(missing).map(|bit| word_base + bit));
+                }
+            }
             cur = to;
             continue;
         }
         all_clean = false;
-        let unsure: Vec<usize> = g.absent.range(cur..to).filter(|block| !g.held.contains(*block)).collect();
-        if !unsure.is_empty() {
+        let mut absent_w = g.absent.word(w) & stripe_mask;
+        let unsure_w = if absent_w != 0 {
+            absent_w & !g.held.word(w)
+        } else {
+            0
+        };
+        if unsure_w != 0 {
             drop(g);
             let mut came: Vec<(usize, bool)> = Vec::new();
             let mut hold: Vec<usize> = Vec::new();
             let mut uncommitted_until = cur;
             let hold_holes = known_holes();
-            for block in unsure {
+            for bit in BitsOf(unsure_w) {
+                let block = word_base + bit;
                 // One question for the blocks of a region.
                 if block >= uncommitted_until {
                     uncommitted_until = uncommitted_end(block);
@@ -214,9 +251,6 @@ pub(super) fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<us
             for block in hold {
                 if g.absent.contains(block) && !g.held.contains(block) {
                     g.held.insert(block);
-                    if light_on {
-                        all_publishable.push(block);
-                    }
                 }
             }
             for &(block, view) in &came {
@@ -225,41 +259,51 @@ pub(super) fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<us
                     VIEW_BLOCKS.clear(block);
                 }
             }
+            clean_w = g.clean.word(w) & stripe_mask;
+            absent_w = g.absent.word(w) & stripe_mask;
         }
         // The stripe's blocks that are neither clean nor known to be holes.
-        let mut written = Vec::new();
-        for word in cur / 64..to.div_ceil(64) {
-            let known = g.clean.word(word) | g.absent.word(word);
-            written.extend(BitsOf(!known & in_word(word * 64, cur, to)).map(|bit| word * 64 + bit));
+        let written_w = stripe_mask & !(clean_w | absent_w);
+        let mut pub_w = if light_on {
+            (clean_w | (absent_w & g.held.word(w))) & !PUBLISHED.word_load(w)
+        } else {
+            0
+        };
+        if written_w == 0 {
+            if pub_w != 0 {
+                all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
+            }
+            cur = to;
+            continue;
         }
-        let mut deferred_aliases: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut need: Vec<usize> = Vec::new();
-        for &block in &written {
-            if g.protected.contains(block) {
+        let prot_w = g.protected.word(w);
+        need.clear();
+        deferred_aliases.clear();
+        let mut need_mask = 0u64;
+        for bit in BitsOf(written_w) {
+            let block = word_base + bit;
+            if (prot_w >> bit) & 1 != 0 {
                 // Read-only by way of another view of its page, or not clean
                 // because one could not be made so.
-                if g.clean.contains(block) {
-                    continue;
-                }
                 if cover_in_shard(&mut g, s, block, block + 1, &mut deferred_aliases) {
                     g.clean.insert(block);
                     if light_on {
-                        all_publishable.push(block);
+                        pub_w |= 1u64 << bit;
                     }
                 }
             } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
                 need.push(block);
+                need_mask |= 1u64 << bit;
             }
         }
         if !need.is_empty() {
             protect_needed_in_shard(&mut g, s, &need, &mut deferred_aliases);
             if light_on {
-                for &block in &need {
-                    if g.clean.contains(block) || g.held.contains(block) {
-                        all_publishable.push(block);
-                    }
-                }
+                pub_w |= (g.clean.word(w) | g.held.word(w)) & need_mask;
             }
+        }
+        if pub_w != 0 {
+            all_publishable.extend(BitsOf(pub_w).map(|bit| word_base + bit));
         }
         drop(g);
         if !deferred_aliases.is_empty() {
@@ -270,7 +314,7 @@ pub(super) fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<us
                 }
             }
             let mut set = GuardSet::lock_timed(mask);
-            for (block, others) in deferred_aliases {
+            for (block, others) in deferred_aliases.drain(..) {
                 if !set.shard(s).protected.contains(block) {
                     continue;
                 }
@@ -287,7 +331,7 @@ pub(super) fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<us
                 }
             }
         }
-        all_written.extend(written);
+        all_written.extend(BitsOf(written_w).map(|bit| word_base + bit));
         cur = to;
     }
     #[cfg(feature = "diagnostics")]

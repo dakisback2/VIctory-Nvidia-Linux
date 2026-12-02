@@ -107,6 +107,139 @@ impl Drop for WholeView {
     }
 }
 
+/// Lock-free 2-level sparse table mapping each 64 KiB VA block to
+/// `((section_slot_1based as u64) << 40) | (section_offset / K64)` (`0` = unmapped
+/// or unindexed). Lets [`beside`] resolve physical-page views in O(1) without
+/// acquiring `VIEWS.read()` or walking `Views::views` while `xmem` maps/unmaps.
+struct ViewTable([std::sync::atomic::AtomicPtr<ViewTablePiece>; Bits::PIECES]);
+
+type ViewTablePiece = [std::sync::atomic::AtomicU64; Bits::PIECE_BLOCKS];
+
+impl ViewTable {
+    const OFFSET_BITS: u32 = 40;
+    const OFFSET_MASK: u64 = (1u64 << Self::OFFSET_BITS) - 1;
+    const MAX_SLOT_ID: u32 = (1u32 << (64 - Self::OFFSET_BITS)) - 1;
+
+    const fn new() -> Self {
+        ViewTable([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES])
+    }
+
+    #[inline]
+    fn encode(slot_id: u32, offset_pages: u64) -> u64 {
+        debug_assert!(slot_id != 0 && slot_id <= Self::MAX_SLOT_ID);
+        debug_assert!(offset_pages <= Self::OFFSET_MASK);
+        (u64::from(slot_id) << Self::OFFSET_BITS) | (offset_pages & Self::OFFSET_MASK)
+    }
+
+    #[inline]
+    fn load(&self, block: usize) -> u64 {
+        let piece_idx = block / Bits::PIECE_BLOCKS;
+        let Some(place) = self.0.get(piece_idx) else {
+            return 0;
+        };
+        let ptr = place.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: non-null pieces are heap-allocated once and never freed.
+        unsafe { (&*ptr)[block % Bits::PIECE_BLOCKS].load(std::sync::atomic::Ordering::Acquire) }
+    }
+
+    fn get_or_alloc_piece(&self, piece_idx: usize) -> Option<&ViewTablePiece> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let place = self.0.get(piece_idx)?;
+        let ptr = place.load(Acquire);
+        if !ptr.is_null() {
+            // SAFETY: non-null pieces are heap-allocated once and never freed.
+            return Some(unsafe { &*ptr });
+        }
+        // Allocate directly on the heap via `Vec` to avoid placing a 512 KiB
+        // temporary array on the thread stack in debug builds.
+        let mut vec = Vec::with_capacity(Bits::PIECE_BLOCKS);
+        vec.resize_with(Bits::PIECE_BLOCKS, || std::sync::atomic::AtomicU64::new(0));
+        let boxed: Box<ViewTablePiece> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("ViewTablePiece length matches Bits::PIECE_BLOCKS"));
+        let raw = Box::into_raw(boxed);
+        let chosen = match place.compare_exchange(std::ptr::null_mut(), raw, AcqRel, Acquire) {
+            Ok(_) => raw,
+            Err(existing) => {
+                // SAFETY: `raw` was just allocated by us and never published.
+                drop(unsafe { Box::from_raw(raw) });
+                existing
+            }
+        };
+        // SAFETY: non-null pieces are heap-allocated once and never freed.
+        Some(unsafe { &*chosen })
+    }
+
+    fn store_run(&self, first_block: usize, count: usize, slot_id: u32, first_offset_pages: u64) {
+        let last = first_block.saturating_add(count).min(Bits::MAX_BLOCKS);
+        let mut block = first_block;
+        while block < last {
+            let piece_idx = block / Bits::PIECE_BLOCKS;
+            let piece_end = ((piece_idx + 1) * Bits::PIECE_BLOCKS).min(last);
+            let Some(piece) = self.get_or_alloc_piece(piece_idx) else {
+                break;
+            };
+            while block < piece_end {
+                let off = first_offset_pages + (block - first_block) as u64;
+                let entry = if off <= Self::OFFSET_MASK {
+                    Self::encode(slot_id, off)
+                } else {
+                    0
+                };
+                piece[block % Bits::PIECE_BLOCKS].store(entry, std::sync::atomic::Ordering::Release);
+                block += 1;
+            }
+        }
+    }
+
+    fn clear_range(&self, first_block: usize, count: usize) {
+        let last = first_block.saturating_add(count).min(Bits::MAX_BLOCKS);
+        let mut block = first_block;
+        while block < last {
+            let piece_idx = block / Bits::PIECE_BLOCKS;
+            let piece_end = ((piece_idx + 1) * Bits::PIECE_BLOCKS).min(last);
+            let Some(place) = self.0.get(piece_idx) else {
+                break;
+            };
+            let ptr = place.load(std::sync::atomic::Ordering::Acquire);
+            if ptr.is_null() {
+                block = piece_end;
+                continue;
+            }
+            // SAFETY: non-null pieces are heap-allocated once and never freed.
+            let piece = unsafe { &*ptr };
+            while block < piece_end {
+                piece[block % Bits::PIECE_BLOCKS].store(0, std::sync::atomic::Ordering::Release);
+                block += 1;
+            }
+        }
+    }
+}
+
+struct WholeEntry {
+    section: usize,
+    bytes: u64,
+    /// `None`: not mapped yet; `Some(w)`: mapped (or `w.base == 0` if OS refused).
+    whole: Option<Arc<WholeView>>,
+    alive: bool,
+}
+
+/// Separate whole-section mapping registry indexed by monotonic 0-based slot
+/// (`slot_id - 1`), written only when sections are created, lazily mapped once,
+/// or destroyed — never contended by `xmem` view map/unmap (`VIEWS.write()`).
+/// Lock order: `VIEWS` -> `WHOLE_VIEWS` (strictly one-way).
+static WHOLE_VIEWS: std::sync::RwLock<Vec<WholeEntry>> = std::sync::RwLock::new(Vec::new());
+
+static VIEW_TABLE: ViewTable = ViewTable::new();
+
+/// Set if any registered view was not 64 KiB-aligned in address or length
+/// (never occurs for Windows `MapViewOfFile3` views; falls back to `VIEWS.read()`).
+static SUB_BLOCK_VIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
@@ -117,11 +250,8 @@ struct Views {
     pages: HashMap<(usize, u64), ShownAt, BuildHasherDefault<PageHash>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
-    /// Sections by handle: bytes.
-    sections: Vec<(usize, u64)>,
-    /// Our own view of a whole section, by its handle (`base == 0` if the host
-    /// refused to map it), kept behind an `Arc` so active writers pin it alive.
-    whole: Vec<(usize, Arc<WholeView>)>,
+    /// Sections by handle: `(bytes, monotonic_slot_id)`.
+    sections: Vec<(usize, u64, u32)>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -131,7 +261,6 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: HashMap::with_hasher(BuildHasherDefault::new()),
     pages_twice: 0,
     sections: Vec::new(),
-    whole: Vec::new(),
 });
 
 /// Lock-free per-64 KiB-block bitmap of VA blocks currently covered by any
@@ -177,16 +306,30 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 pub fn title_memory_section(section: usize, bytes: u64) {
     let old_whole: Option<Arc<WholeView>> = {
         let mut v = views_mut();
-        v.sections.retain(|s| s.0 != section);
-        // If a closed handle value is reused by the OS, detach and drop the
-        // old `Arc<WholeView>` outside the lock so it unmaps cleanly once any
-        // in-flight reader finishes instead of leaking the VA range forever.
-        let old = v
-            .whole
-            .iter()
-            .position(|w| w.0 == section)
-            .map(|i| v.whole.swap_remove(i).1);
-        v.sections.push((section, bytes));
+        let mut wv = WHOLE_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        let mut old = None;
+        if let Some(pos) = v.sections.iter().position(|s| s.0 == section) {
+            let prev_slot = v.sections.swap_remove(pos).2;
+            if let Some(entry) = prev_slot.checked_sub(1).and_then(|i| wv.get_mut(i as usize)) {
+                entry.alive = false;
+                // If a closed handle value is reused by the OS, detach and drop
+                // the old `Arc<WholeView>` outside locks so it unmaps cleanly
+                // once any in-flight reader finishes.
+                old = entry.whole.take();
+            }
+        }
+        let slot_id = if wv.len() < ViewTable::MAX_SLOT_ID as usize {
+            wv.push(WholeEntry {
+                section,
+                bytes,
+                whole: None,
+                alive: true,
+            });
+            wv.len() as u32
+        } else {
+            0
+        };
+        v.sections.push((section, bytes, slot_id));
         let total: u64 = v.sections.iter().map(|s| s.1).sum();
         SECTIONS_BYTES.store(total, std::sync::atomic::Ordering::Relaxed);
         old
@@ -200,11 +343,18 @@ pub fn title_memory_section(section: usize, bytes: u64) {
 pub fn title_memory_section_gone(section: usize) {
     let whole: Option<Arc<WholeView>> = {
         let mut v = views_mut();
-        v.sections.retain(|s| s.0 != section);
+        let mut wv = WHOLE_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        let mut removed = None;
+        if let Some(pos) = v.sections.iter().position(|s| s.0 == section) {
+            let slot_id = v.sections.swap_remove(pos).2;
+            if let Some(entry) = slot_id.checked_sub(1).and_then(|i| wv.get_mut(i as usize)) {
+                entry.alive = false;
+                removed = entry.whole.take();
+            }
+        }
         let total: u64 = v.sections.iter().map(|s| s.1).sum();
         SECTIONS_BYTES.store(total, std::sync::atomic::Ordering::Relaxed);
-        let at = v.whole.iter().position(|w| w.0 == section);
-        at.map(|i| v.whole.swap_remove(i).1)
+        removed
     };
     drop(whole);
 }
@@ -213,10 +363,14 @@ fn insert_view(v: &mut Views, at: usize, len: usize, section: usize, offset: u64
     if len == 0 {
         return false;
     }
+    if !at.is_multiple_of(K64) || !len.is_multiple_of(K64) {
+        SUB_BLOCK_VIEWS.store(true, std::sync::atomic::Ordering::Release);
+    }
     v.views.insert(at, (len, section, offset));
     let mut aliased = false;
     let max_alias = crate::watch::MANY_VIEWS;
-    for k in 0..len.div_ceil(K64) {
+    let blocks = len.div_ceil(K64);
+    for k in 0..blocks {
         let page_addr = at + k * K64;
         let key = (section, offset + (k * K64) as u64);
         match v.pages.get_mut(&key) {
@@ -243,7 +397,14 @@ fn insert_view(v: &mut Views, at: usize, len: usize, section: usize, offset: u64
             }
         }
     }
-    MAPPED_VIEWS.set_range(at / K64, at.saturating_add(len).div_ceil(K64));
+    let first_block = at / K64;
+    let slot_id = v.sections.iter().find(|s| s.0 == section).map_or(0, |s| s.2);
+    if slot_id != 0 && at.is_multiple_of(K64) && len.is_multiple_of(K64) && offset.is_multiple_of(K64 as u64) {
+        VIEW_TABLE.store_run(first_block, blocks, slot_id, offset / K64 as u64);
+    } else {
+        VIEW_TABLE.clear_range(first_block, blocks);
+    }
+    MAPPED_VIEWS.set_range(first_block, at.saturating_add(len).div_ceil(K64));
     aliased
 }
 
@@ -268,8 +429,11 @@ fn remove_views_in(v: &mut Views, at: usize, len: usize) {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
-        MAPPED_VIEWS.clear_range(base / K64, base.saturating_add(bytes).div_ceil(K64));
-        for k in 0..bytes.div_ceil(K64) {
+        let first_block = base / K64;
+        let blocks = bytes.div_ceil(K64);
+        MAPPED_VIEWS.clear_range(first_block, base.saturating_add(bytes).div_ceil(K64));
+        VIEW_TABLE.clear_range(first_block, blocks);
+        for k in 0..blocks {
             let key = (section, offset + (k * K64) as u64);
             let page = base + k * K64;
             ALIASED_BLOCKS.clear(page / K64);
@@ -555,20 +719,89 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     runs
 }
 
-/// How many bytes of `[at, at + len)` views of physical pages show; `None`
-/// if no view touches it (nothing is mapped there, or memory of another
-/// kind). The runtime's own record of what it mapped: no question to the
-/// host.
+/// Lock-free check whether any `(at, len)` span overlaps an aliased 64 KiB
+/// block (`2..=MANY_VIEWS`), allowing `watch::elsewhere_spans` to skip
+/// allocating and sorting `aligned` on unaliased landing waves.
+#[inline]
+pub(crate) fn any_aliased_spans(spans: &[(usize, usize)]) -> bool {
+    if spans.is_empty() || PAGES_TWICE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    spans.iter().any(|&(at, len)| {
+        len > 0 && ALIASED_BLOCKS.any(at / K64, at.saturating_add(len).div_ceil(K64))
+    })
+}
+
+/// The bytes of `[at, at + len)` that views of physical pages show (`None`:
+/// none, or memory of another kind). Lock-free via [`MAPPED_VIEWS`] for
+/// standard 64 KiB-aligned views, falling back to `VIEWS.read()` otherwise.
 pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
-    if len == 0 || !MAPPED_VIEWS.any(at / K64, at.saturating_add(len).div_ceil(K64)) {
+    if len == 0 {
         return None;
     }
+    let first = at / K64;
+    if !SUB_BLOCK_VIEWS.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(end) = at.checked_add(len)
+        && end <= Bits::MAX_BLOCKS.saturating_mul(K64)
+    {
+        let last = end.div_ceil(K64);
+        if MAPPED_VIEWS.all(first, last) {
+            return Some(len as u64);
+        }
+        if !MAPPED_VIEWS.any(first, last) {
+            return None;
+        }
+        // `last - first >= 2` here (a single block would have matched `all` or `!any`).
+        // Track `has_first` / `has_last` from the exact loaded words so concurrent
+        // view mutations can never underflow head/tail byte subtraction.
+        let mut blocks = 0u64;
+        let mut has_first = false;
+        let mut has_last = false;
+        let last_block = last - 1;
+        let mut block = first;
+        while block < last {
+            if !MAPPED_VIEWS.piece_present(block) {
+                block = ((block / Bits::PIECE_BLOCKS) + 1)
+                    .saturating_mul(Bits::PIECE_BLOCKS)
+                    .min(last);
+                continue;
+            }
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            let bits = MAPPED_VIEWS.word_load(word) & mask;
+            if bits != 0 {
+                blocks += u64::from(bits.count_ones());
+                if block == first && (bits >> (first % 64)) & 1 != 0 {
+                    has_first = true;
+                }
+                if until == last && (bits >> (last_block % 64)) & 1 != 0 {
+                    has_last = true;
+                }
+            }
+            block = until;
+        }
+        if blocks == 0 {
+            return None;
+        }
+        let mut bytes = blocks * K64 as u64;
+        if has_first {
+            bytes -= (at - first * K64) as u64;
+        }
+        if has_last {
+            bytes -= (last * K64 - end) as u64;
+        }
+        return (bytes > 0).then_some(bytes);
+    }
     let end = at.saturating_add(len);
+    if !MAPPED_VIEWS.any(first, end.div_ceil(K64)) {
+        return None;
+    }
     let v = views();
-    let first = v.views.range(..=at).next_back();
+    let first_view = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
     let (mut there, mut any) = (0u64, false);
-    for (&base, view) in first.into_iter().chain(rest) {
+    for (&base, view) in first_view.into_iter().chain(rest) {
         let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
         if from < to {
             there += (to - from) as u64;
@@ -580,17 +813,38 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
 
 /// What of `[at, at + len)` views of physical pages show, in order, pieces
 /// that touch as one: (address, bytes). Empty: nothing, or memory of another
-/// kind.
+/// kind. Lock-free via [`MAPPED_VIEWS`] for standard 64 KiB-aligned views.
 pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
-    if len == 0 || !MAPPED_VIEWS.any(at / K64, at.saturating_add(len).div_ceil(K64)) {
+    if len == 0 {
         return Vec::new();
     }
+    let first = at / K64;
+    if !SUB_BLOCK_VIEWS.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(end) = at.checked_add(len)
+        && end <= Bits::MAX_BLOCKS.saturating_mul(K64)
+    {
+        let last = end.div_ceil(K64);
+        if !MAPPED_VIEWS.any(first, last) {
+            return Vec::new();
+        }
+        return mapped_runs_in_blocks(first, last)
+            .into_iter()
+            .filter_map(|(a, b)| {
+                let from = (a * K64).max(at);
+                let to = (b * K64).min(end);
+                (from < to).then_some((from, to - from))
+            })
+            .collect();
+    }
     let end = at.saturating_add(len);
+    if !MAPPED_VIEWS.any(first, end.div_ceil(K64)) {
+        return Vec::new();
+    }
     let v = views();
-    let first = v.views.range(..=at).next_back();
+    let first_view = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (&base, view) in first.into_iter().chain(rest) {
+    for (&base, view) in first_view.into_iter().chain(rest) {
         let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
         if from >= to {
             continue;
@@ -634,33 +888,58 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
     if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
 }
 
-fn ensure_whole_view(v: &mut Views, section: usize) -> Option<Arc<WholeView>> {
-    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
-        return Some(w.1.clone());
+fn map_whole_entry(entry: &mut WholeEntry) -> Arc<WholeView> {
+    if let Some(ref whole) = entry.whole {
+        return whole.clone();
     }
-    let &(_, bytes) = v.sections.iter().find(|s| s.0 == section)?;
-    // SAFETY: the whole of a section the runtime made and still holds.
-    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    // SAFETY: the whole of a section the runtime made and still holds (`entry.alive`).
+    let base = unsafe { mem::MapViewOfFile(entry.section as _, mem::FILE_MAP_WRITE, 0, 0, entry.bytes as usize) }.Value as usize;
     if base == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
     }
     let whole = Arc::new(WholeView { base });
-    v.whole.push((section, whole.clone()));
-    Some(whole)
+    entry.whole = Some(whole.clone());
+    whole
+}
+
+fn whole_for_slot(slot_idx: usize) -> Option<Arc<WholeView>> {
+    {
+        let wv = WHOLE_VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        let entry = wv.get(slot_idx)?;
+        if !entry.alive {
+            return None;
+        }
+        if let Some(ref whole) = entry.whole {
+            return Some(whole.clone());
+        }
+    }
+    let mut wv = WHOLE_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    let entry = wv.get_mut(slot_idx)?;
+    if !entry.alive {
+        return None;
+    }
+    Some(map_whole_entry(entry))
+}
+
+fn whole_for_section(section: usize) -> Option<Arc<WholeView>> {
+    {
+        let wv = WHOLE_VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = wv.iter().rev().find(|e| e.alive && e.section == section)
+            && let Some(ref whole) = entry.whole
+        {
+            return Some(whole.clone());
+        }
+    }
+    let mut wv = WHOLE_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    let entry = wv.iter_mut().rev().find(|e| e.alive && e.section == section)?;
+    Some(map_whole_entry(entry))
 }
 
 /// Returns (mapping lazily on first use) a refcounted whole-section view of
 /// `section`, shared with [`beside`] so HLE DirectStorage and GPU landings
 /// reuse a single VA mapping per physical-page section.
 pub fn title_memory_section_window(section: usize) -> Option<SectionWindow> {
-    {
-        let v = views();
-        if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
-            return (w.1.base != 0).then(|| SectionWindow(w.1.clone()));
-        }
-    }
-    let mut v = views_mut();
-    let whole = ensure_whole_view(&mut v, section)?;
+    let whole = whole_for_section(section)?;
     (whole.base != 0).then_some(SectionWindow(whole))
 }
 
@@ -674,25 +953,47 @@ pub fn title_memory_section_window(section: usize) -> Option<SectionWindow> {
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<(usize, Arc<WholeView>)> {
     let first = at / K64;
-    let last = at.saturating_add(len.max(1)).div_ceil(K64);
+    let end = at.saturating_add(len.max(1));
+    let last = end.div_ceil(K64);
     if !MAPPED_VIEWS.all(first, last) {
         return None;
     }
-    let known = {
+    // Fast path: lock-free `VIEW_TABLE` + `WHOLE_VIEWS.read()`, bypassing
+    // `VIEWS.read()` and `BTreeMap` traversal completely so `xmem` view
+    // mapping/unmapping never stalls concurrent `victory-land` workers.
+    if !SUB_BLOCK_VIEWS.load(std::sync::atomic::Ordering::Acquire) && last <= Bits::MAX_BLOCKS {
+        let slot0 = VIEW_TABLE.load(first);
+        if slot0 != 0 {
+            let slot_bits = slot0 & !ViewTable::OFFSET_MASK;
+            let off_pages = slot0 & ViewTable::OFFSET_MASK;
+            let mut contiguous = off_pages
+                .checked_add((last - first - 1) as u64)
+                .is_some_and(|max_off| max_off <= ViewTable::OFFSET_MASK);
+            if contiguous {
+                for k in 1..(last - first) {
+                    if VIEW_TABLE.load(first + k) != (slot_bits | (off_pages + k as u64)) {
+                        contiguous = false;
+                        break;
+                    }
+                }
+            }
+            if !contiguous {
+                return None;
+            }
+            let slot_idx = ((slot0 >> ViewTable::OFFSET_BITS) as usize).checked_sub(1)?;
+            let whole = whole_for_slot(slot_idx)?;
+            let offset = (off_pages as usize).checked_mul(K64)?.checked_add(at % K64)?;
+            return (whole.base != 0).then(|| (whole.base + offset, whole));
+        }
+    }
+    let (section, offset) = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1.clone(), offset))
+        (section, offset)
     };
-    if let Some((whole, offset)) = known {
-        return (whole.base != 0).then(|| (whole.base + offset as usize, whole));
-    }
-    let mut v = views_mut();
-    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
-        return None;
-    };
-    let whole = ensure_whole_view(&mut v, section)?;
+    let whole = whole_for_section(section)?;
     (whole.base != 0).then(|| (whole.base + offset as usize, whole))
 }
 
@@ -817,5 +1118,56 @@ mod tests {
         assert!(mapped_runs_in_blocks(Bits::MAX_BLOCKS, usize::MAX).is_empty());
         let all = mapped_runs_in_blocks(0, usize::MAX);
         assert!(all.iter().all(|&(a, b)| a < b && b <= Bits::MAX_BLOCKS));
+    }
+
+    #[test]
+    fn lock_free_view_table_resolves_beside_and_rejects_scattered_or_gone_sections() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        const SIZE: usize = 3 * K64;
+        // SAFETY: creating a temporary anonymous pagefile-backed section for testing.
+        let handle = unsafe {
+            mem::CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                mem::PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+        let section = handle as usize;
+        let base = 0x7_9000_0000usize;
+        title_memory_section(section, SIZE as u64);
+        // Contiguous run across two adjacent views: offset 0..K64 then K64..2*K64.
+        title_memory_view(base, K64, section, 0);
+        title_memory_view(base + K64, K64, section, K64 as u64);
+        // Non-contiguous third view pointing back to offset 0.
+        title_memory_view(base + 2 * K64, K64, section, 0);
+
+        let (addr0, hold0) = beside(base + 128, 64).expect("single-block view resolves via VIEW_TABLE");
+        let (addr_span, hold_span) = beside(base + K64 - 32, 64).expect("contiguous two-view run resolves");
+        assert_eq!(addr_span, addr0 - 128 + K64 - 32);
+        // Scattered run across non-contiguous offsets must return None.
+        assert!(beside(base + K64, 2 * K64).is_none());
+
+        // Writing through `beside` must be visible via the shared section window.
+        let win = title_memory_section_window(section).expect("shared section window");
+        assert_eq!(win.base() + 128, addr0);
+        // SAFETY: `addr0` lies inside our mapped section pinned by `hold0`.
+        unsafe { (addr0 as *mut u8).write(0x5a) };
+        // SAFETY: `win.base() + 128` aliases the exact same byte.
+        assert_eq!(unsafe { ((win.base() + 128) as *const u8).read() }, 0x5a);
+
+        // Detaching the section invalidates future `beside` lookups while
+        // existing `hold0`/`hold_span`/`win` keep their mapping valid until drop.
+        title_memory_section_gone(section);
+        assert!(beside(base + 128, 64).is_none());
+        drop(hold0);
+        drop(hold_span);
+        drop(win);
+        views_gone(base, SIZE);
+        // SAFETY: closing our temporary test section handle.
+        unsafe { CloseHandle(handle) };
     }
 }

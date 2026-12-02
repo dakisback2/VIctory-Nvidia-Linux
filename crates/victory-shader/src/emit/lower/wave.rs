@@ -1170,6 +1170,7 @@ impl<'a> Lower<'a> {
         self.s.m.store(at, ptr, mine);
         let store_inst = self.s.m.last_inst(at);
         self.group_sync(at);
+        let read_bar = self.s.m.last_inst(at);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
         let p0 = self.s.m.element(at, lds, pair);
@@ -1182,6 +1183,15 @@ impl<'a> Lower<'a> {
             let bar_inst = self.s.m.last_inst(at);
             self.trailing_exchange_barriers
                 .push((at, store_inst, at, bar_inst));
+            if let (V::Inst(lo_id), V::Inst(hi_id)) = (lo, hi) {
+                self.exchange_sites.push(super::super::bitcode::ExchangeSite {
+                    block: at,
+                    stores: vec![store_inst],
+                    read_barrier: read_bar,
+                    loads: vec![lo_id, hi_id],
+                    trail_barrier: bar_inst,
+                });
+            }
         }
         (lo, hi)
     }
@@ -1216,10 +1226,12 @@ impl<'a> Lower<'a> {
         let lds = self.s.lds();
         let pw0 = self.s.m.element(at, lds, idx0);
         self.s.m.store(at, pw0, mine0);
-        let store_inst = self.s.m.last_inst(at);
+        let store_inst0 = self.s.m.last_inst(at);
         let pw1 = self.s.m.element(at, lds, idx1);
         self.s.m.store(at, pw1, mine1);
+        let store_inst1 = self.s.m.last_inst(at);
         self.group_sync(at);
+        let read_bar = self.s.m.last_inst(at);
         let one = self.s.m.i32(1);
         let three = self.s.m.i32(3);
         let k1 = self.s.m.bin(at, Bin::Add, quad, one);
@@ -1236,7 +1248,16 @@ impl<'a> Lower<'a> {
         self.group_sync(at);
         let bar_inst = self.s.m.last_inst(at);
         self.trailing_exchange_barriers
-            .push((at, store_inst, at, bar_inst));
+            .push((at, store_inst0, at, bar_inst));
+        if let (V::Inst(l0), V::Inst(h0), V::Inst(l1), V::Inst(h1)) = (lo0, hi0, lo1, hi1) {
+            self.exchange_sites.push(super::super::bitcode::ExchangeSite {
+                block: at,
+                stores: vec![store_inst0, store_inst1],
+                read_barrier: read_bar,
+                loads: vec![l0, h0, l1, h1],
+                trail_barrier: bar_inst,
+            });
+        }
         ((lo0, hi0), (lo1, hi1))
     }
 

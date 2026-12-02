@@ -256,10 +256,11 @@ impl Journal {
             return before;
         }
         let all = self.parts.entry(page).or_insert([before; PARTS]);
-        for (k, at) in all.iter_mut().enumerate() {
-            if parts >> k & 1 != 0 {
-                *at = now;
-            }
+        let mut m = parts;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            all[k] = now;
         }
         before
     }
@@ -1104,7 +1105,7 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 
 /// Batched [`elsewhere`] over `(at, len)` spans, acquiring `VIEWS` at most once.
 fn elsewhere_spans(spans: &[(usize, usize)]) -> Vec<(usize, Vec<usize>)> {
-    if !view_guard() || spans.is_empty() {
+    if !view_guard() || !crate::views::any_aliased_spans(spans) {
         return Vec::new();
     }
     let mut aligned: Vec<(usize, usize)> = Vec::with_capacity(spans.len());

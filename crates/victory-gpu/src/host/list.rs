@@ -157,6 +157,7 @@ impl HostList {
         self.plane_clobbered.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
+        self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if let Some(slot) = self.place_cbv.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             slot.3 = 0;
         }
@@ -1335,9 +1336,18 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
-    /// The host address of the list's indirect-work budget, zeroed at each
-    /// submission of the list from the first use after a reset on.
-    pub(crate) fn budget(&self) -> Option<u64> {
+    /// Returns this list as [`ID3D12GraphicsCommandList7`] when Enhanced
+    /// Barriers are supported on the host device so indirect clamp barriers
+    /// and list-close cleanup stay strictly consistent on every buffer.
+    #[inline]
+    pub(crate) fn enhanced_list7(&self) -> Option<ID3D12GraphicsCommandList7> {
+        place::enhanced_list7(host()?, &self.list)
+    }
+
+    /// The host resource and GPU address of the list's indirect-work budget,
+    /// zeroed at each submission from the first use after a reset on, together
+    /// with whether an earlier clamp in this recording already initialized it.
+    pub(crate) fn budget_target(&self) -> Option<(&ID3D12Resource, u64, bool)> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -1347,7 +1357,8 @@ impl HostList {
             .as_ref()?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
-        if !deferred.budget_zeroed {
+        let already_used = deferred.budget_zeroed;
+        if !already_used {
             deferred.budget_zeroed = true;
             let at = *data;
             // SAFETY: the list's own mapped words, written before it runs.
@@ -1374,8 +1385,9 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        let target = card.unwrap_or(buffer);
+        // SAFETY: a live buffer owned by `self`.
+        Some((target, unsafe { target.GetGPUVirtualAddress() }, already_used))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -1391,7 +1403,7 @@ impl HostList {
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
-    /// copy of the budget: common, written as a copy, then left for
+    /// copy of the budget: written as a copy, then synchronized for compute
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     pub(super) fn zero_card_budget(&self, card: &ID3D12Resource) {
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
@@ -1403,6 +1415,31 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        if let Some(list7) = self.enhanced_list7() {
+            // SAFETY: an open list; `card` stays in `COMMON` under Enhanced
+            // Barriers, written via `WriteBufferImmediate` (`COPY`/`COPY_DEST`)
+            // and synchronized for compute UAV access.
+            unsafe {
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                let barrier = D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    pResource: std::mem::transmute_copy(card),
+                    Offset: 0,
+                    Size: u64::MAX,
+                };
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: &barrier,
+                    },
+                }]);
+            }
+            return;
+        }
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording (implicitly promoted to
         // `COPY_DEST` by `WriteBufferImmediate` in D3D12).
@@ -1428,6 +1465,30 @@ impl HostList {
         else {
             return;
         };
+        if let Some(list7) = self.enhanced_list7() {
+            // SAFETY: an open list; both buffers are the list's own and stay in
+            // `COMMON` under Enhanced Barriers.
+            unsafe {
+                let barrier = D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    pResource: std::mem::transmute_copy(card),
+                    Offset: 0,
+                    Size: u64::MAX,
+                };
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: &barrier,
+                    },
+                }]);
+                self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            }
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -1531,11 +1592,13 @@ impl HostList {
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
+    /// When Enhanced Barriers are active, batch scratch buffers stay in
+    /// `COMMON` throughout the recording, so only the slot counter resets.
     pub(super) fn batches_common(&self) {
         const RING: usize = 4;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let n = std::mem::take(&mut args.1) as usize;
-        if n == 0 {
+        if n == 0 || self.enhanced_list7().is_some() {
             return;
         }
         let bank = (n - 1) / (RING * BATCHES as usize);
@@ -1557,7 +1620,8 @@ impl HostList {
     /// list's first clamp expects it. Done before the list closes and before
     /// a bigger scratch buffer replaces it: one barrier per list (where
     /// there was one per indirect execution), and the list ends as it
-    /// begins however it is submitted.
+    /// begins however it is submitted. When Enhanced Barriers are active,
+    /// `scratch` stays in `COMMON` and needs no trailing transition.
     pub(super) fn indirect_common(&self, scratch: &ID3D12Resource) {
         {
             let mut deferred = self.deferred();
@@ -1565,6 +1629,9 @@ impl HostList {
                 return;
             }
             deferred.indirect_readable = 0;
+        }
+        if self.enhanced_list7().is_some() {
+            return;
         }
         let barrier = transition(
             scratch,

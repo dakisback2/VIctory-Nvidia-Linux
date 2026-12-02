@@ -549,6 +549,15 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+/// Maximum consecutive pure-BCPACK requests popped as one mini-batch per worker
+/// to amortize `scheduler.lanes` locking and feed `bcpack::decode_batch`.
+const BCPACK_BATCH_MAX: usize = 8;
+/// Maximum per-request destination bytes eligible for mini-batching (larger
+/// textures fan out 1-per-worker across the full worker pool).
+const BCPACK_BATCH_ITEM_MAX: u32 = 256 << 10;
+/// Maximum total destination bytes across one mini-batch.
+const BCPACK_BATCH_BYTES_MAX: usize = 1 << 20;
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -559,6 +568,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Number of threads currently blocked on `Scheduler::finished`.
+    finished_waiters: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -625,6 +636,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    finished_waiters: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -656,6 +668,13 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_finished<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        lanes.finished_waiters += 1;
+        let mut lanes = self.finished.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
+        lanes
     }
 }
 
@@ -737,48 +756,90 @@ pub(crate) mod stream_log {
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
+/// A worker: runs the next read (or pure-BCPACK mini-batch) of the most
+/// deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let mut batch: Vec<Job> = Vec::with_capacity(BCPACK_BATCH_MAX);
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        lanes.start_batch(&mut batch);
+        if batch.is_empty() {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
-        };
+        }
         drop(lanes);
         let started = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
-        let traced = Traced::start(&job);
-        let result = execute(&job.request);
-        #[cfg(feature = "diagnostics")]
-        stream_log::request(&job, started, &result);
-        #[cfg(feature = "diagnostics")]
-        if let Some(traced) = traced {
-            traced.end(&job, &result);
+        if batch.len() == 1 {
+            let job = &mut batch[0];
+            #[cfg(feature = "diagnostics")]
+            let traced = Traced::start(job);
+            let result = execute(&job.request);
+            #[cfg(feature = "diagnostics")]
+            stream_log::request(job, started, &result);
+            #[cfg(feature = "diagnostics")]
+            if let Some(traced) = traced {
+                traced.end(job, &result);
+            }
+            // Release the file COM ref outside `scheduler.lock()` so `CloseHandle`
+            // never runs under the scheduler mutex.
+            drop(job.file.take());
+            let elapsed = started.elapsed();
+            lanes = scheduler.lock();
+            lanes.finish(job, result);
+            lanes.count(job, started, elapsed);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            let traced: Vec<Option<Traced>> = batch.iter().map(Traced::start).collect();
+            let results = execute_bcpack_batch(&batch);
+            #[cfg(feature = "diagnostics")]
+            for ((job, result), tr) in batch.iter().zip(&results).zip(traced) {
+                stream_log::request(job, started, result);
+                if let Some(tr) = tr {
+                    tr.end(job, result);
+                }
+            }
+            for job in &mut batch {
+                drop(job.file.take());
+            }
+            let elapsed = started.elapsed();
+            let per_job = elapsed / batch.len() as u32;
+            lanes = scheduler.lock();
+            for (job, result) in batch.iter().zip(results) {
+                lanes.finish(job, result);
+                lanes.count(job, started, per_job);
+            }
         }
-        // Release the file COM ref outside `scheduler.lock()` so `CloseHandle`
-        // never runs under the scheduler mutex.
-        drop(job.file.take());
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            scheduler.finished.notify_all();
+        }
     }
+}
+
+/// Whether `r` is eligible to join a pure-BCPACK mini-batch for `bcpack::decode_batch`.
+fn is_batchable_bcpack(r: &Request) -> bool {
+    r.options & BCPACK != 0
+        && r.options & ZLIB == 0
+        && r.options & !(BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) == 0
+        && !r.source.is_null()
+        && !r.destination.is_null()
+        && r.destination_size > 0
+        && r.destination_size <= BCPACK_BATCH_ITEM_MAX
+        && r.source_size <= BCPACK_BATCH_ITEM_MAX * 2
 }
 
 impl Lanes {
     /// Counts a finished request; every 5 s a debug line sums them up.
-    fn count(&mut self, job: &Job, started: std::time::Instant) {
+    fn count(&mut self, job: &Job, started: std::time::Instant, elapsed_job: std::time::Duration) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
-        *busy += started.elapsed();
+        *busy += elapsed_job;
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
-            self.bcpack.1 += started.elapsed();
+            self.bcpack.1 += elapsed_job;
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
@@ -800,6 +861,81 @@ impl Lanes {
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
+        }
+    }
+
+    /// Starts one job via [`Self::start`], and if it is a small pure-BCPACK
+    /// request, opportunistically pulls up to [`BCPACK_BATCH_MAX`] consecutive
+    /// eligible pure-BCPACK jobs from the same lane before any status barrier
+    /// so the worker amortizes scheduler locks and runs `bcpack::decode_batch`.
+    fn start_batch(&mut self, out: &mut Vec<Job>) {
+        out.clear();
+        let Some(first) = self.start() else {
+            return;
+        };
+        let lane_id = first.lane;
+        let first_req = first.request;
+        out.push(first);
+        if !is_batchable_bcpack(&first_req) {
+            return;
+        }
+        let mut total_dst = first_req.destination_size as usize;
+        let first_mode = first_req.options & (PAGE_DESTINATION | MEMORY_SOURCE);
+        let Some(lane) = self.lanes.get_mut(&lane_id) else {
+            return;
+        };
+        // Leave half of any waiting reads in the lane so sibling persistent
+        // workers always stay parallel instead of starving on small bursts.
+        let batch_cap = (1 + lane.reads.len() / 2).min(BCPACK_BATCH_MAX);
+        let class = lane.class;
+        let status_seq = lane.statuses.front().map_or(u64::MAX, |s| s.0);
+        while out.len() < batch_cap {
+            let Some(&(seq, ref read)) = lane.reads.front() else {
+                break;
+            };
+            if seq >= status_seq
+                || !is_batchable_bcpack(&read.request)
+                || (read.request.options & (PAGE_DESTINATION | MEMORY_SOURCE)) != first_mode
+            {
+                break;
+            }
+            let dst = read.request.destination_size as usize;
+            if total_dst + dst > BCPACK_BATCH_BYTES_MAX {
+                break;
+            }
+            let staging = staging_bytes(&read.request);
+            if self.staged > 0 && self.staged + staging > self.staging {
+                break;
+            }
+            let Some((
+                seq,
+                Read {
+                    request,
+                    file,
+                    #[cfg(feature = "diagnostics")]
+                    note,
+                },
+            )) = lane.reads.pop_front()
+            else {
+                break;
+            };
+            lane.running.insert(seq);
+            self.staged += staging;
+            let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+            self.now = self.clock[class];
+            self.clock[class] += size * COST[class];
+            self.lane_now[class] = lane.clock;
+            lane.clock += size;
+            total_dst += dst;
+            out.push(Job {
+                lane: lane_id,
+                seq,
+                request,
+                file,
+                #[cfg(feature = "diagnostics")]
+                note,
+                staging,
+            });
         }
     }
 
@@ -978,13 +1114,12 @@ fn close_lane(id: u64) {
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1374,10 +1509,7 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1402,7 +1534,11 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
-    scheduler.work.notify_all();
+    if pending == 1 {
+        scheduler.work.notify_one();
+    } else if pending > 1 {
+        scheduler.work.notify_all();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1520,6 +1656,237 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// Destination held open across a `bcpack::decode_batch` call.
+enum BatchDest<W> {
+    Plain {
+        ptr: *mut u8,
+        len: usize,
+        writing: W,
+    },
+    Pages {
+        window: super::xmem::PageWindow,
+        pages: Vec<usize>,
+        offset: usize,
+        len: usize,
+        list: *const usize,
+    },
+}
+
+impl<W> BatchDest<W> {
+    /// Returns the exclusive writable byte slice for this destination.
+    ///
+    /// # Safety
+    /// Caller has verified all `BatchDest` spans in the active batch are
+    /// pairwise disjoint and disjoint from every `MEMORY_SOURCE` slice.
+    unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            // SAFETY: caller validated `[ptr, ptr + len)` is title destination
+            // memory disjoint from all other items in this batch.
+            BatchDest::Plain { ptr, len, .. } => unsafe { std::slice::from_raw_parts_mut(*ptr, *len) },
+            BatchDest::Pages { window, .. } => window.bytes(),
+        }
+    }
+}
+
+enum BatchSrc {
+    Mem(*const u8, usize),
+    Scratch(usize, usize),
+}
+
+struct BatchItem<W> {
+    job_idx: usize,
+    bc: u8,
+    dest: BatchDest<W>,
+    src: BatchSrc,
+    active: bool,
+}
+
+fn spans_overlap(claimed: &[(usize, usize)], start: usize, end: usize) -> bool {
+    claimed.iter().any(|&(a, b)| a < end && start < b)
+}
+
+/// Executes a mini-batch of consecutive pure-BCPACK requests via
+/// `victory_formats::bcpack::decode_batch`, proving destination non-overlap
+/// ahead of forming simultaneous `&mut [u8]` slices and falling back per
+/// request on scattered physical pages, overlaps, or decode errors so every
+/// request still reports its exact individual `HRESULT`.
+fn execute_bcpack_batch(batch: &[Job]) -> Vec<Result<(), HRESULT>> {
+    let tables = match bcpack_tables() {
+        Ok(t) => t,
+        Err(hr) => return vec![Err(hr); batch.len()],
+    };
+    let mut results: Vec<Option<Result<(), HRESULT>>> = vec![None; batch.len()];
+    let mut fallback: Vec<usize> = Vec::new();
+    let mut claimed: Vec<(usize, usize)> = Vec::with_capacity(batch.len());
+    let mut claimed_srcs: Vec<(usize, usize)> = Vec::new();
+    let mut items = Vec::with_capacity(batch.len());
+    let mut total_file_src = 0usize;
+
+    for (job_idx, job) in batch.iter().enumerate() {
+        let req = &job.request;
+        let bc = ((req.options & BCPACK) >> 1) as u8;
+        let len = req.destination_size as usize;
+        let src_len = req.source_size as usize;
+        let mem_src = if req.options & MEMORY_SOURCE != 0 {
+            let s_start = req.source as usize;
+            let Some(s_end) = s_start.checked_add(src_len) else {
+                fallback.extend(job_idx..batch.len());
+                break;
+            };
+            if spans_overlap(&claimed, s_start, s_end) {
+                fallback.extend(job_idx..batch.len());
+                break;
+            }
+            Some((s_start, s_end))
+        } else {
+            None
+        };
+        let dest = if req.options & PAGE_DESTINATION == 0 {
+            let start = req.destination as usize;
+            let Some(end) = start.checked_add(len) else {
+                fallback.extend(job_idx..batch.len());
+                break;
+            };
+            if spans_overlap(&claimed, start, end)
+                || spans_overlap(&claimed_srcs, start, end)
+                || mem_src.is_some_and(|(s_start, s_end)| s_start < end && start < s_end)
+            {
+                fallback.extend(job_idx..batch.len());
+                break;
+            }
+            let writing = victory_gpu::kernel_writing(start, len);
+            claimed.push((start, end));
+            BatchDest::Plain {
+                ptr: req.destination.cast::<u8>(),
+                len,
+                writing,
+            }
+        } else {
+            let offset = (req.page_offset & 0xffff) as usize;
+            let list = req.destination.cast();
+            let pages = page_list(list, offset, len);
+            let Some(mut window) = super::xmem::page_window(&pages, offset, len) else {
+                fallback.extend(job_idx..batch.len());
+                break;
+            };
+            let slice = window.bytes();
+            let start = slice.as_ptr() as usize;
+            let end = start.saturating_add(slice.len());
+            if spans_overlap(&claimed, start, end)
+                || spans_overlap(&claimed_srcs, start, end)
+                || mem_src.is_some_and(|(s_start, s_end)| s_start < end && start < s_end)
+            {
+                drop(window);
+                fallback.extend(job_idx..batch.len());
+                break;
+            }
+            claimed.push((start, end));
+            BatchDest::Pages {
+                window,
+                pages,
+                offset,
+                len,
+                list,
+            }
+        };
+        let src = if let Some((s_start, s_end)) = mem_src {
+            claimed_srcs.push((s_start, s_end));
+            BatchSrc::Mem(req.source.cast::<u8>(), src_len)
+        } else {
+            let off = total_file_src;
+            total_file_src = total_file_src.saturating_add(src_len);
+            BatchSrc::Scratch(off, src_len)
+        };
+        items.push(BatchItem {
+            job_idx,
+            bc,
+            dest,
+            src,
+            active: true,
+        });
+    }
+
+    if !items.is_empty() {
+        let decode_ok = with_scratch(&SRC_SCRATCH, total_file_src, |scratch| {
+            for item in &mut items {
+                if let BatchSrc::Scratch(off, src_len) = item.src
+                    && let Err(hr) = read_into(&batch[item.job_idx].request, &mut scratch[off..off + src_len])
+                {
+                    results[item.job_idx] = Some(Err(hr));
+                    item.active = false;
+                }
+            }
+            let mut decode_jobs: Vec<(u8, &[u8], &mut [u8])> = Vec::with_capacity(items.len());
+            for item in &mut items {
+                if !item.active {
+                    continue;
+                }
+                let src_slice: &[u8] = match item.src {
+                    // SAFETY: title memory source stays valid until completion
+                    // and was verified disjoint from all batch destinations.
+                    BatchSrc::Mem(ptr, src_len) => unsafe { std::slice::from_raw_parts(ptr, src_len) },
+                    BatchSrc::Scratch(off, src_len) => &scratch[off..off + src_len],
+                };
+                // SAFETY: all `BatchDest` ranges in `items` were proven pairwise
+                // disjoint and disjoint from every `MEMORY_SOURCE`.
+                let dst_slice = unsafe { item.dest.as_mut_slice() };
+                decode_jobs.push((item.bc, src_slice, dst_slice));
+            }
+            if decode_jobs.is_empty() {
+                return Ok(());
+            }
+            // Run inline (`max_threads = 1`): parallelism across batches is
+            // provided by the persistent `dstorage` worker pool without
+            // spawning ephemeral OS threads per mini-batch.
+            bcpack::decode_batch(&mut decode_jobs, tables, 1)
+        });
+        match decode_ok {
+            Ok(()) => {
+                for item in items {
+                    if !item.active {
+                        continue;
+                    }
+                    match item.dest {
+                        BatchDest::Plain { ptr, len, writing } => {
+                            victory_gpu::title_memory_written(ptr as usize, len, false);
+                            drop(writing);
+                            results[item.job_idx] = Some(Ok(()));
+                        }
+                        BatchDest::Pages {
+                            window,
+                            pages,
+                            offset,
+                            len,
+                            list,
+                        } => {
+                            drop(window);
+                            super::xmem::pages_written(&pages, offset, len);
+                            if list_unchanged(list, offset, len, &pages) {
+                                results[item.job_idx] = Some(Ok(()));
+                            } else {
+                                fallback.push(item.job_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for item in items {
+                    if item.active {
+                        fallback.push(item.job_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    fallback.sort_unstable();
+    for idx in fallback {
+        results[idx] = Some(execute(&batch[idx].request));
+    }
+    results.into_iter().map(|r| r.unwrap_or(Ok(()))).collect()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -2311,6 +2678,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            finished_waiters: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2489,6 +2857,92 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    fn test_job(req: Request) -> Job {
+        Job {
+            lane: 0,
+            seq: 0,
+            request: req,
+            file: None,
+            #[cfg(feature = "diagnostics")]
+            note: Note::default(),
+            staging: 0,
+        }
+    }
+
+    #[test]
+    fn bcpack_batch_decodes_multiple_requests_and_isolates_corrupt_item() {
+        with_test_tables();
+        let mut contents = Vec::new();
+        contents.extend_from_slice(&BC4_STREAM);
+        let bad_offset = contents.len() as u64;
+        contents.extend_from_slice(&[0xffu8; 88]);
+        let (_dir, file) = file_with(&contents);
+        // Direct batch test: 4 valid requests succeed in one `decode_batch` pass,
+        // and a corrupt sibling isolates to `Err(INVALID_DATA)` while others pass.
+        let mut direct_outs = [[0u8; 16]; 4];
+        let direct_jobs: Vec<Job> = direct_outs
+            .iter_mut()
+            .map(|out| test_job(request(4 << 1, out.as_mut_ptr().cast(), 16, file, 0, 88)))
+            .collect();
+        assert_eq!(execute_bcpack_batch(&direct_jobs), vec![Ok(()); 4]);
+        for out in &direct_outs {
+            assert_eq!(*out, bc4_blocks());
+        }
+        let mut ok_a = [0u8; 16];
+        let mut bad = [0u8; 16];
+        let mut ok_b = [0u8; 16];
+        let mixed_jobs = vec![
+            test_job(request(4 << 1, ok_a.as_mut_ptr().cast(), 16, file, 0, 88)),
+            test_job(request(4 << 1, bad.as_mut_ptr().cast(), 16, file, bad_offset, 88)),
+            test_job(request(4 << 1, ok_b.as_mut_ptr().cast(), 16, file, 0, 88)),
+        ];
+        assert_eq!(
+            execute_bcpack_batch(&mixed_jobs),
+            vec![Ok(()), Err(INVALID_DATA), Ok(())]
+        );
+        assert_eq!(ok_a, bc4_blocks());
+        assert_eq!(ok_b, bc4_blocks());
+
+        // End-to-end queued burst through `Lanes::start_batch`.
+        let (queue, array) = (new_queue(0), status_array(2));
+        let mut outs = [[0u8; 16]; 8];
+        for out in &mut outs {
+            enqueue(queue, &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 0, 88));
+        }
+        enqueue_status(queue, array, 0);
+        let mut q_ok = [0u8; 16];
+        let mut q_bad = [0u8; 16];
+        enqueue(queue, &request(4 << 1, q_ok.as_mut_ptr().cast(), 16, file, 0, 88));
+        enqueue(queue, &request(4 << 1, q_bad.as_mut_ptr().cast(), 16, file, bad_offset, 88));
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(wait(array, 1), INVALID_DATA);
+        for out in &outs {
+            assert_eq!(*out, bc4_blocks());
+        }
+        assert_eq!(q_ok, bc4_blocks());
+    }
+
+    #[test]
+    fn bcpack_batch_handles_overlapping_destinations_safely() {
+        with_test_tables();
+        let (_dir, file) = file_with(&BC4_STREAM);
+        let mut shared = [0u8; 16];
+        let mut trailing = [0u8; 16];
+        // Direct batch test with identical overlapping destinations plus a
+        // trailing item: overlap detector must split into sequential fallback
+        // without forming aliasing `&mut [u8]` slices.
+        let jobs = vec![
+            test_job(request(4 << 1, shared.as_mut_ptr().cast(), 16, file, 0, 88)),
+            test_job(request(4 << 1, shared.as_mut_ptr().cast(), 16, file, 0, 88)),
+            test_job(request(4 << 1, trailing.as_mut_ptr().cast(), 16, file, 0, 88)),
+        ];
+        assert_eq!(execute_bcpack_batch(&jobs), vec![Ok(()); 3]);
+        assert_eq!(shared, bc4_blocks());
+        assert_eq!(trailing, bc4_blocks());
     }
 
     #[test]

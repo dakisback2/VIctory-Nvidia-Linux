@@ -202,6 +202,96 @@ impl Canvas {
         &self.pixels
     }
 
+    /// Encodes the active `(active_w, active_h)` overlay panel as a straight-alpha
+    /// 8-bit RGBA PNG (un-premultiplying alpha so transparent rounded corners and
+    /// panel translucency are preserved losslessly).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn encode_png(&self) -> Vec<u8> {
+        let (w, h) = (self.active_w, self.active_h);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let stride = (MAX_TEX_W * 4) as usize;
+        let row_bytes = (w * 4) as usize;
+        let mut raw = Vec::with_capacity((row_bytes + 1) * h as usize);
+        for y in 0..h as usize {
+            raw.push(0); // PNG filter type 0 (None)
+            let row = &self.pixels[y * stride..y * stride + row_bytes];
+            for px in row.as_chunks::<4>().0 {
+                let a = px[3];
+                if a == 0 {
+                    raw.extend_from_slice(&[0, 0, 0, 0]);
+                } else if a == 255 {
+                    raw.extend_from_slice(px);
+                } else {
+                    let au = u32::from(a);
+                    let half = au / 2;
+                    let r = ((u32::from(px[0]) * 255 + half) / au).min(255) as u8;
+                    let g = ((u32::from(px[1]) * 255 + half) / au).min(255) as u8;
+                    let b = ((u32::from(px[2]) * 255 + half) / au).min(255) as u8;
+                    raw.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+        ihdr[8..13].copy_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+        let (idat, rc) =
+            zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+        if rc != zlib_rs::ReturnCode::Ok {
+            return Vec::new();
+        }
+        png_chunk(&mut out, b"IDAT", idat);
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// Encodes the active `(active_w, active_h)` overlay panel as a binary `P6`
+    /// RGB PPM composited over a dark neutral backdrop (`#080a0e`).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn encode_ppm(&self) -> Vec<u8> {
+        let (w, h) = (self.active_w, self.active_h);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let header = format!("P6\n{w} {h}\n255\n");
+        let mut out = Vec::with_capacity(header.len() + (w as usize) * (h as usize) * 3);
+        out.extend_from_slice(header.as_bytes());
+        let stride = (MAX_TEX_W * 4) as usize;
+        let row_bytes = (w * 4) as usize;
+        const BG: [u32; 3] = [8, 10, 14];
+        for y in 0..h as usize {
+            let row = &self.pixels[y * stride..y * stride + row_bytes];
+            for px in row.as_chunks::<4>().0 {
+                let inv = 255 - u32::from(px[3]);
+                let r = (u32::from(px[0]) + (BG[0] * inv + 127) / 255).min(255) as u8;
+                let g = (u32::from(px[1]) + (BG[1] * inv + 127) / 255).min(255) as u8;
+                let b = (u32::from(px[2]) + (BG[2] * inv + 127) / 255).min(255) as u8;
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        out
+    }
+
+    /// Encodes the active overlay panel as PPM when `path` ends with `.ppm`
+    /// (case-insensitive) or PNG otherwise.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn encode_for_path(&self, path: &std::path::Path) -> Vec<u8> {
+        let is_ppm = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ppm"));
+        if is_ppm {
+            self.encode_ppm()
+        } else {
+            self.encode_png()
+        }
+    }
+
     /// Returns the dirty-rect vertical band `(y0, y1)` occupied by the
     /// frame-time graph in `mode`, if `mode` displays a graph.
     pub(crate) const fn graph_band(mode: OverlayMode) -> Option<(u32, u32)> {
@@ -463,9 +553,10 @@ impl Canvas {
 
         let row_p2_l = format!("Submit:    {}ms", fmt_ms_compact(snap.submit_busy_ms));
         let row_p2_r = format!(
-            "Idle(Us):{}ms  Game:{}ms",
+            "Idle(Us):{}  Paced:{}  Other:{}ms",
             fmt_ms_compact(snap.gpu_idle_behind_ms),
-            fmt_ms_compact(snap.gpu_idle_game_ms)
+            fmt_ms_compact(snap.gpu_idle_paced_ms),
+            fmt_ms_compact(snap.gpu_idle_other_ms)
         );
         self.draw_text(12, 239, &row_p2_l, COL_YELLOW, 1, true);
         self.draw_text_right(PANEL_W - 12, 239, &row_p2_r, TXT_SECONDARY, 1, true);
@@ -1032,7 +1123,7 @@ impl Canvas {
     fn draw_stacked_breakdown_bar(&mut self, snap: &OverlaySnapshot, y: u32, h: u32) {
         let rect = Rect::new(12, y, PANEL_W - 24, h);
         // Partition frame_ms into:
-        // [GPU Busy | Mem Sync (part of idle behind us) | Other Submit Idle | Game Idle]
+        // [GPU Busy | Mem Sync (part of idle behind us) | Other Submit Idle | Other Idle | Frame Paced]
         let frame = snap.avg_ms.max(1e-3);
         let gpu_frac = (snap.gpu_busy_ms / frame).clamp(0.0, 1.0) as f32;
         let idle_behind_frac = (snap.gpu_idle_behind_ms / frame).clamp(0.0, 1.0) as f32;
@@ -1043,7 +1134,8 @@ impl Canvas {
         };
         let sync_stall = idle_behind_frac * sync_share;
         let sub_other_stall = idle_behind_frac * (1.0 - sync_share);
-        let game_idle_frac = (snap.gpu_idle_game_ms / frame).clamp(0.0, 1.0) as f32;
+        let other_idle_frac = (snap.gpu_idle_other_ms / frame).clamp(0.0, 1.0) as f32;
+        let paced_idle_frac = (snap.gpu_idle_paced_ms / frame).clamp(0.0, 1.0) as f32;
 
         self.fill_stacked_bar(
             rect,
@@ -1051,7 +1143,8 @@ impl Canvas {
                 (gpu_frac, COL_GREEN),
                 (sync_stall, COL_ORANGE),
                 (sub_other_stall, COL_YELLOW),
-                (game_idle_frac, COL_BLUE),
+                (other_idle_frac, COL_BLUE),
+                (paced_idle_frac, COL_CYAN),
             ],
         );
     }
@@ -1332,6 +1425,28 @@ impl Canvas {
             }
         }
     }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn png_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = png.len();
+    png.extend_from_slice(kind);
+    png.extend_from_slice(data);
+    let crc = png_crc32(&png[start..]);
+    png.extend_from_slice(&crc.to_be_bytes());
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
 }
 
 #[inline]
@@ -1779,7 +1894,8 @@ mod tests {
             submit_busy_ms: 9999.9,
             gpu_idle_ms: 9999.9,
             gpu_idle_behind_ms: 9999.9,
-            gpu_idle_game_ms: 9999.9,
+            gpu_idle_paced_ms: 9999.9,
+            gpu_idle_other_ms: 9999.9,
             waits_for_gpu_ms: 9999.9,
             title_copy_ms: 9999.9,
             title_copy_mb: 99999.0,
@@ -2243,5 +2359,93 @@ mod tests {
                 "{fps} FPS clipped 150ms spike did not render top cap marker"
             );
         }
+    }
+
+    #[test]
+    fn encodes_valid_png_and_ppm_canvas_dumps_and_shows_paced_vs_other_idle() {
+        let mut tracker = MetricsTracker::new();
+        for _ in 0..30 {
+            tracker.push(FrameSample {
+                frame_ms: 33.33,
+                target_interval_ms: 33.33,
+                submit_busy_ms: 0.6,
+                gpu_idle_ms: 31.5,
+                gpu_idle_behind_us_ms: 0.5,
+                draws: 12,
+                ..Default::default()
+            });
+        }
+        let snap =
+            tracker.snapshot((2560, 1440), MemorySnapshot::default(), SystemTelemetry::default());
+        let mut canvas = Canvas::new();
+        let (w, h) = canvas.render(&snap, OverlayMode::Full);
+        assert_no_clip_or_overlap(&canvas, "paced-30-idle-split");
+
+        let texts: Vec<&str> = canvas.placed_texts.iter().map(|t| t.4.as_str()).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Idle(Us):0.50  Paced:31.0  Other:0.00ms")),
+            "expected separated Idle(Us)/Paced/Other row in {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Game:")),
+            "legacy Game: label must not appear in {texts:?}"
+        );
+
+        // PNG encoding: signature, IHDR (8-bit RGBA), CRC-verified chunks, and zlib round-trip.
+        let png = canvas.encode_for_path(std::path::Path::new("overlay.png"));
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), w);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), h);
+        assert_eq!(&png[24..29], &[8, 6, 0, 0, 0]);
+        assert_eq!(
+            u32::from_be_bytes(png[29..33].try_into().unwrap()),
+            png_crc32(&png[12..29])
+        );
+        // Locate IDAT and decompress back to exact RGBA scanlines.
+        let idat_len = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+        assert_eq!(&png[37..41], b"IDAT");
+        let idat = &png[41..41 + idat_len];
+        assert_eq!(
+            u32::from_be_bytes(png[41 + idat_len..45 + idat_len].try_into().unwrap()),
+            png_crc32(&png[37..41 + idat_len])
+        );
+        let expected_raw_len = (w as usize * 4 + 1) * h as usize;
+        let mut decompressed = vec![0u8; expected_raw_len];
+        let (raw, rc) = zlib_rs::decompress_slice(
+            &mut decompressed,
+            idat,
+            zlib_rs::InflateConfig::default(),
+        );
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        assert_eq!(raw.len(), expected_raw_len);
+        // Top-left border pixel (0,0) must un-premultiply cleanly back to straight BORDER_OUTER.
+        assert_eq!(raw[0], 0); // filter byte
+        assert_eq!(
+            &raw[1..5],
+            &[
+                BORDER_OUTER.r,
+                BORDER_OUTER.g,
+                BORDER_OUTER.b,
+                BORDER_OUTER.a
+            ]
+        );
+        // Interior panel pixel must have non-zero un-premultiplied RGBA.
+        let mid_row = (h as usize / 2) * (w as usize * 4 + 1);
+        let mid_px = &raw[mid_row + 1 + (w as usize / 2) * 4..mid_row + 1 + (w as usize / 2) * 4 + 4];
+        assert!(mid_px[3] >= 200, "interior alpha={}", mid_px[3]);
+
+        // PPM encoding: P6 header + exact RGB byte count.
+        let ppm = canvas.encode_for_path(std::path::Path::new("overlay.PPM"));
+        let header = format!("P6\n{w} {h}\n255\n");
+        assert!(ppm.starts_with(header.as_bytes()));
+        assert_eq!(ppm.len(), header.len() + (w as usize) * (h as usize) * 3);
+
+        // Hidden mode produces empty dumps safely.
+        canvas.render(&snap, OverlayMode::Hidden);
+        assert!(canvas.encode_png().is_empty());
+        assert!(canvas.encode_ppm().is_empty());
     }
 }

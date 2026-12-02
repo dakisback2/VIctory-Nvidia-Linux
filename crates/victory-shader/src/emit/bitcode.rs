@@ -228,6 +228,17 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
 }
 
+/// One unique-slot same-block wave64 half-wave LDS exchange (`exchange_halves`
+/// or `exchange_halves2`), eligible for same-block barrier batching.
+#[derive(Debug, Clone)]
+pub struct ExchangeSite {
+    pub block: usize,
+    pub stores: Vec<u32>,
+    pub read_barrier: u32,
+    pub loads: Vec<u32>,
+    pub trail_barrier: u32,
+}
+
 impl Module {
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
@@ -362,6 +373,199 @@ impl Module {
                 *ty = new_arr;
             }
         }
+    }
+
+    /// Batches independent unique-slot same-block wave64 half-wave LDS exchanges
+    /// under a single shared `read_barrier` (and shared `trail_barrier` when in
+    /// a loop). Must run before [`Self::prune_exchange_barriers`]; returns the
+    /// set of deleted `trail_barrier` instruction IDs so callers remove them
+    /// from the trailing-barrier candidate list.
+    pub fn batch_exchange_barriers(
+        &mut self,
+        sites: &[ExchangeSite],
+    ) -> std::collections::HashSet<u32> {
+        let mut dropped_trails = std::collections::HashSet::new();
+        if sites.len() < 2 {
+            return dropped_trails;
+        }
+        let effects = self.effects();
+        let barrier_fn = self.func_ids.get("dx.op.barrier").copied();
+        let discard_fn = self.func_ids.get("dx.op.discard").copied();
+        let mut by_block: std::collections::BTreeMap<usize, Vec<&ExchangeSite>> =
+            std::collections::BTreeMap::new();
+        for s in sites {
+            by_block.entry(s.block).or_default().push(s);
+        }
+        let is_pure = |m: &Self, id: u32| -> bool {
+            match &m.insts[id as usize].op {
+                Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+                Op::Call(f, _) => effects[*f as usize] == opt::Effect::Pure,
+                _ => false,
+            }
+        };
+        let is_pure_or_lanes = |m: &Self, id: u32| -> bool {
+            is_pure(m, id)
+                || matches!(&m.insts[id as usize].op, Op::Call(f, _) if effects[*f as usize] == opt::Effect::Lanes)
+        };
+        for (b, mut group) in by_block {
+            if group.len() < 2 {
+                continue;
+            }
+            let pos_map = |body: &[u32]| -> HashMap<u32, usize> {
+                body.iter().enumerate().map(|(k, &id)| (id, k)).collect()
+            };
+            let mut pos = pos_map(&self.blocks[b].body);
+            group.retain(|s| pos.contains_key(&s.read_barrier));
+            if group.len() < 2 {
+                continue;
+            }
+            group.sort_by_key(|s| pos[&s.read_barrier]);
+
+            let mut leader = group[0];
+            for &cur in &group[1..] {
+                let (Some(&l_read_pos), Some(&c_read_pos)) =
+                    (pos.get(&leader.read_barrier), pos.get(&cur.read_barrier))
+                else {
+                    leader = cur;
+                    continue;
+                };
+                if c_read_pos <= l_read_pos {
+                    leader = cur;
+                    continue;
+                }
+                // Check for any external barrier or discard between `leader.read_barrier`
+                // and `cur.read_barrier` (leader's own `trail_barrier` is allowed).
+                let blocked_between = self.blocks[b].body[l_read_pos + 1..c_read_pos]
+                    .iter()
+                    .any(|&id| {
+                        if id == leader.trail_barrier {
+                            return false;
+                        }
+                        matches!(
+                            &self.insts[id as usize].op,
+                            Op::Call(f, _) if Some(*f) == barrier_fn || Some(*f) == discard_fn
+                        )
+                    });
+                if blocked_between {
+                    leader = cur;
+                    continue;
+                }
+                // Compute transitive backward slice of `cur.stores` after `leader.read_barrier`.
+                let mut hoist_set: std::collections::HashSet<u32> = Default::default();
+                let mut work: Vec<u32> = Vec::new();
+                let mut ok = true;
+                for &st in &cur.stores {
+                    if let Some(&p) = pos.get(&st)
+                        && p > l_read_pos
+                        && p < c_read_pos
+                    {
+                        if hoist_set.insert(st) {
+                            work.push(st);
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                while ok && let Some(u) = work.pop() {
+                    for_each_operand(&self.insts[u as usize].op, |v| {
+                        if !ok {
+                            return;
+                        }
+                        if let V::Inst(dep) = v
+                            && let Some(&dp) = pos.get(&dep)
+                            && dp > l_read_pos
+                        {
+                            if dp >= c_read_pos {
+                                ok = false;
+                                return;
+                            }
+                            if !cur.stores.contains(&dep) && !is_pure_or_lanes(self, dep) {
+                                ok = false;
+                                return;
+                            }
+                            if hoist_set.insert(dep) {
+                                work.push(dep);
+                            }
+                        }
+                    });
+                }
+                if !ok {
+                    leader = cur;
+                    continue;
+                }
+                // Compute transitive backward slice of `cur.loads` after `leader.read_barrier`.
+                let mut load_set: std::collections::HashSet<u32> = Default::default();
+                work.clear();
+                for &ld in &cur.loads {
+                    if let Some(&p) = pos.get(&ld)
+                        && p > c_read_pos
+                    {
+                        if load_set.insert(ld) {
+                            work.push(ld);
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                while ok && let Some(u) = work.pop() {
+                    for_each_operand(&self.insts[u as usize].op, |v| {
+                        if !ok {
+                            return;
+                        }
+                        if let V::Inst(dep) = v
+                            && let Some(&dp) = pos.get(&dep)
+                            && dp > l_read_pos
+                            && !hoist_set.contains(&dep)
+                        {
+                            if !is_pure(self, dep) {
+                                ok = false;
+                                return;
+                            }
+                            if load_set.insert(dep) {
+                                work.push(dep);
+                            }
+                        }
+                    });
+                }
+                if !ok {
+                    leader = cur;
+                    continue;
+                }
+
+                // Merge `cur` into `leader`: hoist `hoist_set` before `leader.read_barrier`,
+                // hoist `load_set` immediately after `leader.read_barrier`, and delete both
+                // `cur.read_barrier` and `cur.trail_barrier`.
+                let mut hoist_ordered: Vec<u32> = hoist_set.iter().copied().collect();
+                hoist_ordered.sort_by_key(|id| pos[id]);
+                let mut load_ordered: Vec<u32> = load_set.iter().copied().collect();
+                load_ordered.sort_by_key(|id| pos[id]);
+
+                let old = std::mem::take(&mut self.blocks[b].body);
+                let mut new_body = Vec::with_capacity(old.len());
+                for id in old {
+                    if id == leader.read_barrier {
+                        new_body.extend_from_slice(&hoist_ordered);
+                        new_body.push(id);
+                        new_body.extend_from_slice(&load_ordered);
+                    } else if id == cur.read_barrier
+                        || id == cur.trail_barrier
+                        || hoist_set.contains(&id)
+                        || load_set.contains(&id)
+                    {
+                        continue;
+                    } else {
+                        new_body.push(id);
+                    }
+                }
+                self.blocks[b].body = new_body;
+                dropped_trails.insert(cur.trail_barrier);
+                pos = pos_map(&self.blocks[b].body);
+            }
+        }
+        dropped_trails
     }
 
     /// Removes trailing LDS-reuse barriers from unique-slot wave64 half-wave
@@ -2154,6 +2358,70 @@ mod tests {
         m.terminate(export, Term::Ret);
         assert_eq!(m.hoist_vs_output_stores(), 1);
         assert_eq!((stores_in(&m, entry), stores_in(&m, loop_b), stores_in(&m, export)), (1, 0, 1));
+        let _ = m.write();
+    }
+
+    #[test]
+    fn batch_exchange_barriers_merges_independent_and_respects_deps() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let bar_ty = m.func_ty(void, vec![i32t]);
+        let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+        let lds_ty = m.array(8, i32t);
+        let lds = m.global("lds", lds_ty, 3);
+        let bb = m.new_block();
+        let mode = m.i32(9);
+
+        let emit_site = |m: &mut Module, slot: u32, val: V| -> (ExchangeSite, V) {
+            let k_slot = m.i32(slot);
+            let k_next = m.i32(slot + 1);
+            let p_st = m.element(bb, lds, k_slot);
+            m.store(bb, p_st, val);
+            let st = m.last_inst(bb);
+            m.call(bb, bar_fn, vec![mode]);
+            let rb = m.last_inst(bb);
+            let p0 = m.element(bb, lds, k_slot);
+            let p1 = m.element(bb, lds, k_next);
+            let lo = m.load(bb, p0);
+            let hi = m.load(bb, p1);
+            m.call(bb, bar_fn, vec![mode]);
+            let tb = m.last_inst(bb);
+            let (V::Inst(lo_id), V::Inst(hi_id)) = (lo, hi) else { unreachable!() };
+            let site = ExchangeSite {
+                block: bb,
+                stores: vec![st],
+                read_barrier: rb,
+                loads: vec![lo_id, hi_id],
+                trail_barrier: tb,
+            };
+            (site, lo)
+        };
+
+        // Site 1 & Site 2 are independent (both pure) -> merge into 1 barrier pair!
+        let (k11, k20, k2, k1) = (m.i32(11), m.i32(20), m.i32(2), m.i32(1));
+        let (s1, lo1) = emit_site(&mut m, 0, k11);
+        let v2 = m.bin(bb, Bin::Add, k20, k2);
+        let (s2, _lo2) = emit_site(&mut m, 2, v2);
+        // Site 3 depends on `lo1` (load from Site 1) -> MUST NOT merge into Site 1!
+        let v3 = m.bin(bb, Bin::Xor, lo1, k1);
+        let (s3, _lo3) = emit_site(&mut m, 4, v3);
+        m.terminate(bb, Term::Ret);
+
+        let dropped = m.batch_exchange_barriers(&[s1.clone(), s2.clone(), s3.clone()]);
+        assert!(dropped.contains(&s2.trail_barrier), "independent site 2 must merge into site 1");
+        assert!(!dropped.contains(&s3.trail_barrier), "dependent site 3 must keep its own barriers");
+
+        let V::Func(bar_id) = bar_fn else { unreachable!() };
+        let bar_count = m.blocks[bb]
+            .body
+            .iter()
+            .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if *f == bar_id))
+            .count();
+        // 6 original barriers - 2 dropped from site 2 = 4 barriers remaining.
+        assert_eq!(bar_count, 4);
         let _ = m.write();
     }
 

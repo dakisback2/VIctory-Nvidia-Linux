@@ -69,6 +69,12 @@ pub(crate) struct GpuConfig {
     /// Fetch card-copy writebacks on a dedicated copy queue (`VICTORY_RELAY_COPY`, default `true`).
     #[cfg(windows)]
     pub(crate) relay_copy: bool,
+    /// Run post-submission `CARD_COMPARE` dispatches on a dedicated async compute queue
+    /// when `VICTORY_RELAY` is active (`VICTORY_ASYNC_COMPARE=1`, default `false` —
+    /// opt-in until Wave 3 hardens RTX 5080 `Xid 109` CTX SWITCH TIMEOUT seen at t=115 s
+    /// in run `20261202-012527` under high-priority cross-queue `Queue::Wait` ping-pong).
+    #[cfg(windows)]
+    pub(crate) async_compare: bool,
     /// Multi-threaded shadow copy-back scanning (`VICTORY_WIDE_BACK`, default `true`).
     #[cfg(windows)]
     pub(crate) wide_back: bool,
@@ -170,6 +176,8 @@ impl GpuConfig {
             relay_stage: parse_relay_stage(env("VICTORY_RELAY").as_deref(), prod),
             #[cfg(windows)]
             relay_copy: parse_bool(env("VICTORY_RELAY_COPY").as_deref(), true),
+            #[cfg(windows)]
+            async_compare: parse_bool(env("VICTORY_ASYNC_COMPARE").as_deref(), false),
             #[cfg(windows)]
             wide_back: parse_bool(env("VICTORY_WIDE_BACK").as_deref(), true),
             #[cfg(windows)]
@@ -390,6 +398,7 @@ mod tests {
         assert!(parse_bool(None, true));
         assert!(!parse_bool(Some("0"), true));
         assert!(parse_bool(Some("1"), false));
+        assert!(!parse_bool(None, false)); // e.g. VICTORY_ASYNC_COMPARE defaults off (opt-in =1)
         assert_eq!(parse_relay_stage(None, true), 2);
         assert_eq!(parse_relay_stage(None, false), 0);
         assert_eq!(parse_relay_stage(Some("1"), true), 1);

@@ -216,6 +216,16 @@ impl RecordHash {
 }
 
 pub(super) fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_uav(list, kind, view, STORES.get(), IMAGE_STORES.get());
+}
+
+pub(super) fn readable_uav(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    buf_stores: bool,
+    img_stores: bool,
+) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -224,9 +234,9 @@ pub(super) fn readable(list: &HostList, kind: ResourceType, view: &View) {
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
+            // A shader that cannot store to this buffer leaves the range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
+            if buf_stores || !write_skip() {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
                 shadow.gpu_writes(list, address, len);
@@ -292,7 +302,7 @@ pub(super) fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
-            let img_writes = IMAGE_STORES.get() || !write_skip();
+            let img_writes = img_stores || !write_skip();
             #[cfg(feature = "diagnostics")]
             if img_writes {
                 crate::capture::note_target(*resource as This);

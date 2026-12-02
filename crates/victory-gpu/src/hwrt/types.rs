@@ -275,6 +275,15 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     if addr == 0 || max_bytes == 0 {
         return 0;
     }
+    // Lock-free fast path for committed mapped title views (`MAPPED_VIEWS`
+    // bitmap in `views.rs`), avoiding `VirtualQuery` kernel transitions on
+    // every meshlet IB / quant24 VB decode and `sweep_unused` probe.
+    if let (Ok(at), Ok(len)) = (usize::try_from(addr), usize::try_from(max_bytes))
+        && at.checked_add(len).is_some()
+        && crate::views::shown_bytes(at, len) == Some(max_bytes)
+    {
+        return max_bytes;
+    }
     let mut cur = addr;
     let end = addr.saturating_add(max_bytes);
     while cur < end {
@@ -298,6 +307,32 @@ pub(super) fn readable_len(addr: u64, max_bytes: u64) -> u64 {
 
 pub(super) fn title_readable(addr: u64, len: u64) -> bool {
     len > 0 && readable_len(addr, len) >= len
+}
+
+/// Scans a CPU-readable standard `R16_UINT` or `R32_UINT` index buffer and
+/// returns its maximum vertex index, or `None` if the buffer is not readable.
+pub(super) fn scan_std_ib_max(index_buffer: u64, icount: u32, is_u16: bool) -> Option<u32> {
+    let isize = if is_u16 { 2u64 } else { 4u64 };
+    let ibytes = u64::from(icount).saturating_mul(isize).max(4);
+    if !index_buffer.is_multiple_of(isize) {
+        return None;
+    }
+    // Hold `MAPPING.read()` across the readability check and raw slice scan so
+    // a concurrent `xmem` unmap cannot race between `shown_bytes`/`VirtualQuery`
+    // and dereference.
+    let _reading = crate::watch::title_memory_reading();
+    if !title_readable(index_buffer, ibytes) {
+        return None;
+    }
+    if is_u16 {
+        // SAFETY: `index_buffer` is 2-byte aligned and `title_readable` verified `ibytes`.
+        let slice = unsafe { std::slice::from_raw_parts(index_buffer as *const u16, icount as usize) };
+        Some(slice.iter().copied().max().map_or(0, u32::from))
+    } else {
+        // SAFETY: `index_buffer` is 4-byte aligned and `title_readable` verified `ibytes`.
+        let slice = unsafe { std::slice::from_raw_parts(index_buffer as *const u32, icount as usize) };
+        Some(slice.iter().copied().max().unwrap_or(0))
+    }
 }
 
 #[inline]
@@ -330,7 +365,13 @@ pub(super) fn decode_rockstar_meshlet_ib(
 ) -> Option<(u64, u32)> {
     let ib = ib_va & !3;
     let req_tris = icount / 3;
-    if ib == 0 || req_tris == 0 || vertex_count == 0 || !title_readable(ib, 12) {
+    if ib == 0 || req_tris == 0 || vertex_count == 0 {
+        return None;
+    }
+    // Hold `MAPPING.read()` across all readability probes and raw title-memory
+    // reads so a concurrent `xmem` unmap cannot race with decoding.
+    let _reading = crate::watch::title_memory_reading();
+    if !title_readable(ib, 12) {
         return None;
     }
     // SAFETY: `title_readable(ib, 12)` verified.
@@ -349,18 +390,44 @@ pub(super) fn decode_rockstar_meshlet_ib(
     if !title_readable(ib, vertex_indices_off) {
         return None;
     }
+    let base_ptr = ib as *const u8;
+    // Compute the tight upper bound on vertex-index reads from reachable
+    // meshlet headers (`meshlet_id` is 11 bits -> at most 2048 headers, and
+    // each local index is 7 bits -> `base_vi + 127`), avoiding a 32 MiB
+    // `VirtualQuery` walk across unrelated VA regions.
+    let reachable_meshlets = (num_meshlets as usize).min(2048);
+    let mut max_base_vi = 0u32;
+    for m in 0..reachable_meshlets {
+        // SAFETY: `title_readable(ib, vertex_indices_off)` covers `[12, packed_tris_off)`.
+        let (m0, m1) = unsafe {
+            let mp = base_ptr.add(12 + m * 16).cast::<u32>();
+            (mp.read_unaligned(), mp.add(1).read_unaligned())
+        };
+        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+        if base_vi > max_base_vi {
+            max_base_vi = base_vi;
+        }
+    }
     let vi_addr = ib.checked_add(vertex_indices_off)?;
-    let max_vi_u16s = readable_len(vi_addr, 32 << 20) / 2;
+    let vi_probe_bytes = u64::from(max_base_vi.saturating_add(128))
+        .saturating_mul(2)
+        .min(32 << 20);
+    let max_vi_u16s = readable_len(vi_addr, vi_probe_bytes) / 2;
     if max_vi_u16s == 0 {
         return None;
     }
 
     let stage_off = align_stage(stage);
-    stage.reserve((tris as usize) * 6);
-    let base_ptr = ib as *const u8;
+    let out_start = stage.len();
+    let out_bytes = (tris as usize).checked_mul(6)?;
+    let new_len = out_start.checked_add(out_bytes)?;
+    stage.resize(new_len, 0);
+    let dst_base = stage.as_mut_ptr();
     let packed_ptr = (ib + packed_tris_off) as *const u32;
     let vi_ptr = vi_addr as *const u16;
     let mut bad_tris = 0u32;
+    let mut prev_meshlet_id = u32::MAX;
+    let mut prev_base_vi = 0u32;
 
     for t in 0..tris as usize {
         // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
@@ -371,20 +438,25 @@ pub(super) fn decode_rockstar_meshlet_ib(
         let meshlet_id = (packed >> 21) & 0x7FF;
         if meshlet_id >= num_meshlets {
             bad_tris += 1;
-            stage.extend_from_slice(&[0u8; 6]);
             continue;
         }
-        let m_off = 12usize + (meshlet_id as usize) * 16;
-        // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
-        let (m0, m1) = unsafe {
-            let mp = base_ptr.add(m_off).cast::<u32>();
-            (mp.read_unaligned(), mp.add(1).read_unaligned())
+        let base_vi = if meshlet_id == prev_meshlet_id {
+            prev_base_vi
+        } else {
+            let m_off = 12usize + (meshlet_id as usize) * 16;
+            // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
+            let (m0, m1) = unsafe {
+                let mp = base_ptr.add(m_off).cast::<u32>();
+                (mp.read_unaligned(), mp.add(1).read_unaligned())
+            };
+            let b = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
+            prev_meshlet_id = meshlet_id;
+            prev_base_vi = b;
+            b
         };
-        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
         let max_loc = i0_loc.max(i1_loc).max(i2_loc);
         if u64::from(base_vi + max_loc) >= max_vi_u16s {
             bad_tris += 1;
-            stage.extend_from_slice(&[0u8; 6]);
             continue;
         }
         // SAFETY: `base_vi + max_loc < max_vi_u16s` verified by `readable_len`.
@@ -403,12 +475,15 @@ pub(super) fn decode_rockstar_meshlet_ib(
             || u32::from(v2) >= vertex_count
         {
             bad_tris += 1;
-            stage.extend_from_slice(&[0u8; 6]);
             continue;
         }
-        stage.extend_from_slice(&v0.to_le_bytes());
-        stage.extend_from_slice(&v1.to_le_bytes());
-        stage.extend_from_slice(&v2.to_le_bytes());
+        // SAFETY: `stage` was resized to `out_start + tris * 6` writable bytes.
+        unsafe {
+            let out = dst_base.add(out_start + t * 6);
+            out.cast::<[u8; 2]>().write(v0.to_le_bytes());
+            out.add(2).cast::<[u8; 2]>().write(v1.to_le_bytes());
+            out.add(4).cast::<[u8; 2]>().write(v2.to_le_bytes());
+        }
     }
     if bad_tris > 0 {
         static BAD_MESHLET: AtomicU64 = AtomicU64::new(0);
@@ -441,16 +516,20 @@ pub(super) fn decode_rockstar_quant24_vb(
     stage: &mut Vec<u8>,
 ) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
     let actual_stride = (stride & 0x7FFF).max(8);
-    if vb_va < 0x20 || vcount == 0 || !title_readable(vb_va - 0x20, 0x20) {
+    if vb_va < 0x20 || vcount == 0 {
         return None;
     }
     let vbytes = u64::from(vcount.saturating_sub(1))
         .checked_mul(actual_stride)?
         .checked_add(8)?;
-    if !title_readable(vb_va, vbytes) {
+    let total_bytes = vbytes.checked_add(0x20)?;
+    // Hold `MAPPING.read()` across the readability probe and raw vertex reads
+    // so a concurrent `xmem` unmap cannot race with decoding.
+    let _reading = crate::watch::title_memory_reading();
+    if !title_readable(vb_va - 0x20, total_bytes) {
         return None;
     }
-    // SAFETY: `title_readable(vb_va - 0x20, 0x20)` verified.
+    // SAFETY: `title_readable(vb_va - 0x20, 0x20 + vbytes)` verified.
     let (bias, swizzle, scale) = unsafe {
         let h = (vb_va - 0x20) as *const u32;
         (
@@ -472,31 +551,84 @@ pub(super) fn decode_rockstar_quant24_vb(
     }
 
     let stage_off = align_stage(stage);
-    stage.reserve((vcount as usize) * 12);
-    let mut first_pos = [0.0f32; 3];
-    for i in 0..vcount as usize {
-        // SAFETY: `title_readable(vb_va, vbytes)` verified.
-        let (w0, w1) = unsafe {
-            let p = (vb_va + (i as u64) * actual_stride) as *const u32;
-            (p.read_unaligned(), p.add(1).read_unaligned())
-        };
-        let q0 = w0 >> 8;
-        let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
-        let q2 = w1 >> 16;
-        let a = scale[0].mul_add(q0 as f32, bias[0]);
-        let b = scale[1].mul_add(q1 as f32, bias[1]);
-        let c = scale[2].mul_add(q2 as f32, bias[2]);
-        let pos = match swizzle {
-            0 => [c, b, a],
-            1 => [b, c, a],
-            _ => [a, b, c],
-        };
-        if i == 0 {
-            first_pos = pos;
+    let out_start = stage.len();
+    let out_bytes = (vcount as usize).checked_mul(12)?;
+    let new_len = out_start.checked_add(out_bytes)?;
+    stage.resize(new_len, 0);
+    let dst_base = stage.as_mut_ptr();
+    let stride_usize = actual_stride as usize;
+    let src_base = vb_va as *const u8;
+    let (s0, s1, s2) = (scale[0], scale[1], scale[2]);
+    let (b0, b1, b2) = (bias[0], bias[1], bias[2]);
+
+    // Hoist swizzle dispatch outside the vertex loop and write directly into
+    // pre-sized output memory so LLVM auto-vectorizes on Zen 5.
+    #[inline(always)]
+    unsafe fn write_pos(dst: *mut u8, p: [f32; 3]) {
+        // SAFETY: caller ensures `dst` points to 12 writable bytes.
+        unsafe {
+            dst.cast::<[u8; 4]>().write(p[0].to_le_bytes());
+            dst.add(4).cast::<[u8; 4]>().write(p[1].to_le_bytes());
+            dst.add(8).cast::<[u8; 4]>().write(p[2].to_le_bytes());
         }
-        stage.extend_from_slice(&pos[0].to_le_bytes());
-        stage.extend_from_slice(&pos[1].to_le_bytes());
-        stage.extend_from_slice(&pos[2].to_le_bytes());
+    }
+
+    let mut first_pos = [0.0f32; 3];
+    match swizzle {
+        0 => {
+            for i in 0..vcount as usize {
+                // SAFETY: `title_readable(vb_va - 0x20, 0x20 + vbytes)` covers all vertices.
+                let (w0, w1) = unsafe {
+                    let p = src_base.add(i * stride_usize).cast::<u32>();
+                    (p.read_unaligned(), p.add(1).read_unaligned())
+                };
+                let q0 = w0 >> 8;
+                let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
+                let q2 = w1 >> 16;
+                let pos = [s2.mul_add(q2 as f32, b2), s1.mul_add(q1 as f32, b1), s0.mul_add(q0 as f32, b0)];
+                if i == 0 {
+                    first_pos = pos;
+                }
+                // SAFETY: `stage` holds `out_start + vcount * 12` writable bytes.
+                unsafe { write_pos(dst_base.add(out_start + i * 12), pos) };
+            }
+        }
+        1 => {
+            for i in 0..vcount as usize {
+                // SAFETY: `title_readable(vb_va - 0x20, 0x20 + vbytes)` covers all vertices.
+                let (w0, w1) = unsafe {
+                    let p = src_base.add(i * stride_usize).cast::<u32>();
+                    (p.read_unaligned(), p.add(1).read_unaligned())
+                };
+                let q0 = w0 >> 8;
+                let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
+                let q2 = w1 >> 16;
+                let pos = [s1.mul_add(q1 as f32, b1), s2.mul_add(q2 as f32, b2), s0.mul_add(q0 as f32, b0)];
+                if i == 0 {
+                    first_pos = pos;
+                }
+                // SAFETY: `stage` holds `out_start + vcount * 12` writable bytes.
+                unsafe { write_pos(dst_base.add(out_start + i * 12), pos) };
+            }
+        }
+        _ => {
+            for i in 0..vcount as usize {
+                // SAFETY: `title_readable(vb_va - 0x20, 0x20 + vbytes)` covers all vertices.
+                let (w0, w1) = unsafe {
+                    let p = src_base.add(i * stride_usize).cast::<u32>();
+                    (p.read_unaligned(), p.add(1).read_unaligned())
+                };
+                let q0 = w0 >> 8;
+                let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
+                let q2 = w1 >> 16;
+                let pos = [s0.mul_add(q0 as f32, b0), s1.mul_add(q1 as f32, b1), s2.mul_add(q2 as f32, b2)];
+                if i == 0 {
+                    first_pos = pos;
+                }
+                // SAFETY: `stage` holds `out_start + vcount * 12` writable bytes.
+                unsafe { write_pos(dst_base.add(out_start + i * 12), pos) };
+            }
+        }
     }
     Some((stage_off, bias, scale, swizzle, first_pos))
 }
@@ -616,6 +748,17 @@ void remap(uint3 tid : SV_DispatchThreadID) {
     }
 }
 "#;
+
+/// Pure hysteresis capacity selector for the TLAS BLAS-remap hash table.
+pub(super) fn tlas_table_cap_for(approx_blas: usize, cached_cap: u32) -> u32 {
+    let needed = approx_blas.saturating_add(256).saturating_mul(2);
+    let min_cap = needed.checked_next_power_of_two().unwrap_or(1 << 20).clamp(4096, 1 << 20) as u32;
+    if cached_cap >= min_cap && cached_cap <= min_cap.saturating_mul(2) {
+        cached_cap
+    } else {
+        min_cap
+    }
+}
 
 #[inline]
 pub(super) fn hash_u64(va: u64) -> u32 {

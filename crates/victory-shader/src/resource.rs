@@ -2482,6 +2482,413 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
     }
 }
 
+/// Per-`UsedResource` UAV write analysis for a console [`crate::NativeProgram`].
+///
+/// Sound over-approximation: whenever a store or atomic cannot be statically
+/// mapped to specific `program.used` / root descriptor entries (e.g. dynamic
+/// heap indexing, raw `global_store`/`flat_store`, indirect jumps, decode or
+/// tracking failure), `all_buffer_uavs` (or `all_image_uavs`) is set to `true`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WrittenUavs {
+    /// Any buffer UAV (table or root) may be written.
+    pub all_buffer_uavs: bool,
+    /// Any image/texture UAV may be written.
+    pub all_image_uavs: bool,
+    /// Sorted, deduplicated indices into `program.used` that may be written by
+    /// buffer stores or atomics (ignored when `all_buffer_uavs` is `true`).
+    pub buffer_uavs: Vec<usize>,
+    /// Sorted, deduplicated indices into `program.used` that may be written by
+    /// image stores or atomics (ignored when `all_image_uavs` is `true`).
+    pub image_uavs: Vec<usize>,
+    /// Sorted, deduplicated root parameter slots (`RootType::Descriptor`) that
+    /// may be written by buffer stores or atomics (ignored when `all_buffer_uavs`).
+    pub root_buffer_uav_slots: Vec<u8>,
+}
+
+impl WrittenUavs {
+    /// Conservative over-approximation: every buffer and image UAV may be written.
+    pub fn all() -> Self {
+        Self {
+            all_buffer_uavs: true,
+            all_image_uavs: true,
+            buffer_uavs: Vec::new(),
+            image_uavs: Vec::new(),
+            root_buffer_uav_slots: Vec::new(),
+        }
+    }
+
+    /// Empty write set: no buffer or image UAV is written.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Whether `program.used[used_index]` may be written by a buffer store/atomic.
+    pub fn writes_used_buffer(&self, used_index: usize) -> bool {
+        self.all_buffer_uavs || self.buffer_uavs.binary_search(&used_index).is_ok()
+    }
+
+    /// Whether `program.used[used_index]` may be written by an image store/atomic.
+    pub fn writes_used_image(&self, used_index: usize) -> bool {
+        self.all_image_uavs || self.image_uavs.binary_search(&used_index).is_ok()
+    }
+
+    /// Whether `program.used[used_index]` may be written by either buffer or image ops.
+    pub fn writes_used(&self, used_index: usize) -> bool {
+        self.writes_used_buffer(used_index) || self.writes_used_image(used_index)
+    }
+
+    /// Whether a root UAV at root signature `slot` may be written by a buffer store/atomic.
+    pub fn writes_root_buffer(&self, slot: u8) -> bool {
+        self.all_buffer_uavs || self.root_buffer_uav_slots.binary_search(&slot).is_ok()
+    }
+
+    /// Whether the program may write any buffer UAV at all.
+    pub fn any_buffer_write(&self) -> bool {
+        self.all_buffer_uavs
+            || !self.buffer_uavs.is_empty()
+            || !self.root_buffer_uav_slots.is_empty()
+    }
+
+    /// Whether the program may write any image UAV at all.
+    pub fn any_image_write(&self) -> bool {
+        self.all_image_uavs || !self.image_uavs.is_empty()
+    }
+
+    /// Unions `other` into `self` (for merging across multiple native programs).
+    pub fn merge(&mut self, other: &Self) {
+        self.all_buffer_uavs |= other.all_buffer_uavs;
+        self.all_image_uavs |= other.all_image_uavs;
+        if self.all_buffer_uavs {
+            self.buffer_uavs.clear();
+            self.root_buffer_uav_slots.clear();
+        } else {
+            self.buffer_uavs.extend_from_slice(&other.buffer_uavs);
+            self.buffer_uavs.sort_unstable();
+            self.buffer_uavs.dedup();
+            self.root_buffer_uav_slots
+                .extend_from_slice(&other.root_buffer_uav_slots);
+            self.root_buffer_uav_slots.sort_unstable();
+            self.root_buffer_uav_slots.dedup();
+        }
+        if self.all_image_uavs {
+            self.image_uavs.clear();
+        } else {
+            self.image_uavs.extend_from_slice(&other.image_uavs);
+            self.image_uavs.sort_unstable();
+            self.image_uavs.dedup();
+        }
+    }
+}
+
+/// Statically determines which `program.used` / root UAV descriptors a console
+/// [`crate::NativeProgram`] can write via buffer or image stores/atomics.
+///
+/// Falls back conservatively to [`WrittenUavs::all`] (or sets `all_buffer_uavs` /
+/// `all_image_uavs`) whenever code cannot be decoded or any write descriptor
+/// cannot be pinned to static root/table entries.
+pub fn written_uavs(program: &crate::NativeProgram) -> WrittenUavs {
+    use crate::gfx10::{Encoding, decode};
+    use crate::native::ResourceType;
+
+    let Ok(code) = decode(&program.code) else {
+        return WrittenUavs::all();
+    };
+    let mut has_buf_write = false;
+    let mut has_img_write = false;
+    for inst in &code {
+        let Some(name) = inst.name() else {
+            return WrittenUavs::all();
+        };
+        match inst.encoding {
+            Encoding::Mubuf
+            | Encoding::Mtbuf
+            | Encoding::Smem
+            | Encoding::Flat
+            | Encoding::Global => {
+                if (name.contains("store") || name.contains("atomic")) && !name.contains("scratch")
+                {
+                    has_buf_write = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.contains("store") || name.contains("atomic") {
+                    has_img_write = true;
+                }
+            }
+            Encoding::Sop1 if matches!(name, "s_setpc_b64" | "s_swappc_b64") => {
+                return WrittenUavs::all();
+            }
+            Encoding::Sopk if name == "s_call_b64" => {
+                return WrittenUavs::all();
+            }
+            _ => {}
+        }
+    }
+    if !has_buf_write && !has_img_write {
+        return WrittenUavs::none();
+    }
+
+    let conservative = WrittenUavs {
+        all_buffer_uavs: has_buf_write,
+        all_image_uavs: has_img_write,
+        ..WrittenUavs::none()
+    };
+    let Ok(p) = crate::spill::build(program) else {
+        return conservative;
+    };
+    let res = match track(&p, &program.layout, program.stage, None) {
+        Ok(r) => r,
+        Err(_) => {
+            let st = crate::structure::structure_for(&p, program.stage == HwStage::Ps).ok();
+            let Ok(r) = track(&p, &program.layout, program.stage, st.as_ref()) else {
+                return conservative;
+            };
+            r
+        }
+    };
+
+    let scalar_map: std::collections::HashMap<Site, Address> =
+        res.scalar.iter().copied().collect();
+    let desc_map: std::collections::HashMap<Site, &Descriptor> = res
+        .descriptors
+        .iter()
+        .filter(|d| d.role == Role::Resource)
+        .map(|d| (d.site, d))
+        .collect();
+
+    let mut out = WrittenUavs::none();
+    let record_table_addr = |addr: Address,
+                             first_dwords: u32,
+                             is_img: bool,
+                             out: &mut WrittenUavs| {
+        let Some(&rp) = program.layout.get(addr.param) else {
+            if is_img {
+                out.all_image_uavs = true;
+            } else {
+                out.all_buffer_uavs = true;
+            }
+            return;
+        };
+        if rp.root != RootType::Table {
+            if is_img {
+                out.all_image_uavs = true;
+            } else {
+                out.all_buffer_uavs = true;
+            }
+            return;
+        }
+        let target_vec = if is_img {
+            &mut out.image_uavs
+        } else {
+            &mut out.buffer_uavs
+        };
+        if addr.dynamic.is_some() {
+            let mut matched = false;
+            for (idx, u) in program.used.iter().enumerate() {
+                if u.root == RootType::Table
+                    && u.slot == rp.slot
+                    && u.kind == ResourceType::Uav
+                {
+                    target_vec.push(idx);
+                    matched = true;
+                }
+            }
+            if !matched {
+                if is_img {
+                    out.all_image_uavs = true;
+                } else {
+                    out.all_buffer_uavs = true;
+                }
+            }
+            return;
+        }
+        let Some(byte_off) = addr.offset.checked_add(first_dwords * 4) else {
+            if is_img {
+                out.all_image_uavs = true;
+            } else {
+                out.all_buffer_uavs = true;
+            }
+            return;
+        };
+        if byte_off % 4 != 0 {
+            if is_img {
+                out.all_image_uavs = true;
+            } else {
+                out.all_buffer_uavs = true;
+            }
+            return;
+        }
+        let dword = byte_off / 4;
+        let max_off = program
+            .used
+            .iter()
+            .filter(|u| {
+                u.root == RootType::Table
+                    && u.slot == rp.slot
+                    && u.table_offset_dwords <= dword
+            })
+            .map(|u| u.table_offset_dwords)
+            .max();
+        let Some(max_off) = max_off else {
+            if is_img {
+                out.all_image_uavs = true;
+            } else {
+                out.all_buffer_uavs = true;
+            }
+            return;
+        };
+        let mut matched = false;
+        for (idx, u) in program.used.iter().enumerate() {
+            if u.root == RootType::Table
+                && u.slot == rp.slot
+                && u.table_offset_dwords == max_off
+                && u.kind == ResourceType::Uav
+                && (u.stride > 0 || dword < u.table_offset_dwords.saturating_add(u32::from(u.dwords)))
+            {
+                target_vec.push(idx);
+                matched = true;
+            }
+        }
+        if !matched {
+            if is_img {
+                out.all_image_uavs = true;
+            } else {
+                out.all_buffer_uavs = true;
+            }
+        }
+    };
+
+    let record_root_addr = |addr: Address, out: &mut WrittenUavs| {
+        let Some(&rp) = program.layout.get(addr.param) else {
+            out.all_buffer_uavs = true;
+            return;
+        };
+        if rp.root != RootType::Descriptor {
+            out.all_buffer_uavs = true;
+            return;
+        }
+        out.root_buffer_uav_slots.push(rp.slot);
+        for (idx, u) in program.used.iter().enumerate() {
+            if u.root == RootType::Descriptor && u.slot == rp.slot {
+                out.buffer_uavs.push(idx);
+            }
+        }
+    };
+
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let name = inst.name();
+            let is_write = name.contains("store") || name.contains("atomic");
+            if !is_write {
+                continue;
+            }
+            let site = (b, i);
+            match inst.machine.encoding {
+                Encoding::Mimg => {
+                    if out.all_image_uavs {
+                        continue;
+                    }
+                    let Some(desc) = desc_map.get(&site) else {
+                        out.all_image_uavs = true;
+                        continue;
+                    };
+                    for leaf in desc.source.leaves() {
+                        match leaf {
+                            Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                                if let Some(&addr) = scalar_map.get(load) {
+                                    record_table_addr(addr, u32::from(*first), true, &mut out);
+                                } else {
+                                    out.all_image_uavs = true;
+                                }
+                            }
+                            _ => out.all_image_uavs = true,
+                        }
+                    }
+                }
+                Encoding::Mubuf | Encoding::Mtbuf => {
+                    if out.all_buffer_uavs || name.contains("scratch") {
+                        continue;
+                    }
+                    let Some(desc) = desc_map.get(&site) else {
+                        out.all_buffer_uavs = true;
+                        continue;
+                    };
+                    for leaf in desc.source.leaves() {
+                        match leaf {
+                            Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                                if let Some(&addr) = scalar_map.get(load) {
+                                    record_table_addr(addr, u32::from(*first), false, &mut out);
+                                } else {
+                                    out.all_buffer_uavs = true;
+                                }
+                            }
+                            Source::Built { address, .. } => {
+                                record_root_addr(*address, &mut out);
+                            }
+                            _ => out.all_buffer_uavs = true,
+                        }
+                    }
+                }
+                Encoding::Smem => {
+                    if out.all_buffer_uavs || name.contains("scratch") {
+                        continue;
+                    }
+                    if let Some(desc) = desc_map.get(&site) {
+                        for leaf in desc.source.leaves() {
+                            match leaf {
+                                Source::Loaded { load, first }
+                                | Source::Fetched { load, first } => {
+                                    if let Some(&addr) = scalar_map.get(load) {
+                                        record_table_addr(addr, u32::from(*first), false, &mut out);
+                                    } else {
+                                        out.all_buffer_uavs = true;
+                                    }
+                                }
+                                Source::Built { address, .. } => {
+                                    record_root_addr(*address, &mut out);
+                                }
+                                _ => out.all_buffer_uavs = true,
+                            }
+                        }
+                    } else if let Some(&addr) = scalar_map.get(&site) {
+                        record_root_addr(addr, &mut out);
+                    } else {
+                        out.all_buffer_uavs = true;
+                    }
+                }
+                Encoding::Flat | Encoding::Global => {
+                    if out.all_buffer_uavs || name.contains("scratch") {
+                        continue;
+                    }
+                    if let Some(&addr) = scalar_map.get(&site) {
+                        record_root_addr(addr, &mut out);
+                    } else {
+                        out.all_buffer_uavs = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if out.all_buffer_uavs {
+        out.buffer_uavs.clear();
+        out.root_buffer_uav_slots.clear();
+    } else {
+        out.buffer_uavs.sort_unstable();
+        out.buffer_uavs.dedup();
+        out.root_buffer_uav_slots.sort_unstable();
+        out.root_buffer_uav_slots.dedup();
+    }
+    if out.all_image_uavs {
+        out.image_uavs.clear();
+    } else {
+        out.image_uavs.sort_unstable();
+        out.image_uavs.dedup();
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -4150,5 +4557,94 @@ pub(crate) mod tests {
             "guarded join should resolve the immediate sampler from the live arm: {:?}",
             r.descriptors
         );
+    }
+
+    #[test]
+    fn written_uavs_distinguishes_read_only_and_written_table_uavs() {
+        use crate::native::{ComputeIo, NativeProgram, ResourceType, StageIo, UsedResource};
+        // Table at s0 (slot 2): u0 at dword 0 (offset 0x00, read only via buffer_load_dword)
+        // and u1 at dword 8 (offset 0x20, written via buffer_store_dword).
+        let code: Vec<u8> = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000,    // s_load_dwordx4 s[8:11], s[4:5], 0x0 (u0)
+            0xF408_0302,
+            0xFA00_0020,    // s_load_dwordx4 s[12:15], s[4:5], 0x20 (u1)
+            0xBF8C_C07F,    // s_waitcnt lgkmcnt(0)
+            0xE030_1000,
+            0x8002_0100,    // buffer_load_dword v1, v0, s[8:11], 0 offen
+            0xBF8C_3F70,    // s_waitcnt vmcnt(0)
+            0xE070_1000,
+            0x8003_0100,    // buffer_store_dword v1, v0, s[12:15], 0 offen
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let make_used = |off: u32, reg: u32| UsedResource {
+            kind: ResourceType::Uav,
+            root: Table,
+            table_offset_dwords: off,
+            lower_bound: reg,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 2,
+        };
+        let prog = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 2,
+            }],
+            used: vec![make_used(0, 0), make_used(8, 1)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let w = written_uavs(&prog);
+        assert!(!w.all_buffer_uavs);
+        assert!(!w.all_image_uavs);
+        assert!(!w.writes_used_buffer(0), "u0 is only read");
+        assert!(w.writes_used_buffer(1), "u1 is written");
+        assert!(!w.writes_used_image(1));
+        assert!(w.any_buffer_write());
+        assert!(!w.any_image_write());
+
+        // Read-only program (no stores): fast path returns empty write set.
+        let ro_code: Vec<u8> = [
+            0xBE84_0300u32,
+            0xBE85_0380,
+            0xF408_0202,
+            0xFA00_0000,
+            0xBF8C_C07F,
+            0xE030_1000,
+            0x8002_0100,
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let ro_prog = NativeProgram {
+            code: ro_code,
+            ..prog.clone()
+        };
+        assert_eq!(written_uavs(&ro_prog), WrittenUavs::none());
+
+        // Unknown / invalid bytes fall back conservatively to `all()`.
+        let bad_prog = NativeProgram {
+            code: vec![0xFF; 8],
+            ..prog
+        };
+        assert_eq!(written_uavs(&bad_prog), WrittenUavs::all());
     }
 }

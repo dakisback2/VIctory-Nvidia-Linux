@@ -863,6 +863,14 @@ impl HwRtManager {
         Some(entry)
     }
 
+    /// Chooses a power-of-two TLAS BLAS-remap hash table capacity with
+    /// hysteresis so steady-state `approx_blas` fluctuations around a power-of-2
+    /// boundary don't trigger redundant table rebuilds or double upload sizes.
+    pub(super) fn tlas_table_cap(&self, approx_blas: usize) -> u32 {
+        let cached_cap = self.blas_table.lock().unwrap_or_else(|e| e.into_inner()).cap;
+        tlas_table_cap_for(approx_blas, cached_cap)
+    }
+
     /// Populates `dst_ptr` (write-combined `UPLOAD` buffer of `cap` `[u64; 2]`
     /// slots) with a linear-probing `console_blas_va -> host_blas_va` hash
     /// table. Rebuilds the table in cached CPU RAM only when `as_map_version`

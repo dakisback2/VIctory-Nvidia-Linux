@@ -414,6 +414,7 @@ pub(crate) struct Stage {
 }
 
 impl Stage {
+    #[inline]
     pub(crate) fn translated(&self) -> &Translated {
         self.shader
             .translated()

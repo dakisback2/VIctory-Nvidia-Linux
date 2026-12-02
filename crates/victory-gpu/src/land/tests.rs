@@ -468,3 +468,30 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
+#[test]
+fn had_skips_completed_copy_queue_flights_and_retires_old_entries() {
+    let mut had = Had::default();
+    assert!(had.is_empty());
+    let key = (42u64, 0x1000_0000usize, BLOCK);
+    let sub_key = (42u64, 0x1000_1000usize, 4096usize);
+    let outside_key = (42u64, 0x1002_0000usize, BLOCK);
+    // Copy-queue fetch observed completed direct fence 15: covers flights <= 15.
+    let key2 = (42u64, 0x1004_0000usize, BLOCK);
+    had.fetched(15, [key, key2].into_iter());
+    assert!(!had.is_empty());
+    assert!(had.holds(15, key));
+    assert!(had.holds(12, sub_key));
+    assert!(had.holds(15, key2));
+    assert!(!had.holds(16, key));
+    assert!(!had.holds(15, outside_key));
+    // Post-card title write overlapping `key` invalidates only `key`, keeping `key2`.
+    had.invalidate_ranges(&[(0x1000_2000, 0x1000_2008)]);
+    assert!(!had.holds(15, key));
+    assert!(!had.holds(12, sub_key));
+    assert!(had.holds(15, key2));
+    // Landing flight 16 retires entries with `ahead < 16`.
+    had.landing(16);
+    assert!(had.is_empty());
+    assert!(!had.holds(15, key2));
+}

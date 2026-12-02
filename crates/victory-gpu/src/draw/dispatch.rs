@@ -482,7 +482,14 @@ impl State {
         }
     }
 
-    pub(super) fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    pub(super) fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        used_idx: usize,
+        written: &victory_shader::WrittenUavs,
+        compute: bool,
+    ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -494,7 +501,9 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            let buf_writes = STORES.get() && written.writes_used_buffer(used_idx);
+            let img_writes = IMAGE_STORES.get() && written.writes_used_image(used_idx);
+            readable_uav(list, u.kind, &view, buf_writes, img_writes);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -522,10 +531,23 @@ impl State {
     /// afresh as well, with that view in the unsigned format of the same
     /// layout (`descriptor::host::half_view`): the title's own slot keeps
     /// the title's format for the shaders that read it as floats.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
         plan: &TablePlan,
+        half: &[(u8, u32)],
+        compute: bool,
+    ) -> Few<(u8, u32), 16> {
+        let all = victory_shader::WrittenUavs::all();
+        self.tables_with_written(list, plan, &all, half, compute)
+    }
+
+    pub(super) fn tables_with_written(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        written: &victory_shader::WrittenUavs,
         half: &[(u8, u32)],
         compute: bool,
     ) -> Few<(u8, u32), 16> {
@@ -578,7 +600,7 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                self.table_entry(list, &group.entries[e], group.used_indices[e], written, compute);
             }
         }
         let mut made = Few::default();
@@ -648,6 +670,11 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            let (dyn_buf_writes, dyn_img_writes) = if !selected.is_empty() {
+                group.dynamic_uav_writes(written)
+            } else {
+                (false, false)
+            };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -667,10 +694,17 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for (ei, u) in entries.iter().enumerate().filter(|(_, u)| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                        let used_idx = group.used_indices[ei];
+                        readable_uav(
+                            list,
+                            u.kind,
+                            &view,
+                            STORES.get() && written.writes_used_buffer(used_idx),
+                            IMAGE_STORES.get() && written.writes_used_image(used_idx),
+                        );
                     }
                 }
                 for &k in selected.iter() {
@@ -681,7 +715,13 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        readable_uav(
+                            list,
+                            kind,
+                            &view,
+                            STORES.get() && dyn_buf_writes,
+                            IMAGE_STORES.get() && dyn_img_writes,
+                        );
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -738,8 +778,8 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed_batched(recording, words, index, &mut retired)
                 {
-                    let kind = group
-                        .entry(k)
+                    let used_entry = group.entry(k);
+                    let kind = used_entry
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
@@ -752,7 +792,18 @@ impl State {
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            let (buf_w, img_w) = if used_entry.is_some() {
+                                group.descriptor_uav_writes(k, written)
+                            } else {
+                                (dyn_buf_writes, dyn_img_writes)
+                            };
+                            readable_uav(
+                                list,
+                                kind,
+                                &view,
+                                STORES.get() && buf_w,
+                                IMAGE_STORES.get() && img_w,
+                            );
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -801,7 +852,18 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            let (buf_w, img_w) = if used.is_some() {
+                                group.descriptor_uav_writes(k, written)
+                            } else {
+                                (dyn_buf_writes, dyn_img_writes)
+                            };
+                            readable_uav(
+                                list,
+                                kind,
+                                &view,
+                                STORES.get() && buf_w,
+                                IMAGE_STORES.get() && img_w,
+                            );
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it

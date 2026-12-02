@@ -60,13 +60,22 @@ struct BucketEntry {
     _pad: u8,
 }
 
-/// Cache-friendly per-model rANS decode tables (fits in 7 cache lines).
+/// Cache-friendly per-model rANS decode tables.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Model {
     bucket: [u8; 256],
     start: [u32; BUCKETS + 1],
     entries: [BucketEntry; BUCKETS],
+    /// AVX-512 SoA thresholds `(start[b+1] - 1) as u16` for buckets `1..=8`.
+    thresh16: [u16; BUCKETS - 1],
+    /// Bucket start offsets for buckets `1..=8` (bucket 0 is always `1`).
+    ent_start16: [u16; BUCKETS - 1],
+    /// Bucket frequencies for buckets `0..=8` (bucket 0 stores `freq[0] - 1`).
+    ent_freq16: [u16; BUCKETS],
+    /// Exact 31-bit reciprocals `ceil(2^31 / freq[b])` for buckets `2..=8`
+    /// (buckets 0 and 1 have 1 symbol each so `q == 0` always).
+    ent_recip31: [u32; BUCKETS - 2],
 }
 
 impl Default for Model {
@@ -75,6 +84,10 @@ impl Default for Model {
             bucket: [0; 256],
             start: [0; BUCKETS + 1],
             entries: [BucketEntry::default(); BUCKETS],
+            thresh16: [u16::MAX; BUCKETS - 1],
+            ent_start16: [0; BUCKETS - 1],
+            ent_freq16: [0; BUCKETS],
+            ent_recip31: [0; BUCKETS - 2],
         }
     }
 }
@@ -152,6 +165,9 @@ struct Bc7Ctrl {
     mask8: [u16; 8],
     /// Per-column left-shift multiplier (`1 << (16 - prec[c/2])`, or `0` when `prec == 0`).
     mul8: [u16; 8],
+    /// Precomputed BMI2 `_pext_u64` masks packing 16 4-bit nibbles into variable-width
+    /// BC7 index bitstreams (anchor indices are `bits - 1` wide, others `bits` wide).
+    ix_pext_mask: [u64; 2],
     ctrl: u16,
     anchor_mask: u16,
     mode: u8,
@@ -326,6 +342,26 @@ const EXPAND_HI: [[u8; 16]; 256] = {
     t
 };
 
+const fn make_pext_mask(bits: u8, anchor_mask: u16) -> u64 {
+    if bits == 0 {
+        return 0;
+    }
+    let full = (1u64 << bits) - 1;
+    let short = (1u64 << (bits - 1)) - 1;
+    let mut mask = 0u64;
+    let mut p = 0u32;
+    while p < 16 {
+        let m = if ((anchor_mask >> p) & 1) != 0 {
+            short
+        } else {
+            full
+        };
+        mask |= m << (4 * p);
+        p += 1;
+    }
+    mask
+}
+
 fn build_bc7_ctrl(ctrl: u16) -> Bc7Ctrl {
     if ctrl == 0 {
         return Bc7Ctrl::default();
@@ -354,9 +390,14 @@ fn build_bc7_ctrl(ctrl: u16) -> Bc7Ctrl {
             mul8[c] = 1u16 << sh;
         }
     }
+    let bits = BC7_INDEX[usize::from(mode)];
     Bc7Ctrl {
         mask8,
         mul8,
+        ix_pext_mask: [
+            make_pext_mask(bits[0], anchor_mask),
+            make_pext_mask(bits[1], anchor_mask),
+        ],
         ctrl,
         anchor_mask,
         mode,
@@ -365,7 +406,7 @@ fn build_bc7_ctrl(ctrl: u16) -> Bc7Ctrl {
         rot,
         prec,
         order,
-        bits: BC7_INDEX[usize::from(mode)],
+        bits,
         has_pbits: pbits(u16::from(mode)),
     }
 }
@@ -429,6 +470,7 @@ impl Tables {
                 model.start[b] = at;
                 let rec = (1u64 << 32).div_ceil(u64::from(mfreq[b]));
                 model.entries[b] = if b == 0 {
+                    model.ent_freq16[0] = (mfreq[0] - 1) as u16;
                     BucketEntry {
                         recip: 0,
                         start: 1,
@@ -437,6 +479,12 @@ impl Tables {
                         _pad: 0,
                     }
                 } else {
+                    model.ent_start16[b - 1] = at as u16;
+                    model.ent_freq16[b] = mfreq[b] as u16;
+                    if b >= 2 {
+                        model.ent_recip31[b - 2] =
+                            ((1u64 << 31).div_ceil(u64::from(mfreq[b]))) as u32;
+                    }
                     BucketEntry {
                         recip: rec,
                         start: at,
@@ -457,6 +505,9 @@ impl Tables {
                 return Err(Error("a model does not tile 65536"));
             }
             model.start[used..].fill(1 << 16);
+            for k in 0..(BUCKETS - 1) {
+                model.thresh16[k] = (model.start[k + 1] - 1) as u16;
+            }
             for (window, b) in model.bucket.iter_mut().enumerate() {
                 let first = (window as u32) << 8;
                 *b = model.start[1..].iter().filter(|&&s| s <= first).count() as u8;
@@ -606,15 +657,30 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         return Err(Error("destination is not a whole number of blocks"));
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi2") {
-        // SAFETY: runtime check confirmed AVX2 + BMI2 support.
-        return unsafe { decode_avx2_bmi2(bc, src, dst, tables) };
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vbmi2")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            // SAFETY: runtime check confirmed AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2 support.
+            return unsafe { decode_avx512(bc, src, dst, tables) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            // SAFETY: runtime check confirmed AVX2 + BMI2 support.
+            return unsafe { decode_avx2_bmi2(bc, src, dst, tables) };
+        }
     }
     decode_scalar(bc, src, dst, tables)
 }
 
 /// Unpacks a batch of independent BCPack streams `(bc, src, dst)` in parallel
-/// across up to `max_threads` worker threads. Runs inline when `jobs.len() <= 1`
+/// across up to `max_threads` worker threads using dynamic work claiming so
+/// mixed-size mip batches balance cleanly. Runs inline when `jobs.len() <= 1`
 /// or `max_threads <= 1`. Returns the first error encountered if any job fails.
 pub fn decode_batch(
     jobs: &mut [(u8, &[u8], &mut [u8])],
@@ -631,18 +697,33 @@ pub fn decode_batch(
         }
         return Ok(());
     }
-    let chunk = jobs.len().div_ceil(workers);
+    let queue = std::sync::Mutex::new(jobs.iter_mut());
     std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for slice in jobs.chunks_mut(chunk) {
-            handles.push(s.spawn(move || -> Result<(), Error> {
-                for (bc, src, dst) in slice.iter_mut() {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 0..(workers - 1) {
+            handles.push(s.spawn(|| -> Result<(), Error> {
+                loop {
+                    let job = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some((bc, src, dst)) = job else {
+                        return Ok(());
+                    };
                     decode(*bc, src, dst, tables)?;
                 }
-                Ok(())
             }));
         }
+        // Run one worker inline on the calling thread to save a thread spawn.
         let mut first_err = None;
+        loop {
+            let job = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((bc, src, dst)) = job else {
+                break;
+            };
+            if let Err(e) = decode(*bc, src, dst, tables)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
         for h in handles {
             match h.join() {
                 Ok(Ok(())) => {}
@@ -688,12 +769,34 @@ unsafe fn decode_avx2_bmi2(bc: u8, src: &[u8], dst: &mut [u8], t: &Tables) -> Re
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
+unsafe fn decode_avx512(bc: u8, src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + BMI2.
+    unsafe {
+        match bc {
+            1 => decode_bc1_avx512(src, dst, t),
+            3 => decode_bc3_avx512(src, dst, t),
+            4 => decode_bc4_avx512(src, dst, t),
+            5 => decode_bc5_avx512(src, dst, t),
+            6 => decode_bc6_avx512(src, dst, t),
+            _ => decode_bc7_avx512(src, dst, t),
+        }
+    }
+}
+
 // Fast multi-lane rANS schedule engine.
 
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 struct LaneEngine<const N: usize, const PER: usize> {
     x: [u32; 16],
     left: [u32; 16],
+    /// Transposed SoA active-model tables for 16-lane AVX-512 rANS (updated only
+    /// on fragment header transitions in cold `step_one_header`).
+    ent_recip: [[u32; 16]; BUCKETS - 2],
+    thresh: [[u16; 16]; BUCKETS - 1],
+    ent_start: [[u16; 16]; BUCKETS - 1],
+    ent_freq: [[u16; 16]; BUCKETS],
     model_ptr: [*const Model; N],
     latch: [u8; 16],
     out: [u8; 16],
@@ -722,6 +825,10 @@ impl<const N: usize, const PER: usize> LaneEngine<N, PER> {
         Self {
             x: [0; 16],
             left: [0; 16],
+            ent_recip: [[0; 16]; BUCKETS - 2],
+            thresh: [[u16::MAX; 16]; BUCKETS - 1],
+            ent_start: [[0; 16]; BUCKETS - 1],
+            ent_freq: [[0; 16]; BUCKETS],
             model_ptr: [m0; N],
             latch: [0; 16],
             out: [0; 16],
@@ -821,7 +928,20 @@ impl<const N: usize, const PER: usize> LaneEngine<N, PER> {
                 let group = self.width[j] - (b >> 6);
                 let model = group * 16 + (b & 15);
                 // SAFETY: `width[j] <= 7` and `b >> 6 <= 3`, so `model < MODELS`.
-                self.model_ptr[j] = unsafe { t.models.as_ptr().add(usize::from(model)) };
+                let mp = unsafe { t.models.as_ptr().add(usize::from(model)) };
+                self.model_ptr[j] = mp;
+                // SAFETY: `mp` points to a valid `Model` inside `t.models`.
+                let m = unsafe { &*mp };
+                for k in 0..(BUCKETS - 1) {
+                    self.thresh[k][j] = m.thresh16[k];
+                    self.ent_start[k][j] = m.ent_start16[k];
+                }
+                for k in 0..BUCKETS {
+                    self.ent_freq[k][j] = m.ent_freq16[k];
+                }
+                for k in 0..(BUCKETS - 2) {
+                    self.ent_recip[k][j] = m.ent_recip31[k];
+                }
                 if b & 0x10 != 0 {
                     self.reset_flag |= bit;
                 } else {
@@ -1223,6 +1343,320 @@ impl<const N: usize, const PER: usize> LaneEngine<N, PER> {
         }
         Ok(())
     }
+
+    /// 16-lane AVX-512F/BW/VL/VBMI2 + BMI2 rANS schedule engine. Keeps `x`,
+    /// `left`, `latch`, `out`, `cur_sym`, and `saved_sym0` in vector registers
+    /// across the hot loop, classifies buckets for all lanes in parallel via
+    /// SoA threshold compares + binary-tree masked selects, divides all 16
+    /// lanes with exact 31-bit reciprocals, and distributes input bytes in one
+    /// `vpexpandb` instruction.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
+    #[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+    unsafe fn decode_chunk_avx512(
+        &mut self,
+        t: &Tables,
+        src: &[u8],
+        blocks: usize,
+        records: &mut [u8],
+    ) -> Result<(), Error> {
+        use std::arch::x86_64::*;
+        let stride = N * PER;
+        assert!(records.len() >= blocks.saturating_mul(stride));
+        let mut block_idx = 0usize;
+
+        let low_v = _mm512_set1_epi32(LOW as i32);
+        let ones_v = _mm512_set1_epi32(1);
+        let mask_ffff = _mm512_set1_epi32(0xffff);
+        let ones16 = _mm256_set1_epi16(1);
+        let sym1 = _mm_set1_epi8(1);
+        let sym2 = _mm_set1_epi8(2);
+        let sym4 = _mm_set1_epi8(4);
+        let sym8 = _mm_set1_epi8(8);
+        let sym16 = _mm_set1_epi8(16);
+        let sym32 = _mm_set1_epi8(32);
+        let sym64 = _mm_set1_epi8(64);
+        let sym128 = _mm_set1_epi8(-128i8);
+
+        while block_idx < blocks {
+            if self.phase3 == Self::FULL && self.min_left() >= 2 && self.src_pos + 16 <= src.len() {
+                // SAFETY: `self.x`, `self.left`, `self.latch`, `self.out`, `self.cur_sym`,
+                // and `self.saved_sym0` are fixed 64B/16B arrays inside `self`.
+                let (mut x_v, mut left_v, mut latch_v, mut out_v, mut cur_sym_v, mut saved_sym0_v) = unsafe {
+                    (
+                        _mm512_loadu_si512(self.x.as_ptr().cast()),
+                        _mm512_loadu_si512(self.left.as_ptr().cast()),
+                        _mm_loadu_si128(self.latch.as_ptr().cast()),
+                        _mm_loadu_si128(self.out.as_ptr().cast()),
+                        _mm_loadu_si128(self.cur_sym.as_ptr().cast()),
+                        _mm_loadu_si128(self.saved_sym0.as_ptr().cast()),
+                    )
+                };
+                let mut has_latch = self.has_latch;
+                let mut need = self.need;
+                let mut has_out = self.has_out;
+                let mut stalled = self.stalled;
+                let mut done = self.done;
+                let mut parity = self.parity;
+                let mut idle = self.idle;
+                let mut src_pos = self.src_pos;
+
+                while block_idx < blocks && src_pos + 16 <= src.len() {
+                    if _mm512_mask_cmple_epu32_mask(Self::FULL, left_v, ones_v) != 0 {
+                        break;
+                    }
+                    let active = (!stalled) & Self::FULL;
+
+                    // 1. Branchless 16-lane rANS byte refill.
+                    let need_refill =
+                        _mm512_mask_cmplt_epu32_mask(active & has_latch, x_v, low_v);
+                    if need_refill != 0 {
+                        let latch32 = _mm512_cvtepu8_epi32(latch_v);
+                        let shifted = _mm512_or_si512(_mm512_slli_epi32(x_v, 8), latch32);
+                        x_v = _mm512_mask_mov_epi32(x_v, need_refill, shifted);
+                        left_v = _mm512_mask_sub_epi32(left_v, need_refill, left_v, ones_v);
+                        has_latch ^= need_refill;
+                    }
+                    // Every active lane has `left >= 1`, so `need` is simply `!has_latch`.
+                    need = (need & !active) | (active & !has_latch);
+
+                    // 2. Parallel 16-lane rANS decode for all lanes with `cur_x > LOW`.
+                    let decode_k = _mm512_mask_cmpgt_epu32_mask(active, x_v, low_v);
+                    if decode_k != 0 {
+                        let slot16 = _mm512_cvtepi32_epi16(x_v);
+                        // SAFETY: SoA arrays are fixed-size 32B/64B fields inside `self`;
+                        // direct loads fuse cleanly into Zen 5 AVX-512 compare/blend ops.
+                        let (m1, m2, m3, m4, m5, m6, m7, m8, e_start16, e_freq16, e_recip) = unsafe {
+                            let m1 = _mm256_cmpgt_epu16_mask(
+                                slot16,
+                                _mm256_loadu_si256(self.thresh[0].as_ptr().cast()),
+                            );
+                            let m2 = _mm256_cmpgt_epu16_mask(
+                                slot16,
+                                _mm256_loadu_si256(self.thresh[1].as_ptr().cast()),
+                            );
+                            let m3 = _mm256_cmpgt_epu16_mask(
+                                slot16,
+                                _mm256_loadu_si256(self.thresh[2].as_ptr().cast()),
+                            );
+                            let m4 = _mm256_cmpgt_epu16_mask(
+                                slot16,
+                                _mm256_loadu_si256(self.thresh[3].as_ptr().cast()),
+                            );
+                            let m5 = _mm256_cmpgt_epu16_mask(
+                                slot16,
+                                _mm256_loadu_si256(self.thresh[4].as_ptr().cast()),
+                            );
+                            let m6 = _mm256_cmpgt_epu16_mask(
+                                slot16,
+                                _mm256_loadu_si256(self.thresh[5].as_ptr().cast()),
+                            );
+                            let m7 = _mm256_cmpgt_epu16_mask(
+                                slot16,
+                                _mm256_loadu_si256(self.thresh[6].as_ptr().cast()),
+                            );
+                            let m8 = _mm256_cmpgt_epu16_mask(
+                                slot16,
+                                _mm256_loadu_si256(self.thresh[7].as_ptr().cast()),
+                            );
+
+                            // Binary-tree masked select (latency depth 4) over nested masks m1 >= .. >= m8.
+                            let s01 = _mm256_mask_mov_epi16(
+                                ones16,
+                                m1,
+                                _mm256_loadu_si256(self.ent_start[0].as_ptr().cast()),
+                            );
+                            let s23 = _mm256_mask_mov_epi16(
+                                _mm256_loadu_si256(self.ent_start[1].as_ptr().cast()),
+                                m3,
+                                _mm256_loadu_si256(self.ent_start[2].as_ptr().cast()),
+                            );
+                            let s45 = _mm256_mask_mov_epi16(
+                                _mm256_loadu_si256(self.ent_start[3].as_ptr().cast()),
+                                m5,
+                                _mm256_loadu_si256(self.ent_start[4].as_ptr().cast()),
+                            );
+                            let s67 = _mm256_mask_mov_epi16(
+                                _mm256_loadu_si256(self.ent_start[5].as_ptr().cast()),
+                                m7,
+                                _mm256_loadu_si256(self.ent_start[6].as_ptr().cast()),
+                            );
+                            let s03 = _mm256_mask_mov_epi16(s01, m2, s23);
+                            let s47 = _mm256_mask_mov_epi16(s45, m6, s67);
+                            let e_start16 = _mm256_mask_mov_epi16(
+                                _mm256_mask_mov_epi16(s03, m4, s47),
+                                m8,
+                                _mm256_loadu_si256(self.ent_start[7].as_ptr().cast()),
+                            );
+
+                            let f01 = _mm256_mask_mov_epi16(
+                                _mm256_loadu_si256(self.ent_freq[0].as_ptr().cast()),
+                                m1,
+                                _mm256_loadu_si256(self.ent_freq[1].as_ptr().cast()),
+                            );
+                            let f23 = _mm256_mask_mov_epi16(
+                                _mm256_loadu_si256(self.ent_freq[2].as_ptr().cast()),
+                                m3,
+                                _mm256_loadu_si256(self.ent_freq[3].as_ptr().cast()),
+                            );
+                            let f45 = _mm256_mask_mov_epi16(
+                                _mm256_loadu_si256(self.ent_freq[4].as_ptr().cast()),
+                                m5,
+                                _mm256_loadu_si256(self.ent_freq[5].as_ptr().cast()),
+                            );
+                            let f67 = _mm256_mask_mov_epi16(
+                                _mm256_loadu_si256(self.ent_freq[6].as_ptr().cast()),
+                                m7,
+                                _mm256_loadu_si256(self.ent_freq[7].as_ptr().cast()),
+                            );
+                            let f03 = _mm256_mask_mov_epi16(f01, m2, f23);
+                            let f47 = _mm256_mask_mov_epi16(f45, m6, f67);
+                            let e_freq16 = _mm256_mask_mov_epi16(
+                                _mm256_mask_mov_epi16(f03, m4, f47),
+                                m8,
+                                _mm256_loadu_si256(self.ent_freq[8].as_ptr().cast()),
+                            );
+
+                            let r23 = _mm512_mask_mov_epi32(
+                                _mm512_loadu_si512(self.ent_recip[0].as_ptr().cast()),
+                                m3,
+                                _mm512_loadu_si512(self.ent_recip[1].as_ptr().cast()),
+                            );
+                            let r45 = _mm512_mask_mov_epi32(
+                                _mm512_loadu_si512(self.ent_recip[2].as_ptr().cast()),
+                                m5,
+                                _mm512_loadu_si512(self.ent_recip[3].as_ptr().cast()),
+                            );
+                            let r67 = _mm512_mask_mov_epi32(
+                                _mm512_loadu_si512(self.ent_recip[4].as_ptr().cast()),
+                                m7,
+                                _mm512_loadu_si512(self.ent_recip[5].as_ptr().cast()),
+                            );
+                            let r03 = _mm512_maskz_mov_epi32(m2, r23);
+                            let r47 = _mm512_mask_mov_epi32(r45, m6, r67);
+                            let e_recip = _mm512_mask_mov_epi32(
+                                _mm512_mask_mov_epi32(r03, m4, r47),
+                                m8,
+                                _mm512_loadu_si512(self.ent_recip[6].as_ptr().cast()),
+                            );
+                            (m1, m2, m3, m4, m5, m6, m7, m8, e_start16, e_freq16, e_recip)
+                        };
+
+                        let b01 = _mm_maskz_mov_epi8(m1, sym1);
+                        let b23 = _mm_mask_mov_epi8(sym2, m3, sym4);
+                        let b45 = _mm_mask_mov_epi8(sym8, m5, sym16);
+                        let b67 = _mm_mask_mov_epi8(sym32, m7, sym64);
+                        let b03 = _mm_mask_mov_epi8(b01, m2, b23);
+                        let b47 = _mm_mask_mov_epi8(b45, m6, b67);
+                        let e_sym_base =
+                            _mm_mask_mov_epi8(_mm_mask_mov_epi8(b03, m4, b47), m8, sym128);
+
+                        // Exact 32-bit offset handles even malformed `slot == 0` identically to scalar.
+                        let slot32 = _mm512_and_si512(x_v, mask_ffff);
+                        let offset32 =
+                            _mm512_sub_epi32(slot32, _mm512_cvtepu16_epi32(e_start16));
+                        let mul_even = _mm512_mul_epu32(offset32, e_recip);
+                        let q_even = _mm512_srli_epi64(mul_even, 31);
+                        let off_odd = _mm512_srli_epi64(offset32, 32);
+                        let rec_odd = _mm512_srli_epi64(e_recip, 32);
+                        let mul_odd = _mm512_mul_epu32(off_odd, rec_odd);
+                        let q_odd_hi = _mm512_add_epi64(mul_odd, mul_odd);
+                        let q32 = _mm512_mask_mov_epi32(q_even, 0xAAAA, q_odd_hi);
+
+                        let freq32 = _mm512_cvtepu16_epi32(e_freq16);
+                        let h_sub_q = _mm512_sub_epi32(_mm512_srli_epi32(x_v, 16), q32);
+                        let new_x =
+                            _mm512_add_epi32(_mm512_mullo_epi32(h_sub_q, freq32), offset32);
+                        x_v = _mm512_mask_mov_epi32(x_v, decode_k, new_x);
+                        let sym8 = _mm_add_epi8(e_sym_base, _mm512_cvtepi32_epi8(q32));
+                        out_v = _mm_mask_mov_epi8(out_v, decode_k, sym8);
+                        has_out |= decode_k;
+                    }
+
+                    // 3. Input schedule & single-instruction `vpexpandb` byte distribution.
+                    let waiting = has_out & done;
+                    let elig = need & !waiting;
+                    let served = _pdep_u32(0xff, u32::from(elig)) as u16;
+                    let taken = served.count_ones() as usize;
+                    // SAFETY: loop guard guarantees `src_pos + 16 <= src.len()`.
+                    let src_v = unsafe { _mm_loadl_epi64(src.as_ptr().add(src_pos).cast()) };
+                    latch_v = _mm_mask_expand_epi8(latch_v, served, src_v);
+                    src_pos += taken;
+                    has_latch |= served;
+
+                    // 4. Single-instruction masked symbol delivery & record emission.
+                    stalled = waiting | (elig & !served);
+                    let deliver = has_out & !stalled;
+                    has_out &= !deliver;
+                    cur_sym_v = _mm_mask_mov_epi8(cur_sym_v, deliver, out_v);
+                    done |= deliver;
+                    let mut moved = deliver != 0;
+                    if done == Self::FULL {
+                        if PER == 1 {
+                            // SAFETY: `block_idx < blocks` and `records.len() >= blocks * stride`.
+                            unsafe {
+                                let dst_ptr = records.as_mut_ptr().add(block_idx * stride);
+                                if N == 16 {
+                                    _mm_storeu_si128(dst_ptr.cast(), cur_sym_v);
+                                } else {
+                                    _mm_storel_epi64(dst_ptr.cast(), cur_sym_v);
+                                    let hi32 = _mm_extract_epi32::<2>(cur_sym_v);
+                                    (dst_ptr.add(8) as *mut i32).write_unaligned(hi32);
+                                }
+                            }
+                            block_idx += 1;
+                        } else if parity == 0 {
+                            saved_sym0_v = cur_sym_v;
+                            parity = 1;
+                        } else {
+                            // SAFETY: `block_idx < blocks` and `records.len() >= blocks * stride`.
+                            unsafe {
+                                let lo = _mm_unpacklo_epi8(saved_sym0_v, cur_sym_v);
+                                let hi = _mm_unpackhi_epi8(saved_sym0_v, cur_sym_v);
+                                let dst_ptr = records.as_mut_ptr().add(block_idx * stride);
+                                _mm_storeu_si128(dst_ptr.cast(), lo);
+                                if N == 16 {
+                                    _mm_storeu_si128(dst_ptr.add(16).cast(), hi);
+                                } else {
+                                    _mm_storel_epi64(dst_ptr.add(16).cast(), hi);
+                                }
+                            }
+                            parity = 0;
+                            block_idx += 1;
+                        }
+                        done = 0;
+                        moved = true;
+                    }
+                    idle = if taken > 0 || moved { 0 } else { idle + 1 };
+                    if idle > 3 {
+                        return Err(Error("the stream ends early or is corrupt"));
+                    }
+                }
+
+                // Store vector state back to `self` before exiting fast loop.
+                // SAFETY: all destination arrays are fixed 64B/16B arrays inside `self`.
+                unsafe {
+                    _mm512_storeu_si512(self.x.as_mut_ptr().cast(), x_v);
+                    _mm512_storeu_si512(self.left.as_mut_ptr().cast(), left_v);
+                    _mm_storeu_si128(self.latch.as_mut_ptr().cast(), latch_v);
+                    _mm_storeu_si128(self.out.as_mut_ptr().cast(), out_v);
+                    _mm_storeu_si128(self.cur_sym.as_mut_ptr().cast(), cur_sym_v);
+                    _mm_storeu_si128(self.saved_sym0.as_mut_ptr().cast(), saved_sym0_v);
+                }
+                self.has_latch = has_latch;
+                self.need = need;
+                self.has_out = has_out;
+                self.stalled = stalled;
+                self.done = done;
+                self.parity = parity;
+                self.idle = idle;
+                self.src_pos = src_pos;
+            } else {
+                self.slow_round(t, src, records, &mut block_idx)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[inline(always)]
@@ -1588,6 +2022,39 @@ fn decode_bc1_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
+#[inline]
+unsafe fn unpack_bc1_chunk_avx2(
+    records: &[u8],
+    count: usize,
+    base: usize,
+    history: &mut [Bc1State; HISTORY],
+    zero: &Bc1State,
+    t: &Tables,
+    out_chunk: &mut [u8],
+) {
+    for c in 0..count {
+        let i = base + c;
+        let s = &records[c * 12..c * 12 + 12];
+        let (ep_ref, ix_ref) = references(s, false);
+        let er = &pick(i, ep_ref, history, &t.bc1, zero).ep;
+        let ir = &pick(i, ix_ref, history, &t.bc1, zero).ix;
+        let ep = [
+            zz_const::<5>(s[2]).wrapping_add(er[0]) & 31,
+            zz_const::<6>(s[3]).wrapping_add(er[1]) & 63,
+            zz_const::<5>(s[4]).wrapping_add(er[2]) & 31,
+            zz_const::<5>(s[5]).wrapping_add(er[3]) & 31,
+            zz_const::<6>(s[6]).wrapping_add(er[4]) & 63,
+            zz_const::<5>(s[7]).wrapping_add(er[5]) & 31,
+        ];
+        let ix = add_mod4_16(unpack_quads(&t.rank1_quad, &s[8..12]), ir);
+        history[i & (HISTORY - 1)] = Bc1State { ep, ix, _pad: [0; 10] };
+        // SAFETY: caller verified AVX2 + BMI2.
+        unsafe { bc1_color_avx2(&ep, &ix, &mut out_chunk[c * 8..c * 8 + 8]) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc1_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let mut engine = LaneEngine::<12, 1>::new(t, BC1_WIDTHS);
     let mut history = [Bc1State::default(); HISTORY];
@@ -1597,25 +2064,29 @@ unsafe fn decode_bc1_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), 
     for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
         let count = out_chunk.len() / 8;
         // SAFETY: caller verified AVX2 + BMI2.
-        unsafe { engine.decode_chunk_avx2(t, src, count, &mut records)? };
-        for c in 0..count {
-            let i = base + c;
-            let s = &records[c * 12..c * 12 + 12];
-            let (ep_ref, ix_ref) = references(s, false);
-            let er = &pick(i, ep_ref, &history, &t.bc1, &zero).ep;
-            let ir = &pick(i, ix_ref, &history, &t.bc1, &zero).ix;
-            let ep = [
-                zz_const::<5>(s[2]).wrapping_add(er[0]) & 31,
-                zz_const::<6>(s[3]).wrapping_add(er[1]) & 63,
-                zz_const::<5>(s[4]).wrapping_add(er[2]) & 31,
-                zz_const::<5>(s[5]).wrapping_add(er[3]) & 31,
-                zz_const::<6>(s[6]).wrapping_add(er[4]) & 63,
-                zz_const::<5>(s[7]).wrapping_add(er[5]) & 31,
-            ];
-            let ix = add_mod4_16(unpack_quads(&t.rank1_quad, &s[8..12]), ir);
-            history[i & (HISTORY - 1)] = Bc1State { ep, ix, _pad: [0; 10] };
-            // SAFETY: caller verified AVX2 + BMI2.
-            unsafe { bc1_color_avx2(&ep, &ix, &mut out_chunk[c * 8..c * 8 + 8]) };
+        unsafe {
+            engine.decode_chunk_avx2(t, src, count, &mut records)?;
+            unpack_bc1_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+        }
+        base += count;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
+unsafe fn decode_bc1_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    let mut engine = LaneEngine::<12, 1>::new(t, BC1_WIDTHS);
+    let mut history = [Bc1State::default(); HISTORY];
+    let zero = Bc1State::default();
+    let mut records = [0u8; CHUNK_BLOCKS * 12];
+    let mut base = 0usize;
+    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
+        let count = out_chunk.len() / 8;
+        // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+        unsafe {
+            engine.decode_chunk_avx512(t, src, count, &mut records)?;
+            unpack_bc1_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
         }
         base += count;
     }
@@ -1666,6 +2137,55 @@ fn decode_bc3_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
+#[inline]
+unsafe fn unpack_bc3_chunk_avx2(
+    records: &[u8],
+    count: usize,
+    base: usize,
+    history: &mut [Bc3State; HISTORY],
+    zero: &Bc3State,
+    t: &Tables,
+    out_chunk: &mut [u8],
+) {
+    for c in 0..count {
+        let i = base + c;
+        let s = &records[c * 24..c * 24 + 24];
+        let (ep_ref, ix_ref) = references(s, true);
+        let er = &pick(i, ep_ref, history, &t.bc3, zero).ep;
+        let ir = pick(i, ix_ref, history, &t.bc3, zero);
+        let ep = [
+            zz_const::<5>(s[14]).wrapping_add(er[0]) & 31,
+            zz_const::<6>(s[16]).wrapping_add(er[1]) & 63,
+            zz_const::<5>(s[18]).wrapping_add(er[2]) & 31,
+            zz_const::<5>(s[15]).wrapping_add(er[3]) & 31,
+            zz_const::<6>(s[17]).wrapping_add(er[4]) & 63,
+            zz_const::<5>(s[19]).wrapping_add(er[5]) & 31,
+            zz_const::<8>(s[4]).wrapping_add(er[6]),
+            zz_const::<8>(s[5]).wrapping_add(er[7]),
+        ];
+        let ix_a = add_mod8_16(unpack_pairs16(&t.rank3a_pair, &s[6..14]), &ir.ix_a);
+        let ix_c = add_mod4_16(unpack_quads(&t.rank3c_quad, &s[20..24]), &ir.ix_c);
+        history[i & (HISTORY - 1)] = Bc3State {
+            ep,
+            ix_a,
+            ix_c,
+            _pad: [0; 8],
+        };
+        let out = &mut out_chunk[c * 16..c * 16 + 16];
+        // SAFETY: caller verified AVX2 + BMI2.
+        unsafe {
+            bc4_alpha_avx2(ep[6], ep[7], &ix_a, &mut out[..8]);
+            bc1_color_avx2(
+                &[ep[0], ep[1], ep[2], ep[3], ep[4], ep[5]],
+                &ix_c,
+                &mut out[8..],
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc3_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let mut engine = LaneEngine::<12, 2>::new(t, BC3_WIDTHS);
     let mut history = [Bc3State::default(); HISTORY];
@@ -1675,41 +2195,29 @@ unsafe fn decode_bc3_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), 
     for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
         let count = out_chunk.len() / 16;
         // SAFETY: caller verified AVX2 + BMI2.
-        unsafe { engine.decode_chunk_avx2(t, src, count, &mut records)? };
-        for c in 0..count {
-            let i = base + c;
-            let s = &records[c * 24..c * 24 + 24];
-            let (ep_ref, ix_ref) = references(s, true);
-            let er = &pick(i, ep_ref, &history, &t.bc3, &zero).ep;
-            let ir = pick(i, ix_ref, &history, &t.bc3, &zero);
-            let ep = [
-                zz_const::<5>(s[14]).wrapping_add(er[0]) & 31,
-                zz_const::<6>(s[16]).wrapping_add(er[1]) & 63,
-                zz_const::<5>(s[18]).wrapping_add(er[2]) & 31,
-                zz_const::<5>(s[15]).wrapping_add(er[3]) & 31,
-                zz_const::<6>(s[17]).wrapping_add(er[4]) & 63,
-                zz_const::<5>(s[19]).wrapping_add(er[5]) & 31,
-                zz_const::<8>(s[4]).wrapping_add(er[6]),
-                zz_const::<8>(s[5]).wrapping_add(er[7]),
-            ];
-            let ix_a = add_mod8_16(unpack_pairs16(&t.rank3a_pair, &s[6..14]), &ir.ix_a);
-            let ix_c = add_mod4_16(unpack_quads(&t.rank3c_quad, &s[20..24]), &ir.ix_c);
-            history[i & (HISTORY - 1)] = Bc3State {
-                ep,
-                ix_a,
-                ix_c,
-                _pad: [0; 8],
-            };
-            let out = &mut out_chunk[c * 16..c * 16 + 16];
-            // SAFETY: caller verified AVX2 + BMI2.
-            unsafe {
-                bc4_alpha_avx2(ep[6], ep[7], &ix_a, &mut out[..8]);
-                bc1_color_avx2(
-                    &[ep[0], ep[1], ep[2], ep[3], ep[4], ep[5]],
-                    &ix_c,
-                    &mut out[8..],
-                );
-            }
+        unsafe {
+            engine.decode_chunk_avx2(t, src, count, &mut records)?;
+            unpack_bc3_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+        }
+        base += count;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
+unsafe fn decode_bc3_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    let mut engine = LaneEngine::<12, 2>::new(t, BC3_WIDTHS);
+    let mut history = [Bc3State::default(); HISTORY];
+    let zero = Bc3State::default();
+    let mut records = [0u8; CHUNK_BLOCKS * 24];
+    let mut base = 0usize;
+    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+        let count = out_chunk.len() / 16;
+        // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+        unsafe {
+            engine.decode_chunk_avx512(t, src, count, &mut records)?;
+            unpack_bc3_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
         }
         base += count;
     }
@@ -1746,6 +2254,35 @@ fn decode_bc4_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
+#[inline]
+unsafe fn unpack_bc4_chunk_avx2(
+    records: &[u8],
+    count: usize,
+    base: usize,
+    history: &mut [Bc4State; HISTORY],
+    zero: &Bc4State,
+    t: &Tables,
+    out_chunk: &mut [u8],
+) {
+    for c in 0..count {
+        let i = base + c;
+        let s = &records[c * 12..c * 12 + 12];
+        let (ep_ref, ix_ref) = references(s, false);
+        let er = &pick(i, ep_ref, history, &t.bc4, zero).ep;
+        let ir = &pick(i, ix_ref, history, &t.bc4, zero).ix;
+        let ep = [
+            zz_const::<8>(s[2]).wrapping_add(er[0]),
+            zz_const::<8>(s[3]).wrapping_add(er[1]),
+        ];
+        let ix = add_mod8_16(unpack_pairs16(&t.rank4_pair, &s[4..12]), ir);
+        history[i & (HISTORY - 1)] = Bc4State { ep, ix, _pad: [0; 14] };
+        // SAFETY: caller verified AVX2 + BMI2.
+        unsafe { bc4_alpha_avx2(ep[0], ep[1], &ix, &mut out_chunk[c * 8..c * 8 + 8]) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc4_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let mut engine = LaneEngine::<12, 1>::new(t, BC4_WIDTHS);
     let mut history = [Bc4State::default(); HISTORY];
@@ -1755,21 +2292,29 @@ unsafe fn decode_bc4_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), 
     for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
         let count = out_chunk.len() / 8;
         // SAFETY: caller verified AVX2 + BMI2.
-        unsafe { engine.decode_chunk_avx2(t, src, count, &mut records)? };
-        for c in 0..count {
-            let i = base + c;
-            let s = &records[c * 12..c * 12 + 12];
-            let (ep_ref, ix_ref) = references(s, false);
-            let er = &pick(i, ep_ref, &history, &t.bc4, &zero).ep;
-            let ir = &pick(i, ix_ref, &history, &t.bc4, &zero).ix;
-            let ep = [
-                zz_const::<8>(s[2]).wrapping_add(er[0]),
-                zz_const::<8>(s[3]).wrapping_add(er[1]),
-            ];
-            let ix = add_mod8_16(unpack_pairs16(&t.rank4_pair, &s[4..12]), ir);
-            history[i & (HISTORY - 1)] = Bc4State { ep, ix, _pad: [0; 14] };
-            // SAFETY: caller verified AVX2 + BMI2.
-            unsafe { bc4_alpha_avx2(ep[0], ep[1], &ix, &mut out_chunk[c * 8..c * 8 + 8]) };
+        unsafe {
+            engine.decode_chunk_avx2(t, src, count, &mut records)?;
+            unpack_bc4_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+        }
+        base += count;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
+unsafe fn decode_bc4_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    let mut engine = LaneEngine::<12, 1>::new(t, BC4_WIDTHS);
+    let mut history = [Bc4State::default(); HISTORY];
+    let zero = Bc4State::default();
+    let mut records = [0u8; CHUNK_BLOCKS * 12];
+    let mut base = 0usize;
+    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 8) {
+        let count = out_chunk.len() / 8;
+        // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+        unsafe {
+            engine.decode_chunk_avx512(t, src, count, &mut records)?;
+            unpack_bc4_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
         }
         base += count;
     }
@@ -1816,6 +2361,47 @@ fn decode_bc5_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
+#[inline]
+unsafe fn unpack_bc5_chunk_avx2(
+    records: &[u8],
+    count: usize,
+    base: usize,
+    history: &mut [Bc5State; HISTORY],
+    zero: &Bc5State,
+    t: &Tables,
+    out_chunk: &mut [u8],
+) {
+    for c in 0..count {
+        let i = base + c;
+        let s = &records[c * 24..c * 24 + 24];
+        let (ep_ref, ix_ref) = references(s, true);
+        let er = &pick(i, ep_ref, history, &t.bc5, zero).ep;
+        let ir = pick(i, ix_ref, history, &t.bc5, zero);
+        let ep = [
+            zz_const::<8>(s[4]).wrapping_add(er[0]),
+            zz_const::<8>(s[5]).wrapping_add(er[1]),
+            zz_const::<8>(s[6]).wrapping_add(er[2]),
+            zz_const::<8>(s[7]).wrapping_add(er[3]),
+        ];
+        let ix_0 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[8..16]), &ir.ix_0);
+        let ix_1 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[16..24]), &ir.ix_1);
+        history[i & (HISTORY - 1)] = Bc5State {
+            ep,
+            ix_0,
+            ix_1,
+            _pad: [0; 12],
+        };
+        let out = &mut out_chunk[c * 16..c * 16 + 16];
+        // SAFETY: caller verified AVX2 + BMI2.
+        unsafe {
+            bc4_alpha_avx2(ep[0], ep[1], &ix_0, &mut out[..8]);
+            bc4_alpha_avx2(ep[2], ep[3], &ix_1, &mut out[8..]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc5_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let mut engine = LaneEngine::<12, 2>::new(t, BC5_WIDTHS);
     let mut history = [Bc5State::default(); HISTORY];
@@ -1825,33 +2411,29 @@ unsafe fn decode_bc5_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), 
     for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
         let count = out_chunk.len() / 16;
         // SAFETY: caller verified AVX2 + BMI2.
-        unsafe { engine.decode_chunk_avx2(t, src, count, &mut records)? };
-        for c in 0..count {
-            let i = base + c;
-            let s = &records[c * 24..c * 24 + 24];
-            let (ep_ref, ix_ref) = references(s, true);
-            let er = &pick(i, ep_ref, &history, &t.bc5, &zero).ep;
-            let ir = pick(i, ix_ref, &history, &t.bc5, &zero);
-            let ep = [
-                zz_const::<8>(s[4]).wrapping_add(er[0]),
-                zz_const::<8>(s[5]).wrapping_add(er[1]),
-                zz_const::<8>(s[6]).wrapping_add(er[2]),
-                zz_const::<8>(s[7]).wrapping_add(er[3]),
-            ];
-            let ix_0 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[8..16]), &ir.ix_0);
-            let ix_1 = add_mod8_16(unpack_pairs16(&t.rank5_pair, &s[16..24]), &ir.ix_1);
-            history[i & (HISTORY - 1)] = Bc5State {
-                ep,
-                ix_0,
-                ix_1,
-                _pad: [0; 12],
-            };
-            let out = &mut out_chunk[c * 16..c * 16 + 16];
-            // SAFETY: caller verified AVX2 + BMI2.
-            unsafe {
-                bc4_alpha_avx2(ep[0], ep[1], &ix_0, &mut out[..8]);
-                bc4_alpha_avx2(ep[2], ep[3], &ix_1, &mut out[8..]);
-            }
+        unsafe {
+            engine.decode_chunk_avx2(t, src, count, &mut records)?;
+            unpack_bc5_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
+        }
+        base += count;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
+unsafe fn decode_bc5_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    let mut engine = LaneEngine::<12, 2>::new(t, BC5_WIDTHS);
+    let mut history = [Bc5State::default(); HISTORY];
+    let zero = Bc5State::default();
+    let mut records = [0u8; CHUNK_BLOCKS * 24];
+    let mut base = 0usize;
+    for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+        let count = out_chunk.len() / 16;
+        // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+        unsafe {
+            engine.decode_chunk_avx512(t, src, count, &mut records)?;
+            unpack_bc5_chunk_avx2(&records, count, base, &mut history, &zero, t, out_chunk);
         }
         base += count;
     }
@@ -1881,31 +2463,21 @@ fn add_indices_16_scalar(
     }
 }
 
+/// Packs 16 16-bit indices (each using up to 4 low bits) into a variable-width
+/// bitstream via AVX2 nibble packing + a single BMI2 `_pext_u64`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi2")]
 #[inline]
-unsafe fn add_indices_16_avx2_vec(
-    cur_vec: std::arch::x86_64::__m256i,
-    bits: u8,
-    refv: &[i16; 16],
-    ref_bits: u8,
-    out: &mut [i16; 16],
-) {
+unsafe fn pack_indices_bmi2(ix_vec: std::arch::x86_64::__m256i, pext_mask: u64) -> u64 {
     use std::arch::x86_64::*;
-    // SAFETY: `refv` and `out` are 32-byte arrays; `bits` is in `1..=4`.
-    unsafe {
-        let sh_cur = _mm_cvtsi32_si128(16 - i32::from(bits));
-        let cv = _mm256_sll_epi16(cur_vec, sh_cur);
-        let sum = if ref_bits == 0 || ref_bits > 16 {
-            cv
-        } else {
-            let sh_ref = _mm_cvtsi32_si128(16 - i32::from(ref_bits));
-            let rv = _mm256_sll_epi16(_mm256_loadu_si256(refv.as_ptr().cast()), sh_ref);
-            _mm256_add_epi16(cv, rv)
-        };
-        let res = _mm256_sra_epi16(sum, sh_cur);
-        _mm256_storeu_si256(out.as_mut_ptr().cast(), res);
-    }
+    let v = _mm256_and_si256(ix_vec, _mm256_set1_epi16(0x000f));
+    let lo = _mm256_castsi256_si128(v);
+    let hi = _mm256_extracti128_si256::<1>(v);
+    let bytes = _mm_packus_epi16(lo, hi);
+    let pairs = _mm_maddubs_epi16(bytes, _mm_set1_epi16(0x1001));
+    let packed = _mm_packus_epi16(pairs, pairs);
+    let nibbles64 = _mm_cvtsi128_si64(packed) as u64;
+    _pext_u64(nibbles64, pext_mask)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2061,14 +2633,17 @@ fn bc7_ep_row_scalar(st: [u8; 8], ref_row: &[u16; 8], info: &Bc7Ctrl) -> [u16; 8
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn bc7_ep_row_avx2(st: [u8; 8], ref_row: &[u16; 8], info: &Bc7Ctrl) -> [u16; 8] {
+unsafe fn bc7_ep_row_xmm_avx2(
+    bytes: std::arch::x86_64::__m128i,
+    ref_row: &[u16; 8],
+    info: &Bc7Ctrl,
+) -> [u16; 8] {
     use std::arch::x86_64::*;
     let mut row = [0u16; 8];
-    // SAFETY: `st` is 8 bytes, `ref_row`, `info.mask8`, `info.mul8`, and `row` are 16-byte arrays.
+    // SAFETY: `ref_row`, `info.mask8`, `info.mul8`, and `row` are 16-byte arrays.
     unsafe {
         let zero = _mm_setzero_si128();
         let ones = _mm_set1_epi16(1);
-        let bytes = _mm_loadl_epi64(st.as_ptr().cast());
         let v16 = _mm_unpacklo_epi8(bytes, zero);
         let half = _mm_srli_epi16(v16, 1);
         let sign = _mm_sub_epi16(zero, _mm_and_si128(v16, ones));
@@ -2081,6 +2656,175 @@ unsafe fn bc7_ep_row_avx2(st: [u8; 8], ref_row: &[u16; 8], info: &Bc7Ctrl) -> [u
         _mm_storeu_si128(row.as_mut_ptr().cast(), _mm_add_epi16(base, residual));
     }
     row
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bc7_ep_rows2_avx2(
+    st_ptr: *const u8,
+    ref0: &[u16; 8],
+    ref1: &[u16; 8],
+    info: &Bc7Ctrl,
+) -> ([u16; 8], [u16; 8]) {
+    use std::arch::x86_64::*;
+    let mut row0 = [0u16; 8];
+    let mut row1 = [0u16; 8];
+    // SAFETY: caller guarantees `st_ptr` points to 16 readable bytes; `ref0`, `ref1`,
+    // `info.mul8`, `info.mask8`, `row0`, and `row1` are 16-byte arrays.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let ones = _mm256_set1_epi16(1);
+        let bytes16 = _mm_loadu_si128(st_ptr.cast());
+        let v16 = _mm256_cvtepu8_epi16(bytes16);
+        let half = _mm256_srli_epi16(v16, 1);
+        let sign = _mm256_sub_epi16(zero, _mm256_and_si256(v16, ones));
+        let zz = _mm256_xor_si256(half, sign);
+        let mul = _mm256_broadcastsi128_si256(_mm_loadu_si128(info.mul8.as_ptr().cast()));
+        let mask = _mm256_broadcastsi128_si256(_mm_loadu_si128(info.mask8.as_ptr().cast()));
+        let r0 = _mm_loadu_si128(ref0.as_ptr().cast());
+        let r1 = _mm_loadu_si128(ref1.as_ptr().cast());
+        let r = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
+        let res = _mm256_add_epi16(_mm256_and_si256(r, mask), _mm256_mullo_epi16(zz, mul));
+        _mm_storeu_si128(row0.as_mut_ptr().cast(), _mm256_castsi256_si128(res));
+        _mm_storeu_si128(row1.as_mut_ptr().cast(), _mm256_extracti128_si256::<1>(res));
+    }
+    (row0, row1)
+}
+
+/// Fast specialized BC7 block packer using compile-time constant bit offsets
+/// across all 8 BC7 modes and pre-packed BMI2 index bitstreams `ix0`/`ix1`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn bc7_pack_fast(rows: &[[u16; 8]; 3], ix0: u64, ix1: u64, info: &Bc7Ctrl, out: &mut [u8]) {
+    #[inline(always)]
+    fn pack6<const SH: u32, const W: u32>(r: &[[u16; 8]; 3], ch: usize) -> u64 {
+        let c = 2 * ch;
+        u64::from(r[0][c] >> SH)
+            | (u64::from(r[0][c + 1] >> SH) << W)
+            | (u64::from(r[1][c] >> SH) << (2 * W))
+            | (u64::from(r[1][c + 1] >> SH) << (3 * W))
+            | (u64::from(r[2][c] >> SH) << (4 * W))
+            | (u64::from(r[2][c + 1] >> SH) << (5 * W))
+    }
+    #[inline(always)]
+    fn pack4<const SH: u32, const W: u32>(r: &[[u16; 8]; 3], ch: usize) -> u64 {
+        let c = 2 * ch;
+        u64::from(r[0][c] >> SH)
+            | (u64::from(r[0][c + 1] >> SH) << W)
+            | (u64::from(r[1][c] >> SH) << (2 * W))
+            | (u64::from(r[1][c + 1] >> SH) << (3 * W))
+    }
+    #[inline(always)]
+    fn pack2<const SH: u32, const W: u32>(r: &[u16; 8], ch: usize) -> u64 {
+        let c = 2 * ch;
+        u64::from(r[c] >> SH) | (u64::from(r[c + 1] >> SH) << W)
+    }
+
+    let (lo, hi): (u64, u64) = match info.mode {
+        0 => {
+            let rb = pack6::<12, 4>(rows, 0);
+            let gb = pack6::<12, 4>(rows, 1);
+            let bb = pack6::<12, 4>(rows, 2);
+            let p = u64::from((rows[0][0] >> 11) & 1)
+                | (u64::from((rows[0][1] >> 11) & 1) << 1)
+                | (u64::from((rows[1][0] >> 11) & 1) << 2)
+                | (u64::from((rows[1][1] >> 11) & 1) << 3)
+                | (u64::from((rows[2][0] >> 11) & 1) << 4)
+                | (u64::from((rows[2][1] >> 11) & 1) << 5);
+            let lo = 1u64 | (u64::from(info.part & 15) << 1) | (rb << 5) | (gb << 29) | (bb << 53);
+            let hi = (bb >> 11) | (p << 13) | (ix0 << 19);
+            (lo, hi)
+        }
+        1 => {
+            let rb = pack4::<10, 6>(rows, 0);
+            let gb = pack4::<10, 6>(rows, 1);
+            let bb = pack4::<10, 6>(rows, 2);
+            let p = u64::from((rows[0][0] >> 9) & 1) | (u64::from((rows[1][0] >> 9) & 1) << 1);
+            let lo = 2u64 | (u64::from(info.part) << 2) | (rb << 8) | (gb << 32) | (bb << 56);
+            let hi = (bb >> 8) | (p << 16) | (ix0 << 18);
+            (lo, hi)
+        }
+        2 => {
+            let rb = pack6::<11, 5>(rows, 0);
+            let gb = pack6::<11, 5>(rows, 1);
+            let bb = pack6::<11, 5>(rows, 2);
+            let lo = 4u64 | (u64::from(info.part) << 3) | (rb << 9) | (gb << 39);
+            let hi = (gb >> 25) | (bb << 5) | (ix0 << 35);
+            (lo, hi)
+        }
+        3 => {
+            let rb = pack4::<9, 7>(rows, 0);
+            let gb = pack4::<9, 7>(rows, 1);
+            let bb = pack4::<9, 7>(rows, 2);
+            let p = u64::from((rows[0][0] >> 8) & 1)
+                | (u64::from((rows[0][1] >> 8) & 1) << 1)
+                | (u64::from((rows[1][0] >> 8) & 1) << 2)
+                | (u64::from((rows[1][1] >> 8) & 1) << 3);
+            let lo = 8u64 | (u64::from(info.part) << 4) | (rb << 10) | (gb << 38);
+            let hi = (gb >> 26) | (bb << 2) | (p << 30) | (ix0 << 34);
+            (lo, hi)
+        }
+        4 => {
+            let r0 = &rows[0];
+            let e0 = pack2::<11, 5>(r0, usize::from(info.order[0]));
+            let e1 = pack2::<11, 5>(r0, usize::from(info.order[1]));
+            let e2 = pack2::<11, 5>(r0, usize::from(info.order[2]));
+            let e3 = pack2::<10, 6>(r0, usize::from(info.order[3]));
+            let lo = 16u64
+                | (u64::from(info.rot) << 5)
+                | (u64::from((info.ctrl >> 5) & 1) << 7)
+                | (e0 << 8)
+                | (e1 << 18)
+                | (e2 << 28)
+                | (e3 << 38)
+                | (ix1 << 50);
+            let hi = (ix1 >> 14) | (ix0 << 17);
+            (lo, hi)
+        }
+        5 => {
+            let r0 = &rows[0];
+            let e0 = pack2::<9, 7>(r0, usize::from(info.order[0]));
+            let e1 = pack2::<9, 7>(r0, usize::from(info.order[1]));
+            let e2 = pack2::<9, 7>(r0, usize::from(info.order[2]));
+            let e3 = pack2::<8, 8>(r0, usize::from(info.order[3]));
+            let lo = 32u64
+                | (u64::from(info.rot) << 6)
+                | (e0 << 8)
+                | (e1 << 22)
+                | (e2 << 36)
+                | (e3 << 50);
+            let hi = (e3 >> 14) | (ix0 << 2) | (ix1 << 33);
+            (lo, hi)
+        }
+        6 => {
+            let r0 = &rows[0];
+            let e0 = pack2::<9, 7>(r0, 0);
+            let e1 = pack2::<9, 7>(r0, 1);
+            let e2 = pack2::<9, 7>(r0, 2);
+            let e3 = pack2::<9, 7>(r0, 3);
+            let p0 = u64::from((r0[0] >> 8) & 1);
+            let p1 = u64::from((r0[1] >> 8) & 1);
+            let lo = 64u64 | (e0 << 7) | (e1 << 21) | (e2 << 35) | (e3 << 49) | (p0 << 63);
+            let hi = p1 | (ix0 << 1);
+            (lo, hi)
+        }
+        _ => {
+            let rb = pack4::<11, 5>(rows, 0);
+            let gb = pack4::<11, 5>(rows, 1);
+            let bb = pack4::<11, 5>(rows, 2);
+            let ab = pack4::<11, 5>(rows, 3);
+            let p = u64::from((rows[0][0] >> 10) & 1)
+                | (u64::from((rows[0][1] >> 10) & 1) << 1)
+                | (u64::from((rows[1][0] >> 10) & 1) << 2)
+                | (u64::from((rows[1][1] >> 10) & 1) << 3);
+            let lo = 128u64 | (u64::from(info.part) << 8) | (rb << 14) | (gb << 34) | (bb << 54);
+            let hi = (bb >> 10) | (ab << 10) | (p << 30) | (ix0 << 34);
+            (lo, hi)
+        }
+    };
+    out[..8].copy_from_slice(&lo.to_le_bytes());
+    out[8..16].copy_from_slice(&hi.to_le_bytes());
 }
 
 #[inline(always)]
@@ -2234,6 +2978,137 @@ fn decode_bc7_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn add_indices_16_avx2_reg(
+    cur_vec: std::arch::x86_64::__m256i,
+    bits: u8,
+    refv: &[i16; 16],
+    ref_bits: u8,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // SAFETY: `refv` is a 32-byte array; `bits` is in `1..=4`.
+    unsafe {
+        let sh_cur = _mm_cvtsi32_si128(16 - i32::from(bits));
+        let cv = _mm256_sll_epi16(cur_vec, sh_cur);
+        let sum = if ref_bits == 0 || ref_bits > 16 {
+            cv
+        } else {
+            let sh_ref = _mm_cvtsi32_si128(16 - i32::from(ref_bits));
+            let rv = _mm256_sll_epi16(_mm256_loadu_si256(refv.as_ptr().cast()), sh_ref);
+            _mm256_add_epi16(cv, rv)
+        };
+        _mm256_sra_epi16(sum, sh_cur)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+#[inline]
+unsafe fn unpack_bc7_chunk_avx2(
+    records: &[u8],
+    count: usize,
+    base: usize,
+    history: &mut [(Bc7Ep, Bc7Ix); HISTORY],
+    zero: &(Bc7Ep, Bc7Ix),
+    t: &Tables,
+    out_chunk: &mut [u8],
+) -> Result<(), Error> {
+    use std::arch::x86_64::*;
+    for c in 0..count {
+        let i = base + c;
+        let s = &records[c * 32..c * 32 + 32];
+        // Software-prefetch next block's history/dictionary entries and control metadata.
+        if c + 1 < count {
+            let ns = &records[(c + 1) * 32..(c + 1) * 32 + 32];
+            let (nep, nix) = references(ns, true);
+            let np_ep = pick(i + 1, nep, history, &t.bc7, zero) as *const (Bc7Ep, Bc7Ix);
+            let np_ix = pick(i + 1, nix, history, &t.bc7, zero) as *const (Bc7Ep, Bc7Ix);
+            // SAFETY: `np_ep` and `np_ix` point to valid `(Bc7Ep, Bc7Ix)` entries.
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(np_ep.cast());
+                _mm_prefetch::<_MM_HINT_T0>(np_ix.cast::<u8>().add(64).cast());
+            }
+        }
+        let (ep_ref, ix_ref) = references(s, true);
+        let info = &t.ctrl7_info[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
+        if info.ctrl == 0 {
+            return Err(Error("unused BC7 control code"));
+        }
+        let subsets = usize::from(info.subsets);
+        let mut rows = [[0u16; 8]; 3];
+        // SAFETY: `s.len() == 32`, and caller verified AVX2 + BMI2.
+        let (ix0_v, ix1_v, ix0_bits, ix1_bits) = unsafe {
+            let r = &pick(i, ep_ref, history, &t.bc7, zero).0;
+            let common = subsets.min(usize::from(r.subsets));
+            if subsets == 1 {
+                let bytes0 = _mm_loadl_epi64(s.as_ptr().add(4).cast());
+                rows[0] = bc7_ep_row_xmm_avx2(bytes0, &r.rows[0], info);
+            } else if subsets == 2 {
+                let r1 = &r.rows[usize::from(1 < common)];
+                let (rw0, rw1) = bc7_ep_rows2_avx2(s.as_ptr().add(4), &r.rows[0], r1, info);
+                rows[0] = rw0;
+                rows[1] = rw1;
+            } else {
+                // Modes 0 & 2 have `prec[3] == 0` (`mul8[6..8] == mask8[6..8] == 0`),
+                // so trailing bytes `s[10..12]` / `s[18..20]` are masked to zero.
+                let r1 = &r.rows[usize::from(1 < common)];
+                let (rw0, rw1) = bc7_ep_rows2_avx2(s.as_ptr().add(4), &r.rows[0], r1, info);
+                rows[0] = rw0;
+                rows[1] = rw1;
+                let w20 = u64::from(u16::from_le_bytes([s[20], s[21]]));
+                let w10 = u64::from(u16::from_le_bytes([s[10], s[11]]));
+                let w18 = u64::from(u16::from_le_bytes([s[18], s[19]]));
+                let bytes2 = _mm_cvtsi64_si128((w20 | (w10 << 16) | (w18 << 32)) as i64);
+                let r2 = &r.rows[if 2 < common { 2 } else { 0 }];
+                rows[2] = bc7_ep_row_xmm_avx2(bytes2, r2, info);
+            }
+
+            let rx = &pick(i, ix_ref, history, &t.bc7, zero).1;
+            let (v0, p0) = if info.bits[0] != 0 {
+                let cur = load_bc7_nibbles_avx2(s, [22, 24, 26, 28]);
+                let res = add_indices_16_avx2_reg(cur, info.bits[0], &rx.ix[0], rx.bits[0]);
+                (res, pack_indices_bmi2(res, info.ix_pext_mask[0]))
+            } else {
+                (_mm256_setzero_si256(), 0u64)
+            };
+            let (v1, p1) = if info.bits[1] != 0 {
+                let cur = load_bc7_nibbles_avx2(s, [12, 14, 16, 20]);
+                let res = add_indices_16_avx2_reg(cur, info.bits[1], &rx.ix[1], rx.bits[1]);
+                (res, pack_indices_bmi2(res, info.ix_pext_mask[1]))
+            } else {
+                (_mm256_setzero_si256(), 0u64)
+            };
+            (v0, v1, p0, p1)
+        };
+
+        // Write only live fields directly into the history ring slot.
+        let slot = &mut history[i & (HISTORY - 1)];
+        slot.0.ctrl = info.ctrl;
+        slot.0.subsets = info.subsets;
+        slot.0.rows[0] = rows[0];
+        if subsets >= 2 {
+            slot.0.rows[1] = rows[1];
+            if subsets == 3 {
+                slot.0.rows[2] = rows[2];
+            }
+        }
+        slot.1.bits = info.bits;
+        // SAFETY: `slot.1.ix[0]` and `slot.1.ix[1]` are 32-byte arrays.
+        unsafe {
+            if info.bits[0] != 0 {
+                _mm256_storeu_si256(slot.1.ix[0].as_mut_ptr().cast(), ix0_v);
+            }
+            if info.bits[1] != 0 {
+                _mm256_storeu_si256(slot.1.ix[1].as_mut_ptr().cast(), ix1_v);
+            }
+        }
+        bc7_pack_fast(&rows, ix0_bits, ix1_bits, info, &mut out_chunk[c * 16..c * 16 + 16]);
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc7_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     SCRATCH.with(|cell| {
@@ -2246,62 +3121,32 @@ unsafe fn decode_bc7_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), 
         for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
             let count = out_chunk.len() / 16;
             // SAFETY: caller verified AVX2 + BMI2.
-            unsafe { engine.decode_chunk_avx2(t, src, count, &mut records)? };
-            for c in 0..count {
-                let i = base + c;
-                let s = &records[c * 32..c * 32 + 32];
-                let (ep_ref, ix_ref) = references(s, true);
-                let info = &t.ctrl7_info[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
-                if info.ctrl == 0 {
-                    return Err(Error("unused BC7 control code"));
-                }
-                let subsets = usize::from(info.subsets);
-                let r = &pick(i, ep_ref, history, &t.bc7, &zero).0;
-                let common = subsets.min(usize::from(r.subsets));
-                let mut ep = Bc7Ep {
-                    ctrl: info.ctrl,
-                    subsets: info.subsets,
-                    rows: [[0; 8]; 3],
-                };
-                // SAFETY: caller verified AVX2.
-                unsafe {
-                    if subsets == 1 {
-                        let st0 = [s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]];
-                        ep.rows[0] = bc7_ep_row_avx2(st0, &r.rows[0], info);
-                    } else if subsets == 2 {
-                        let st0 = [s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]];
-                        let st1 = [s[12], s[13], s[14], s[15], s[16], s[17], s[18], s[19]];
-                        ep.rows[0] = bc7_ep_row_avx2(st0, &r.rows[0], info);
-                        let r1 = &r.rows[usize::from(1 < common)];
-                        ep.rows[1] = bc7_ep_row_avx2(st1, r1, info);
-                    } else {
-                        let st0 = [s[4], s[5], s[6], s[7], s[8], s[9], 0, 0];
-                        let st1 = [s[12], s[13], s[14], s[15], s[16], s[17], 0, 0];
-                        let st2 = [s[20], s[21], s[10], s[11], s[18], s[19], 0, 0];
-                        ep.rows[0] = bc7_ep_row_avx2(st0, &r.rows[0], info);
-                        ep.rows[1] = bc7_ep_row_avx2(st1, &r.rows[usize::from(1 < common)], info);
-                        let r2 = &r.rows[if 2 < common { 2 } else { 0 }];
-                        ep.rows[2] = bc7_ep_row_avx2(st2, r2, info);
-                    }
-                }
-                let rx = &pick(i, ix_ref, history, &t.bc7, &zero).1;
-                let mut ix = Bc7Ix {
-                    bits: info.bits,
-                    ix: [[0; 16]; 2],
-                };
-                // SAFETY: caller verified AVX2.
-                unsafe {
-                    if info.bits[0] != 0 {
-                        let cur = load_bc7_nibbles_avx2(s, [22, 24, 26, 28]);
-                        add_indices_16_avx2_vec(cur, info.bits[0], &rx.ix[0], rx.bits[0], &mut ix.ix[0]);
-                    }
-                    if info.bits[1] != 0 {
-                        let cur = load_bc7_nibbles_avx2(s, [12, 14, 16, 20]);
-                        add_indices_16_avx2_vec(cur, info.bits[1], &rx.ix[1], rx.bits[1], &mut ix.ix[1]);
-                    }
-                }
-                history[i & (HISTORY - 1)] = (ep, ix);
-                bc7_pack(&ep, &ix, info, &mut out_chunk[c * 16..c * 16 + 16]);
+            unsafe {
+                engine.decode_chunk_avx2(t, src, count, &mut records)?;
+                unpack_bc7_chunk_avx2(&records, count, base, history, &zero, t, out_chunk)?;
+            }
+            base += count;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
+unsafe fn decode_bc7_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc7;
+        let zero = (Bc7Ep::default(), Bc7Ix::default());
+        let mut engine = LaneEngine::<16, 2>::new(t, BC7_WIDTHS);
+        let mut records = [0u8; CHUNK_BLOCKS * 32];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+            let count = out_chunk.len() / 16;
+            // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx512(t, src, count, &mut records)?;
+                unpack_bc7_chunk_avx2(&records, count, base, history, &zero, t, out_chunk)?;
             }
             base += count;
         }
@@ -2679,6 +3524,151 @@ fn decode_bc6_scalar(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error
 }
 
 #[cfg(target_arch = "x86_64")]
+const BC6_PEXT_2SUB: [u64; 32] = {
+    let mut t = [0u64; 32];
+    let mut part = 0usize;
+    while part < 32 {
+        t[part] = make_pext_mask(3, 1u16 | (1u16 << ANCHOR2[part]));
+        part += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "x86_64")]
+const BC6_PEXT_1SUB: u64 = make_pext_mask(4, 1u16);
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn bc6_pack_fast(
+    ep: &Bc6Ep,
+    ix_bits: u64,
+    mode: u8,
+    part: u8,
+    shift: [u32; 4],
+    out: &mut [u8],
+) {
+    let mut fields = [0u16; 16];
+    let s0 = shift[0];
+    let s1 = shift[1];
+    let s2 = shift[2];
+    let s3 = shift[3];
+    fields[0] = (ep.e[0][0] ^ 0x8000) >> s0;
+    fields[1] = (ep.e[0][1] ^ 0x8000) >> s0;
+    fields[2] = (ep.e[0][2] ^ 0x8000) >> s0;
+    fields[4] = (ep.e[1][0] ^ 0x8000) >> s1;
+    fields[5] = (ep.e[1][1] ^ 0x8000) >> s2;
+    fields[6] = (ep.e[1][2] ^ 0x8000) >> s3;
+    if mode < 11 {
+        fields[8] = (ep.e[2][0] ^ 0x8000) >> s1;
+        fields[9] = (ep.e[2][1] ^ 0x8000) >> s2;
+        fields[10] = (ep.e[2][2] ^ 0x8000) >> s3;
+        fields[12] = (ep.e[3][0] ^ 0x8000) >> s1;
+        fields[13] = (ep.e[3][1] ^ 0x8000) >> s2;
+        fields[14] = (ep.e[3][2] ^ 0x8000) >> s3;
+        fields[15] = u16::from(part);
+    }
+    let layout = &BC6_COMPILED[usize::from(mode)];
+    let mut v = u128::from(layout.code);
+    for run in &layout.runs[..layout.count] {
+        // SAFETY: `run.slot < 16` by construction in `r()`.
+        let f = unsafe { *fields.get_unchecked(usize::from(run.slot)) };
+        let val = u128::from((f >> run.first) & run.mask);
+        v |= val << run.at;
+    }
+    v |= u128::from(ix_bits) << layout.header_bits;
+    out[..16].copy_from_slice(&v.to_le_bytes());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+#[inline]
+unsafe fn unpack_bc6_chunk_avx2(
+    records: &[u8],
+    count: usize,
+    base: usize,
+    history: &mut [(Bc6Ep, Bc6Ix); HISTORY],
+    zero: &(Bc6Ep, Bc6Ix),
+    t: &Tables,
+    out_chunk: &mut [u8],
+) -> Result<(), Error> {
+    use std::arch::x86_64::*;
+    for c in 0..count {
+        let i = base + c;
+        let s = &records[c * 32..c * 32 + 32];
+        if c + 1 < count {
+            let ns = &records[(c + 1) * 32..(c + 1) * 32 + 32];
+            let (nep, nix) = references(ns, true);
+            let np_ep = pick(i + 1, nep, history, &t.bc6, zero) as *const (Bc6Ep, Bc6Ix);
+            let np_ix = pick(i + 1, nix, history, &t.bc6, zero) as *const (Bc6Ep, Bc6Ix);
+            _mm_prefetch::<_MM_HINT_T0>(np_ep.cast());
+            _mm_prefetch::<_MM_HINT_T0>(np_ix.cast());
+        }
+        let (ep_ref, ix_ref) = references(s, true);
+        let mode = s[30].wrapping_add(1);
+        if !(1..=14).contains(&mode) {
+            return Err(Error("BC6H mode out of range"));
+        }
+        let two = mode < 11;
+        let part = s[31] & 31;
+        let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
+        let e0 = [
+            zz16(wide16(s[4], s[5])),
+            zz16(wide16(s[6], s[7])),
+            zz16(wide16(s[8], s[9])),
+        ];
+        let e1 = [
+            zz16(wide16(s[10], s[11])),
+            zz16(wide16(s[12], s[13])),
+            zz16(wide16(s[14], s[15])),
+        ];
+        let r = &pick(i, ep_ref, history, &t.bc6, zero).0;
+        let mut ep = Bc6Ep::default();
+        let m0 = 0xffffu16 << shift[0];
+        let m1 = [0xffffu16 << shift[1], 0xffffu16 << shift[2], 0xffffu16 << shift[3]];
+        for ch in 0..3 {
+            ep.e[0][ch] = r.e[0][ch].wrapping_add(e0[ch] << shift[0]) & m0;
+            ep.e[1][ch] = r.e[1][ch].wrapping_add(e1[ch] << shift[1 + ch]) & m1[ch];
+        }
+        if two {
+            let e2 = [zz16(s[16].into()), zz16(s[18].into()), zz16(s[20].into())];
+            let e3 = [zz16(s[17].into()), zz16(s[19].into()), zz16(s[21].into())];
+            for ch in 0..3 {
+                ep.e[2][ch] = r.e[2][ch].wrapping_add(e2[ch] << shift[1 + ch]) & m1[ch];
+                ep.e[3][ch] = r.e[3][ch].wrapping_add(e3[ch] << shift[1 + ch]) & m1[ch];
+            }
+        } else {
+            for ch in 0..3 {
+                ep.e[2][ch] = (ep.e[0][ch] >> shift[0]) << shift[1];
+            }
+            ep.e[3] = ep.e[1];
+        }
+        let rx = &pick(i, ix_ref, history, &t.bc6, zero).1;
+        let bits = bc6_index_bits(mode);
+        let pext_mask = if two {
+            BC6_PEXT_2SUB[usize::from(part)]
+        } else {
+            BC6_PEXT_1SUB
+        };
+        let bias = 1i16 << (bits - 1);
+        // SAFETY: caller verified AVX2 + BMI2.
+        let (ix_v, ix_bits) = unsafe {
+            let cur = load_bc6_nibbles_avx2(s);
+            let res = add_indices_16_avx2_reg(cur, bits, &rx.ix, rx.bits);
+            let biased = _mm256_add_epi16(res, _mm256_set1_epi16(bias));
+            (res, pack_indices_bmi2(biased, pext_mask))
+        };
+        let slot = &mut history[i & (HISTORY - 1)];
+        slot.0 = ep;
+        slot.1.mode = mode;
+        slot.1.bits = bits;
+        // SAFETY: `slot.1.ix` is a 32-byte array.
+        unsafe { _mm256_storeu_si256(slot.1.ix.as_mut_ptr().cast(), ix_v) };
+        bc6_pack_fast(&ep, ix_bits, mode, part, shift, &mut out_chunk[c * 16..c * 16 + 16]);
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi2")]
 unsafe fn decode_bc6_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     SCRATCH.with(|cell| {
@@ -2698,62 +3688,39 @@ unsafe fn decode_bc6_avx2(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), 
         for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
             let count = out_chunk.len() / 16;
             // SAFETY: caller verified AVX2 + BMI2.
-            unsafe { engine.decode_chunk_avx2(t, src, count, &mut records)? };
-            for c in 0..count {
-                let i = base + c;
-                let s = &records[c * 32..c * 32 + 32];
-                let (ep_ref, ix_ref) = references(s, true);
-                let mode = s[30].wrapping_add(1);
-                if !(1..=14).contains(&mode) {
-                    return Err(Error("BC6H mode out of range"));
-                }
-                let two = mode < 11;
-                let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
-                let e0 = [
-                    zz16(wide16(s[4], s[5])),
-                    zz16(wide16(s[6], s[7])),
-                    zz16(wide16(s[8], s[9])),
-                ];
-                let e1 = [
-                    zz16(wide16(s[10], s[11])),
-                    zz16(wide16(s[12], s[13])),
-                    zz16(wide16(s[14], s[15])),
-                ];
-                let r = &pick(i, ep_ref, history, &t.bc6, &zero).0;
-                let mut ep = Bc6Ep::default();
-                let m0 = 0xffffu16 << shift[0];
-                let m1 = [0xffffu16 << shift[1], 0xffffu16 << shift[2], 0xffffu16 << shift[3]];
-                for ch in 0..3 {
-                    ep.e[0][ch] = r.e[0][ch].wrapping_add(e0[ch] << shift[0]) & m0;
-                    ep.e[1][ch] = r.e[1][ch].wrapping_add(e1[ch] << shift[1 + ch]) & m1[ch];
-                }
-                if two {
-                    let e2 = [zz16(s[16].into()), zz16(s[18].into()), zz16(s[20].into())];
-                    let e3 = [zz16(s[17].into()), zz16(s[19].into()), zz16(s[21].into())];
-                    for ch in 0..3 {
-                        ep.e[2][ch] = r.e[2][ch].wrapping_add(e2[ch] << shift[1 + ch]) & m1[ch];
-                        ep.e[3][ch] = r.e[3][ch].wrapping_add(e3[ch] << shift[1 + ch]) & m1[ch];
-                    }
-                } else {
-                    for ch in 0..3 {
-                        ep.e[2][ch] = (ep.e[0][ch] >> shift[0]) << shift[1];
-                    }
-                    ep.e[3] = ep.e[1];
-                }
-                let rx = &pick(i, ix_ref, history, &t.bc6, &zero).1;
-                let bits = bc6_index_bits(mode);
-                let mut ix = Bc6Ix {
-                    mode,
-                    bits,
-                    ix: [0; 16],
-                };
-                // SAFETY: caller verified AVX2.
-                unsafe {
-                    let cur = load_bc6_nibbles_avx2(s);
-                    add_indices_16_avx2_vec(cur, bits, &rx.ix, rx.bits, &mut ix.ix);
-                }
-                history[i & (HISTORY - 1)] = (ep, ix);
-                bc6_pack(&ep, &ix, mode, s[31] & 31, shift, &mut out_chunk[c * 16..c * 16 + 16]);
+            unsafe {
+                engine.decode_chunk_avx2(t, src, count, &mut records)?;
+                unpack_bc6_chunk_avx2(&records, count, base, history, &zero, t, out_chunk)?;
+            }
+            base += count;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,avx2,bmi2")]
+unsafe fn decode_bc6_avx512(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let history = &mut scratch.bc6;
+        let zero = (
+            Bc6Ep::default(),
+            Bc6Ix {
+                mode: 11,
+                bits: 4,
+                ..Default::default()
+            },
+        );
+        let mut engine = LaneEngine::<16, 2>::new(t, BC6_WIDTHS);
+        let mut records = [0u8; CHUNK_BLOCKS * 32];
+        let mut base = 0usize;
+        for out_chunk in dst.chunks_mut(CHUNK_BLOCKS * 16) {
+            let count = out_chunk.len() / 16;
+            // SAFETY: caller verified AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+            unsafe {
+                engine.decode_chunk_avx512(t, src, count, &mut records)?;
+                unpack_bc6_chunk_avx2(&records, count, base, history, &zero, t, out_chunk)?;
             }
             base += count;
         }
@@ -3783,13 +4750,43 @@ mod tests {
                     "scalar decode mismatch for BC{bc}, {blocks} blocks, frag {frag_syms}"
                 );
 
-                if blocks == 320 {
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("bmi2")
+                {
+                    let mut got_avx2 = vec![0u8; blocks * block];
+                    // SAFETY: runtime check confirmed AVX2 + BMI2.
+                    unsafe { decode_avx2_bmi2(bc, &src, &mut got_avx2, &t).unwrap() };
+                    assert_eq!(
+                        got_avx2, expected,
+                        "AVX2 decode mismatch for BC{bc}, {blocks} blocks, frag {frag_syms}"
+                    );
+                }
+
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                    && std::arch::is_x86_feature_detected!("avx512vbmi2")
+                    && std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("bmi2")
+                {
+                    let mut got_avx512 = vec![0u8; blocks * block];
+                    // SAFETY: runtime check confirmed AVX-512F/BW/VL/VBMI2 + AVX2 + BMI2.
+                    unsafe { decode_avx512(bc, &src, &mut got_avx512, &t).unwrap() };
+                    assert_eq!(
+                        got_avx512, expected,
+                        "AVX-512 decode mismatch for BC{bc}, {blocks} blocks, frag {frag_syms}"
+                    );
+                }
+
+                if blocks == 320 || (bc == 7 && blocks == 600) || (bc == 1 && blocks == 1) {
                     batch_inputs.push((bc, src, expected));
                 }
             }
         }
 
-        // Verify parallel `decode_batch` across all 6 formats simultaneously.
+        // Verify parallel `decode_batch` across uneven mixed-size jobs (1 to 600 blocks).
         let mut outputs: Vec<Vec<u8>> = batch_inputs
             .iter()
             .map(|(_, _, exp)| vec![0u8; exp.len()])
@@ -3802,6 +4799,58 @@ mod tests {
         decode_batch(&mut jobs, &t, 6).unwrap();
         for ((bc, _, exp), got) in batch_inputs.iter().zip(&outputs) {
             assert_eq!(got, exp, "decode_batch mismatch for BC{bc}");
+        }
+    }
+
+    /// Exhaustively verifies the AVX-512 SoA threshold classifier and 31-bit
+    /// reciprocal division across every slot `0..65536` of every model `0..128`
+    /// in `Tables::builtin()`.
+    #[test]
+    fn avx512_model_tables_match_reference_all_128_models_all_65536_slots() {
+        let t = Tables::builtin().unwrap();
+        for m in 0..MODELS {
+            let model = &t.models[m];
+            let freq = &t.freq[m];
+            let start = &t.start[m];
+            for slot in 0..65536u32 {
+                let b_ref = bucket_of(&t, m as u8, slot);
+                let mut b_soa = 0usize;
+                for k in 0..(BUCKETS - 1) {
+                    if slot > u32::from(model.thresh16[k]) {
+                        b_soa += 1;
+                    }
+                }
+                assert_eq!(b_soa, b_ref, "model {m} slot {slot} bucket mismatch");
+                let e_start = if b_soa == 0 {
+                    1u32
+                } else {
+                    u32::from(model.ent_start16[b_soa - 1])
+                };
+                let e_freq = u32::from(model.ent_freq16[b_soa]);
+                let e_recip = if b_soa < 2 {
+                    0u32
+                } else {
+                    model.ent_recip31[b_soa - 2]
+                };
+                let sym_base = if b_soa == 0 { 0u32 } else { 1u32 << (b_soa - 1) };
+                let offset = slot.wrapping_sub(e_start);
+                let q = ((u64::from(offset) * u64::from(e_recip)) >> 31) as u32;
+                let sym_soa = sym_base + q;
+                let (sym_ref, f_ref, rem_ref) = if b_ref == 0 {
+                    (0u32, freq[0] - 1, slot.wrapping_sub(1))
+                } else {
+                    let off = slot - start[b_ref];
+                    let q_ref = off / freq[b_ref];
+                    ((1u32 << (b_ref - 1)) + q_ref, freq[b_ref], off - q_ref * freq[b_ref])
+                };
+                assert_eq!(sym_soa, sym_ref, "model {m} slot {slot} sym mismatch");
+                assert_eq!(e_freq, f_ref, "model {m} slot {slot} freq mismatch");
+                // Check `(H - q) * f + offset == H * f + rem` for representative H = 0x0101.
+                let h = 0x0101u32;
+                let x_soa = h.wrapping_sub(q).wrapping_mul(e_freq).wrapping_add(offset);
+                let x_ref = h.wrapping_mul(f_ref).wrapping_add(rem_ref);
+                assert_eq!(x_soa, x_ref, "model {m} slot {slot} state mismatch");
+            }
         }
     }
 }

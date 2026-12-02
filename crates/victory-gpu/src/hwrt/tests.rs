@@ -730,3 +730,165 @@ fn hwrt_overlap_eviction_and_static_vs_dynamic_meshlet_ib_cache() {
     );
     let _ = (&mib, &verts);
 }
+
+/// Verifies Wave 2 HWRT CPU optimizations:
+/// - `decode_rockstar_meshlet_ib` tight `max_base_vi` bound, `prev_meshlet_id`
+///   cache across multi-meshlet transitions, `flip_winding`, and OOB zeroing.
+/// - `decode_rockstar_quant24_vb` hoisted `swizzle` modes 0/1/2 + non-8 stride.
+/// - Parallel multi-BLAS `execute_blas_batch` via `land::each_under`.
+/// - `tlas_table_cap` hysteresis across steady-state BLAS count oscillations.
+#[test]
+fn hwrt_wave2_fast_decoders_parallel_batch_and_tlas_cap_hysteresis() {
+    // 1. Multi-meshlet IB with 2 meshlets (base_vi = 0 and base_vi = 4),
+    //    4 triangles: 2 in meshlet 0, 1 in meshlet 1, 1 OOB vertex index.
+    let mut mib = Vec::<u8>::new();
+    mib.extend_from_slice(&2u32.to_le_bytes()); // num_meshlets = 2
+    mib.extend_from_slice(&4u32.to_le_bytes()); // num_packed_tris = 4
+    mib.extend_from_slice(&0u32.to_le_bytes()); // pad
+    // Meshlet 0 header: base_vi = 0
+    mib.extend_from_slice(&[0u8; 16]);
+    // Meshlet 1 header: m0 = 0, m1 = 4 (base_vi = 4)
+    mib.extend_from_slice(&0u32.to_le_bytes());
+    mib.extend_from_slice(&4u32.to_le_bytes());
+    mib.extend_from_slice(&0u64.to_le_bytes());
+    let pack = |i0: u32, i1: u32, i2: u32, mid: u32| -> u32 {
+        (i0 & 0x7F) | ((i1 & 0x7F) << 7) | ((i2 & 0x7F) << 14) | ((mid & 0x7FF) << 21)
+    };
+    mib.extend_from_slice(&pack(0, 1, 2, 0).to_le_bytes());
+    mib.extend_from_slice(&pack(2, 1, 3, 0).to_le_bytes());
+    mib.extend_from_slice(&pack(0, 1, 2, 1).to_le_bytes());
+    mib.extend_from_slice(&pack(0, 1, 3, 1).to_le_bytes()); // hits vi[7] = 99 >= vertex_count(10)
+    // vertex_indices: 8 u16s
+    for idx in [0u16, 1, 2, 3, 4, 5, 6, 99] {
+        mib.extend_from_slice(&idx.to_le_bytes());
+    }
+    let mut stage = Vec::new();
+    let (off, icount) = decode_rockstar_meshlet_ib(mib.as_ptr() as u64, 12, 10, false, &mut stage)
+        .expect("decode meshlet IB");
+    assert_eq!((off, icount), (0, 12));
+    let got: Vec<u16> = stage.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+    assert_eq!(got, vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 0, 0, 0]);
+
+    let mut stage_flip = Vec::new();
+    let (_, icount_flip) =
+        decode_rockstar_meshlet_ib(mib.as_ptr() as u64, 12, 10, true, &mut stage_flip)
+            .expect("decode flipped meshlet IB");
+    assert_eq!(icount_flip, 12);
+    let got_flip: Vec<u16> =
+        stage_flip.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+    assert_eq!(got_flip, vec![2, 1, 0, 3, 1, 2, 6, 5, 4, 0, 0, 0]);
+
+    // 2. Rockstar quant24 VB across all 3 swizzle modes (0, 1, 2) with stride=16.
+    for swizzle in [0u32, 1, 2] {
+        let mut raw = Vec::<u8>::new();
+        let bias = [1.0f32, 2.0, 3.0];
+        let scale = [0.5f32, 0.25, 0.125];
+        for b in bias {
+            raw.extend_from_slice(&b.to_le_bytes());
+        }
+        raw.extend_from_slice(&swizzle.to_le_bytes());
+        for s in scale {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        // Vertex 0: q0=10, q1=20, q2=30; Vertex 1: q0=4, q1=8, q2=12 (stride 16)
+        let encode = |q0: u32, q1: u32, q2: u32| -> [u32; 2] {
+            [(q0 << 8) | (q1 & 0xFF), (q2 << 16) | ((q1 >> 8) & 0xFFFF)]
+        };
+        for (q0, q1, q2) in [(10, 20, 30), (4, 8, 12)] {
+            let [w0, w1] = encode(q0, q1, q2);
+            raw.extend_from_slice(&w0.to_le_bytes());
+            raw.extend_from_slice(&w1.to_le_bytes());
+            raw.extend_from_slice(&[0xCCu8; 8]); // stride padding
+        }
+        let mut vb_stage = Vec::new();
+        let (vb_off, _, _, got_swz, first_pos) =
+            decode_rockstar_quant24_vb(raw.as_ptr() as u64 + 0x20, 2, 16, &mut vb_stage)
+                .expect("decode quant24 VB");
+        assert_eq!((vb_off, got_swz), (0, swizzle));
+        let floats: Vec<f32> =
+            vb_stage.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
+        let expect_v = |q0: f32, q1: f32, q2: f32| {
+            let (a, b, c) = (scale[0] * q0 + bias[0], scale[1] * q1 + bias[1], scale[2] * q2 + bias[2]);
+            match swizzle {
+                0 => [c, b, a],
+                1 => [b, c, a],
+                _ => [a, b, c],
+            }
+        };
+        let e0 = expect_v(10.0, 20.0, 30.0);
+        let e1 = expect_v(4.0, 8.0, 12.0);
+        assert_eq!(first_pos, e0);
+        assert_eq!(&floats[0..3], &e0);
+        assert_eq!(&floats[3..6], &e1);
+    }
+
+    // Check hysteresis: once cap grows to 8192 for 3500 BLASes, it stays 8192
+    // when approx_blas drops to 1500 (`min_cap = 4096`, `8192 <= 2 * 4096`),
+    // shrinks when cached_cap exceeds `2 * min_cap`, and grows at 5000 BLASes.
+    assert_eq!(tlas_table_cap_for(3500, 0), 8192);
+    assert_eq!(tlas_table_cap_for(1500, 8192), 8192);
+    assert_eq!(tlas_table_cap_for(1500, 16384), 4096);
+    assert_eq!(tlas_table_cap_for(5000, 8192), 16384);
+
+    // 3. Parallel multi-BLAS batch (6 static quant24 + meshlet BLASes).
+    let Some(host) = crate::host::host() else { return };
+    let Some(mgr) = manager() else { return };
+
+    // Build 6 static quant24 + meshlet BLASes in one batch (>= 4 triggers parallel pre-decode).
+    let mut q24_buf = Vec::<u8>::new();
+    for f in [0.0f32, 0.0, 0.0] {
+        q24_buf.extend_from_slice(&f.to_le_bytes());
+    }
+    q24_buf.extend_from_slice(&2u32.to_le_bytes()); // swizzle = 2
+    for f in [1.0f32, 1.0, 1.0] {
+        q24_buf.extend_from_slice(&f.to_le_bytes());
+    }
+    q24_buf.extend_from_slice(&0u32.to_le_bytes());
+    for (q0, q1, q2) in [(0u32, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1)] {
+        let w0 = (q0 << 8) | (q1 & 0xFF);
+        let w1 = (q2 << 16) | ((q1 >> 8) & 0xFFFF);
+        q24_buf.extend_from_slice(&w0.to_le_bytes());
+        q24_buf.extend_from_slice(&w1.to_le_bytes());
+    }
+    let list = host.new_list().expect("new_list");
+    let base_va = 0x5500_0000u64;
+    let batch: Vec<OwnedBuild> = (0..6u64)
+        .map(|i| OwnedBuild {
+            dest_va: base_va + i * 0x1000,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries: vec![OwnedGeometry::Triangles {
+                flags: 1,
+                transform3x4: 0,
+                index_format: ROCKSTAR_MESHLET_IFMT,
+                vertex_format: ROCKSTAR_QUANT24_VFMT,
+                index_count: 9,
+                vertex_count: 7,
+                index_buffer: mib.as_ptr() as u64,
+                vertex_buffer: q24_buf.as_ptr() as u64 + 0x20,
+                vertex_stride: 8,
+            }],
+            postbuild: Vec::new(),
+        })
+        .collect();
+    mgr.execute_blas_batch(&list, &batch);
+    // SAFETY: closing and executing test list on host device.
+    unsafe { list.list.Close().expect("Close") };
+    host.execute(&[&list]);
+    {
+        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        for i in 0..6u64 {
+            assert!(
+                map.contains_key(&(base_va + i * 0x1000)),
+                "parallel batch BLAS {i} must be inserted"
+            );
+        }
+    }
+    title_memory_freed(base_va as usize, 0x1_0000);
+    let _ = (&mib, &q24_buf);
+}

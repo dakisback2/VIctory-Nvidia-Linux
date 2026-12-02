@@ -46,8 +46,7 @@ pub(crate) struct Staging {
     #[cfg(feature = "diagnostics")]
     size: u64,
     data: *mut u8,
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
+    fp: Arc<StagingFootprints>,
     layout: victory_formats::texture::Layout,
     /// Mips per array slice, of the title's texture.
     mips: u32,
@@ -145,6 +144,72 @@ unsafe impl Sync for Staging {}
 const STAGING_SHARDS: usize = 64;
 static STAGING: [RwLock<Option<HashMap<usize, Arc<Staging>>>>; STAGING_SHARDS] =
     [const { RwLock::new(None) }; STAGING_SHARDS];
+
+type StagingFootprintKey = (i32, u64, u32, u16, u16, i32, i32, u32, u32, u32);
+
+struct StagingFootprints {
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    rows: Vec<u32>,
+    total: u64,
+}
+
+/// Caches `GetCopyableFootprints` results across identical texture shapes so
+/// staging creation and `zeros` avoid ~150k+ D3D12 COM calls and ~300k `Vec`
+/// allocations per run.
+static STAGING_FOOTPRINTS: RwLock<Option<HashMap<StagingFootprintKey, Arc<StagingFootprints>>>> =
+    RwLock::new(None);
+
+fn cached_footprints(
+    host: &crate::host::Host,
+    d: &D3D12_RESOURCE_DESC,
+    first_subresource: u32,
+    count: u32,
+) -> Option<Arc<StagingFootprints>> {
+    if count == 0 {
+        return None;
+    }
+    let key: StagingFootprintKey = (
+        d.Dimension.0,
+        d.Width,
+        d.Height,
+        d.DepthOrArraySize,
+        d.MipLevels,
+        d.Format.0,
+        d.Layout.0,
+        d.SampleDesc.Count,
+        first_subresource,
+        count,
+    );
+    {
+        let map = STAGING_FOOTPRINTS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(fp) = map.as_ref().and_then(|m| m.get(&key)) {
+            return Some(fp.clone());
+        }
+    }
+    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+    let mut rows = vec![0u32; count as usize];
+    let mut total = 0u64;
+    // SAFETY: outputs for `count` subresources on a valid resource description.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            d,
+            first_subresource,
+            count,
+            0,
+            Some(footprints.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            None,
+            Some(&mut total),
+        );
+    }
+    if total == 0 || total == u64::MAX {
+        return None;
+    }
+    let entry = Arc::new(StagingFootprints { footprints, rows, total });
+    let mut map = STAGING_FOOTPRINTS.write().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    Some(map.entry(key).or_insert(entry).clone())
+}
 
 #[inline]
 fn staging_shard(resource: usize) -> &'static RwLock<Option<HashMap<usize, Arc<Staging>>>> {
@@ -657,6 +722,20 @@ pub(crate) fn let_go_idle() {
     let mut gone = Vec::new();
     let mut bytes = 0u64;
     for shard in &STAGING {
+        // Scan under a shared read lock first so idle sweeps never block
+        // concurrent `victory-thin` readers on shards with no evictable entries.
+        let has_idle = {
+            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+            map.as_ref().is_some_and(|map| {
+                map.values().any(|s| {
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                })
+            })
+        };
+        if !has_idle {
+            continue;
+        }
         let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = map.as_mut()
             && !map.is_empty()
@@ -872,10 +951,10 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// AES-NI lanes (when supported) or four folded-multiplication lanes over 64
-/// bytes at a time. (Not a cryptographic digest, which took 0.27 ms/MB; nobody
-/// crafts colliding textures.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed: eight
+/// AES-NI lanes over 128 bytes at a time (when supported) or four
+/// folded-multiplication lanes over 64 bytes at a time. (Not a cryptographic
+/// digest, which took 0.27 ms/MB; nobody crafts colliding textures.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
     #[cfg(target_arch = "x86_64")]
     {
@@ -914,48 +993,64 @@ unsafe fn digest_aes(bytes: &[u8]) -> Digest {
         0x9e37_79b9_7f4a_7c15_u64 as i64,
         0xc2b2_ae3d_27d4_eb4f_u64 as i64,
     );
-    let (blocks, rest) = bytes.as_chunks::<64>();
+    let mut s4 = _mm_set_epi64x(
+        0x517c_c1b7_2722_0a95_u64 as i64,
+        0x2545_f491_4f6c_dd1d_u64 as i64,
+    );
+    let mut s5 = _mm_set_epi64x(
+        0x94d0_49bb_1331_11eb_u64 as i64,
+        0xbf58_476d_1ce4_e5b9_u64 as i64,
+    );
+    let mut s6 = _mm_set_epi64x(
+        0xd1b5_4a32_d192_ed03_u64 as i64,
+        0x76b3_9e57_3a2b_c4d5_u64 as i64,
+    );
+    let mut s7 = _mm_set_epi64x(
+        0x369d_ea0f_31a5_3f85_u64 as i64,
+        0xdb4f_0b91_75ae_2165_u64 as i64,
+    );
+    let (blocks, rest) = bytes.as_chunks::<128>();
     for block in blocks {
         let p = block.as_ptr().cast::<__m128i>();
-        // SAFETY: `block` has 64 readable bytes; unaligned loads are valid for any address.
-        let (c0, c1, c2, c3) = unsafe {
-            (
-                _mm_loadu_si128(p),
-                _mm_loadu_si128(p.add(1)),
-                _mm_loadu_si128(p.add(2)),
-                _mm_loadu_si128(p.add(3)),
-            )
-        };
-        s0 = _mm_aesenc_si128(s0, c0);
-        s1 = _mm_aesenc_si128(s1, c1);
-        s2 = _mm_aesenc_si128(s2, c2);
-        s3 = _mm_aesenc_si128(s3, c3);
+        // SAFETY: `block` has 128 readable bytes; unaligned loads are valid for any address.
+        unsafe {
+            s0 = _mm_aesenc_si128(s0, _mm_loadu_si128(p));
+            s1 = _mm_aesenc_si128(s1, _mm_loadu_si128(p.add(1)));
+            s2 = _mm_aesenc_si128(s2, _mm_loadu_si128(p.add(2)));
+            s3 = _mm_aesenc_si128(s3, _mm_loadu_si128(p.add(3)));
+            s4 = _mm_aesenc_si128(s4, _mm_loadu_si128(p.add(4)));
+            s5 = _mm_aesenc_si128(s5, _mm_loadu_si128(p.add(5)));
+            s6 = _mm_aesenc_si128(s6, _mm_loadu_si128(p.add(6)));
+            s7 = _mm_aesenc_si128(s7, _mm_loadu_si128(p.add(7)));
+        }
     }
     if !rest.is_empty() {
-        let mut last = [0u8; 64];
+        let mut last = [0u8; 128];
         last[..rest.len()].copy_from_slice(rest);
         let p = last.as_ptr().cast::<__m128i>();
-        // SAFETY: `last` is a 64-byte stack array.
-        let (c0, c1, c2, c3) = unsafe {
-            (
-                _mm_loadu_si128(p),
-                _mm_loadu_si128(p.add(1)),
-                _mm_loadu_si128(p.add(2)),
-                _mm_loadu_si128(p.add(3)),
-            )
-        };
-        s0 = _mm_aesenc_si128(s0, c0);
-        s1 = _mm_aesenc_si128(s1, c1);
-        s2 = _mm_aesenc_si128(s2, c2);
-        s3 = _mm_aesenc_si128(s3, c3);
+        // SAFETY: `last` is a 128-byte stack array.
+        unsafe {
+            s0 = _mm_aesenc_si128(s0, _mm_loadu_si128(p));
+            s1 = _mm_aesenc_si128(s1, _mm_loadu_si128(p.add(1)));
+            s2 = _mm_aesenc_si128(s2, _mm_loadu_si128(p.add(2)));
+            s3 = _mm_aesenc_si128(s3, _mm_loadu_si128(p.add(3)));
+            s4 = _mm_aesenc_si128(s4, _mm_loadu_si128(p.add(4)));
+            s5 = _mm_aesenc_si128(s5, _mm_loadu_si128(p.add(5)));
+            s6 = _mm_aesenc_si128(s6, _mm_loadu_si128(p.add(6)));
+            s7 = _mm_aesenc_si128(s7, _mm_loadu_si128(p.add(7)));
+        }
     }
     let len = bytes.len() as u64;
     let len_v = _mm_set_epi64x(
         len as i64,
         len.wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64,
     );
-    let a = _mm_aesenc_si128(s0, _mm_aesenc_si128(s1, len_v));
-    let b = _mm_aesenc_si128(s2, _mm_aesenc_si128(s3, len_v));
+    let m0 = _mm_aesenc_si128(s0, _mm_aesenc_si128(s4, len_v));
+    let m1 = _mm_aesenc_si128(s1, _mm_aesenc_si128(s5, len_v));
+    let m2 = _mm_aesenc_si128(s2, _mm_aesenc_si128(s6, len_v));
+    let m3 = _mm_aesenc_si128(s3, _mm_aesenc_si128(s7, len_v));
+    let a = _mm_aesenc_si128(m0, _mm_aesenc_si128(m1, len_v));
+    let b = _mm_aesenc_si128(m2, _mm_aesenc_si128(m3, len_v));
     let mut out = _mm_aesenc_si128(a, b);
     out = _mm_aesenc_si128(out, _mm_xor_si128(a, len_v));
     out = _mm_aesenc_si128(
@@ -1052,9 +1147,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // concurrent frames never overwrite each other or stall on staging hashes.
     if staging.movie_plane() {
         let (at, len) = staging.memory();
-        let footprint = staging.footprints[0].Footprint;
+        let footprint = staging.fp.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
-        let bytes = pitch * staging.rows[0] as usize;
+        let bytes = pitch * staging.fp.rows[0] as usize;
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
@@ -1136,13 +1231,13 @@ fn record_upload(
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
-    for (i, footprint) in staging.footprints.iter().enumerate() {
+    for (i, footprint) in staging.fp.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
             let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
-            let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
+            let len = u64::from(f.RowPitch) * u64::from(staging.fp.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
                     format!(
@@ -1152,7 +1247,7 @@ fn record_upload(
                         d.DepthOrArraySize,
                         d.Format.0,
                         d.MipLevels,
-                        staging.footprints.len(),
+                        staging.fp.footprints.len(),
                         staging.size,
                         base + footprint.Offset,
                         f.Width,
@@ -1223,22 +1318,16 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     let d = unsafe { texture.GetDesc() };
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
     let count = u32::from(d.MipLevels) * layers;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
-    let mut bytes = 0u64;
-    // SAFETY: outputs for `count` subresources.
-    unsafe {
-        host.device
-            .GetCopyableFootprints(&d, 0, count, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut bytes));
-    }
-    if bytes == 0 || bytes == u64::MAX {
+    let Some(fp) = cached_footprints(host, &d, 0, count) else {
         return;
-    }
+    };
+    let bytes = fp.total;
     let Some((buffer, data)) = list.upload(host, bytes) else {
         return;
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    for (i, footprint) in footprints.iter().enumerate() {
+    for (i, footprint) in fp.footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1295,9 +1384,9 @@ impl Staging {
             && desc.depth == 1
             && desc.mips == 1
             && desc.samples == 1
-            && self.footprints.len() == 1
-            && self.footprints[0].Offset == 0
-            && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
+            && self.fp.footprints.len() == 1
+            && self.fp.footprints[0].Offset == 0
+            && self.fp.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
     }
 
     /// Returns the bytes of title memory read.
@@ -1552,7 +1641,8 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
-        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+        let max_threads = detile_threads();
+        for (i, (footprint, &rows)) in self.fp.footprints.iter().zip(&self.fp.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
@@ -1565,15 +1655,39 @@ impl Staging {
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
+            if let Err(e) = self.layout.detile_parallel(
+                tiled,
+                mip,
+                slice,
+                linear,
+                pitch,
+                pitch * rows as usize,
+                max_threads,
+            ) {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
         }
     }
+}
+
+/// Worker cap for parallel macro-tile detiling of large (>= 12 MiB) 2D
+/// subresources; smaller textures always run inline inside `victory-formats`.
+fn detile_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        if crate::residency::limited_host_ram() {
+            return 1;
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if cores >= 16 {
+            4
+        } else if cores >= 8 {
+            2
+        } else {
+            1
+        }
+    })
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -1609,6 +1723,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     let len = len as usize;
     let mut print = 0u128;
     if len > 0
+        && !through_copy()
         && by_views()
         && let Some(_mapped) = crate::watch::title_memory_reading_now()
         && crate::views::shown_bytes(at as usize, len) == Some(len as u64)
@@ -1704,6 +1819,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     }
     let size = layout.bytes_from(from) as usize;
     if size > 0
+        && !through_copy()
         && by_views()
         && let Some(_mapped) = crate::watch::title_memory_reading_now()
         && crate::views::shown_bytes(memory as usize, size) == Some(size as u64)
@@ -1713,7 +1829,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return digest(slice) == held;
     }
     with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
+        if size > 0 && !crate::host::read_into(memory, read) && crate::host::read_there(memory, read) == 0 {
             return false;
         }
         digest(read) == held
@@ -2050,22 +2166,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     } else {
         (mips - first) * u32::from(d.DepthOrArraySize)
     };
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
-    let mut rows = vec![0u32; count as usize];
-    let mut total = 0;
-    // SAFETY: outputs for `count` subresources.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &d,
-            first - level0,
-            count,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        );
-    }
+    let fp = cached_footprints(host, &d, first - level0, count)?;
+    let total = fp.total;
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -2086,6 +2188,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
+    // Always increment `STAGED` 1-to-1 with `Staging` construction so `Drop`
+    // balances even if a concurrent staging race discards `candidate`.
+    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let candidate = Arc::new(Staging {
         buffer,
         base,
@@ -2093,8 +2199,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         #[cfg(feature = "diagnostics")]
         size: total,
         data,
-        footprints,
-        rows,
+        fp,
         layout,
         mips,
         first,
@@ -2127,8 +2232,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     };
     if won {
         tracing::debug!(?desc, total, "texture contents uploaded from title memory");
-        STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     }
     drop(dropped);
     Some(winner)
@@ -2397,6 +2500,48 @@ mod allocation_costs {
             assert!(!super::committed(base, 3 * BLOCK), "middle block is uncommitted");
             crate::views::views_gone(at, 3 * BLOCK);
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn detile_parallel_matches_single_threaded_on_4k_bc7_and_footprints_cache_reuses_arc() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        // 4096x4096 BC7 = 16 MiB (>= 12 MiB parallel detile threshold).
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 4096,
+            height: 4096,
+            depth: 1,
+            mips: 1,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D,
+        })
+        .expect("valid 4K BC7 layout");
+        let size = layout.size as usize;
+        let tiled: Vec<u8> = (0..size).map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8).collect();
+        let pitch = (4096 / 4) * 16;
+        let rows = 4096 / 4;
+        let mut single = vec![0u8; pitch * rows];
+        let mut parallel = vec![0u8; pitch * rows];
+        layout.detile(&tiled, 0, 0, &mut single, pitch, pitch * rows).unwrap();
+        layout.detile_parallel(&tiled, 0, 0, &mut parallel, pitch, pitch * rows, 4).unwrap();
+        assert_eq!(single, parallel);
+        if let Some(host) = crate::host::host() {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4096,
+                Height: 4096,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC7_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let a = super::cached_footprints(host, &desc, 0, 1).unwrap();
+            let b = super::cached_footprints(host, &desc, 0, 1).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&a, &b));
         }
     }
 

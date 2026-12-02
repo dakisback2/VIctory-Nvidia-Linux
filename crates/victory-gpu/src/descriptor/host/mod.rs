@@ -466,10 +466,11 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
-    /// The records of the title's heap as the pass over records copied in
-    /// as bytes last saw them ([`Copied::changes`]). Made on first
-    /// use.
-    copied: Mutex<Vec<u8>>,
+    /// The 12-byte `[tag, i, generation]` record headers of the title's heap as
+    /// the pass over records copied in as bytes last saw them
+    /// ([`Copied::changes_headers`]). Made on first use (12 B/slot instead of
+    /// 32 B/slot: ~7.3 MiB vs ~19.4 MiB, L3-resident on Zen 5).
+    copied: Mutex<Vec<[u32; 3]>>,
     /// New ones of them that wait for a draw ([`HostHeap::copied_wait`]),
     /// by the frame they were found in (constant buffer views).
     waiting: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,

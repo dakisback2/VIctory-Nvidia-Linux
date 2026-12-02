@@ -43,13 +43,15 @@ pub(super) fn integer_format_kind(format: u32) -> u32 {
     }
 }
 
-/// Host DXGI format of a non-buffer texture view, if known.
+/// Host DXGI format of a non-buffer texture view, if known (lock-free).
 pub(super) fn texture_view_format(view: &View) -> Option<u32> {
     pub(super) const BUFFER: u32 = 1;
-    let (resource, explicit) = match view {
-        View::Shader(r, desc) if desc.is_none_or(|d| d[1] != BUFFER) => (*r, desc.map_or(0, |d| d[0])),
+    let (resource, explicit, unordered) = match view {
+        View::Shader(r, desc) if desc.is_none_or(|d| d[1] != BUFFER) => {
+            (*r, desc.map_or(0, |d| d[0]), false)
+        }
         View::Unordered(r, _, desc) if desc.is_none_or(|d| d[1] != BUFFER) => {
-            (*r, desc.map_or(0, |d| d[0]))
+            (*r, desc.map_or(0, |d| d[0]), true)
         }
         View::Placed(_, resource, desc) if resource[0] != BUFFER => {
             let fmt = if desc[0] != 0 { desc[0] } else { resource[8] };
@@ -60,9 +62,12 @@ pub(super) fn texture_view_format(view: &View) -> Option<u32> {
     if explicit != 0 {
         return Some(crate::resource::pc_format(explicit));
     }
-    let tex = crate::resource::host_resource(resource as crate::object::This)?;
-    // SAFETY: live host resource.
-    let fmt = unsafe { tex.GetDesc().Format.0 as u32 };
+    let fmt = crate::resource::texture_format(resource as crate::object::This)?;
+    let fmt = if unordered && fmt == 67 {
+        crate::resource::target_format(fmt)
+    } else {
+        fmt
+    };
     (fmt != 0).then_some(fmt)
 }
 
@@ -1679,6 +1684,15 @@ impl HostHeap {
     /// `texture`, whether it now holds a view of a texture the title may
     /// fill; `seen` as for [`HostHeap::note_buffer`].
     pub(super) fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
+        if !texture {
+            if self.in_textures.contains(index) {
+                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                if self.in_textures.remove(index) {
+                    textures.remove(index);
+                }
+            }
+            return;
+        }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         // A table's slot lately: the draw that reads it uploads its
@@ -1687,7 +1701,7 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
-        if texture && !read_now {
+        if !read_now {
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             // Dekker publish-then-check against `tabled_in`: set `in_textures`
             // first and issue a `SeqCst` fence before re-reading `tabled_stamp`
@@ -1752,10 +1766,10 @@ impl HostHeap {
         if self.sampler {
             return Vec::new();
         }
-        // Measured for the texture side of the same gap (textures a shader
-        // picks by a computed index are neither made, if placed, nor
-        // uploaded): slots written with a placed texture view, and with a
-        // view of a texture object.
+        // Only queue texture objects the title itself fills (`title_fills`):
+        // render targets, depth buffers, UAV textures, and null SRVs hold host
+        // contents and were immediately evicted on dequeue after locking
+        // `self.textures` twice across recording/sync threads.
         let texture = match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1763,11 +1777,11 @@ impl HostHeap {
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                true
+                crate::resource::title_fills(*r as crate::object::This)
             }
             _ => false,
         };
-        let frame = crate::frame::current();
+        let frame = if texture { crate::frame::current() } else { 0 };
         self.queue_texture(index, texture, seen, frame);
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its

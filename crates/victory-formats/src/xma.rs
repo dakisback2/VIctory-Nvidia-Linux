@@ -174,44 +174,109 @@ impl Cursor<'_> {
                 if end > self.data.len() {
                     return None;
                 }
-                let rshift = 8 - shift;
-                let base = out.len();
-                out.resize(base + take, 0);
-                let dst = &mut out[base..base + take];
                 let src = &self.data[at..end];
-                let mut i = 0usize;
-                while i + 8 <= take {
-                    // SAFETY: `i + 8 <= take` and `src.len() == take + 1`, so
-                    // `src[i..i+8]` and `src[i+8]` are in-bounds.
-                    let (w, next_b) = unsafe {
-                        let w = u64::from_be_bytes(
-                            (src.as_ptr().add(i) as *const [u8; 8]).read_unaligned(),
-                        );
-                        let nb = *src.get_unchecked(i + 8);
-                        (w, nb)
-                    };
-                    let shifted = (w << shift) | (u64::from(next_b) >> rshift);
-                    // SAFETY: `i + 8 <= dst.len()`.
-                    unsafe {
-                        (dst.as_mut_ptr().add(i) as *mut [u8; 8])
-                            .write_unaligned(shifted.to_be_bytes());
-                    }
-                    i += 8;
-                }
-                while i < take {
-                    // SAFETY: `i + 1 < src.len()` and `i < dst.len()`.
-                    unsafe {
-                        let a = *src.get_unchecked(i);
-                        let b = *src.get_unchecked(i + 1);
-                        *dst.get_unchecked_mut(i) = (a << shift) | (b >> rshift);
-                    }
-                    i += 1;
+                out.reserve(take);
+                let base = out.len();
+                // SAFETY: `out.reserve(take)` guarantees `take` spare bytes at `base`,
+                // `copy_shifted_bytes` initializes every byte in `0..take`, and `src.len() == take + 1`.
+                unsafe {
+                    let dst_ptr = out.as_mut_ptr().add(base);
+                    copy_shifted_bytes(src, dst_ptr, take, shift);
+                    out.set_len(base + take);
                 }
             }
             self.pos += take * 8;
             total_bytes -= take;
         }
         Some(())
+    }
+}
+
+/// Copies `take` left-shifted bytes `dst[i] = (src[i] << shift) | (src[i+1] >> (8 - shift))`
+/// for `shift` in `1..=7`, initializing every byte in `dst[0..take]`.
+///
+/// # Safety
+/// `src.len() >= take + 1` and `dst` must be valid for `take` writable bytes.
+#[inline]
+unsafe fn copy_shifted_bytes(src: &[u8], dst: *mut u8, take: usize, shift: u32) {
+    debug_assert!((1..=7).contains(&shift) && src.len() > take);
+    #[cfg(target_arch = "x86_64")]
+    if take >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime check confirmed AVX2, and caller guarantees `src`/`dst` bounds.
+        unsafe { copy_shifted_avx2(src, dst, take, shift) };
+        return;
+    }
+    // SAFETY: caller guarantees `src.len() >= take + 1` and `dst` has `take` writable bytes.
+    unsafe { copy_shifted_scalar(src, dst, take, shift) };
+}
+
+#[inline]
+unsafe fn copy_shifted_scalar(src: &[u8], dst: *mut u8, take: usize, shift: u32) {
+    let rshift = 8 - shift;
+    let mut i = 0usize;
+    while i + 8 <= take {
+        // SAFETY: `i + 8 <= take` and `src.len() >= take + 1`.
+        let (w, next_b) = unsafe {
+            let w = u64::from_be_bytes((src.as_ptr().add(i) as *const [u8; 8]).read_unaligned());
+            let nb = *src.get_unchecked(i + 8);
+            (w, nb)
+        };
+        let shifted = (w << shift) | (u64::from(next_b) >> rshift);
+        // SAFETY: `i + 8 <= take`.
+        unsafe {
+            (dst.add(i) as *mut [u8; 8]).write_unaligned(shifted.to_be_bytes());
+        }
+        i += 8;
+    }
+    while i < take {
+        // SAFETY: `i + 1 < src.len()` and `i < take`.
+        unsafe {
+            let a = *src.get_unchecked(i);
+            let b = *src.get_unchecked(i + 1);
+            dst.add(i).write((a << shift) | (b >> rshift));
+        }
+        i += 1;
+    }
+}
+
+/// AVX2 32-byte/iter (plus 16B SSE2 / 8B / 1B tails) bit-shifted frame unpacker.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_shifted_avx2(src: &[u8], dst: *mut u8, take: usize, shift: u32) {
+    use std::arch::x86_64::*;
+    let rshift = 8 - shift;
+    let sh = _mm_cvtsi32_si128(shift as i32);
+    let rsh = _mm_cvtsi32_si128(rshift as i32);
+    let lo_mask256 = _mm256_set1_epi8((0xffu8 << shift) as i8);
+    let hi_mask256 = _mm256_set1_epi8((0xffu8 >> rshift) as i8);
+    let mut i = 0usize;
+    while i + 32 <= take {
+        // SAFETY: `i + 32 <= take` and `src.len() >= take + 1`, so `src[i..i+33]` is valid.
+        unsafe {
+            let a = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let b = _mm256_loadu_si256(src.as_ptr().add(i + 1).cast());
+            let left = _mm256_and_si256(_mm256_sll_epi16(a, sh), lo_mask256);
+            let right = _mm256_and_si256(_mm256_srl_epi16(b, rsh), hi_mask256);
+            _mm256_storeu_si256(dst.add(i).cast(), _mm256_or_si256(left, right));
+        }
+        i += 32;
+    }
+    if i + 16 <= take {
+        let lo_mask128 = _mm256_castsi256_si128(lo_mask256);
+        let hi_mask128 = _mm256_castsi256_si128(hi_mask256);
+        // SAFETY: `i + 16 <= take` and `src.len() >= take + 1`, so `src[i..i+17]` is valid.
+        unsafe {
+            let a = _mm_loadu_si128(src.as_ptr().add(i).cast());
+            let b = _mm_loadu_si128(src.as_ptr().add(i + 1).cast());
+            let left = _mm_and_si128(_mm_sll_epi16(a, sh), lo_mask128);
+            let right = _mm_and_si128(_mm_srl_epi16(b, rsh), hi_mask128);
+            _mm_storeu_si128(dst.add(i).cast(), _mm_or_si128(left, right));
+        }
+        i += 16;
+    }
+    if i < take {
+        // SAFETY: `src[i..]` has length `>= (take - i) + 1` and `dst.add(i)` has `take - i` bytes.
+        unsafe { copy_shifted_scalar(&src[i..], dst.add(i), take - i, shift) };
     }
 }
 
@@ -461,22 +526,47 @@ impl Vlc {
         self.read_long(bits, v, e)
     }
 
+    /// Decodes one VLC symbol and returns `(symbol, tail_bits)` where `tail_bits`
+    /// holds the bits immediately following the code, left-aligned at bit 31
+    /// (valid for up to `32 - code_len` trailing bits; all XMA VLC tables have
+    /// `code_len <= 22`, leaving at least 10 valid trailing bits).
+    #[inline(always)]
+    fn read_with_tail(&self, bits: &mut Bits) -> (i32, u32) {
+        let v = bits.peek32();
+        let idx = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        // SAFETY: `idx < VLC_PRIMARY_SIZE`.
+        let e = unsafe { *self.primary.get_unchecked(idx) };
+        if e.len != 0 {
+            let len = u32::from(e.len);
+            bits.pos += len as usize;
+            return (i32::from(e.value), v << len);
+        }
+        self.read_long_with_tail(bits, v, e)
+    }
+
     #[cold]
     fn read_long(&self, bits: &mut Bits, v: u32, e: VlcEntry) -> i32 {
+        self.read_long_with_tail(bits, v, e).0
+    }
+
+    #[cold]
+    fn read_long_with_tail(&self, bits: &mut Bits, v: u32, e: VlcEntry) -> (i32, u32) {
         if e.sub_bits != 0 {
             let sub_shift = 32 - VLC_PRIMARY_BITS - u32::from(e.sub_bits);
             let sub_mask = (1u32 << e.sub_bits) - 1;
             let sub_idx = (e.value as u16 as usize) + (((v >> sub_shift) & sub_mask) as usize);
             // SAFETY: `sub_idx` was bounded when constructing `secondary`.
             let se = unsafe { *self.secondary.get_unchecked(sub_idx) };
-            bits.pos += usize::from(se.len);
-            return i32::from(se.value);
+            let len = u32::from(se.len);
+            bits.pos += len as usize;
+            return (i32::from(se.value), v.wrapping_shl(len));
         }
         let start = e.value as u16 as usize;
         let i = start + self.codes[start..].partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
-        bits.pos += usize::from(len);
-        symbol
+        let len32 = u32::from(len);
+        bits.pos += len32 as usize;
+        (symbol, v.wrapping_shl(len32))
     }
 }
 
@@ -552,16 +642,19 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         }
     };
     #[cfg(target_arch = "x86_64")]
-    if m >= 4
-        && m.is_power_of_two()
-        && n == 2 * m
-        && out.len() >= n
-        && std::arch::is_x86_feature_detected!("avx2")
-    {
-        // SAFETY: runtime check confirmed AVX2 support, `m >= 4` is a power of two,
-        // `input.len() == n == 2 * m`, `out.len() >= n`, and `rotations` was built for `n`.
-        unsafe { imdct_half_avx2(input, out, scale, rotations) };
-        return;
+    if m.is_power_of_two() && n == 2 * m && out.len() >= n {
+        if m >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime check confirmed AVX-512F support, `m >= 16` is a power of two,
+            // `input.len() == n == 2 * m`, `out.len() >= n`, and `rotations` was built for `n`.
+            unsafe { imdct_half_avx512(input, out, scale, rotations) };
+            return;
+        }
+        if m >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime check confirmed AVX2 support, `m >= 4` is a power of two,
+            // `input.len() == n == 2 * m`, `out.len() >= n`, and `rotations` was built for `n`.
+            unsafe { imdct_half_avx2(input, out, scale, rotations) };
+            return;
+        }
     }
     imdct_half_scalar(input, out, scale, rotations);
 }
@@ -822,6 +915,279 @@ unsafe fn imdct_half_avx2(input: &[f32], out: &mut [f32], scale: f32, rotations:
             *out.get_unchecked_mut(2 * k + 6) = wi_arr[3];
         }
         k += 4;
+    }
+}
+
+/// IEEE-754 bit-exact AVX-512F 8-wide `f64` inverse MDCT (strict separate
+/// `vmulpd` + `vaddpd`/`vsubpd`, never FMA, matching scalar `f64` rounding bit-for-bit).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+unsafe fn imdct_half_avx512(input: &[f32], out: &mut [f32], scale: f32, rotations: &Rotations) {
+    use std::arch::x86_64::*;
+    let n = input.len();
+    let m = n / 2;
+    let mut stack = [std::mem::MaybeUninit::<f64>::uninit(); FRAME_SAMPLES];
+    let mut heap = Vec::new();
+    let (re_ptr, im_ptr): (*mut f64, *mut f64) = if m <= FRAME_SAMPLES / 2 {
+        let ptr = stack.as_mut_ptr().cast::<f64>();
+        // SAFETY: `2 * m <= FRAME_SAMPLES == stack.len()`.
+        (ptr, unsafe { ptr.add(m) })
+    } else {
+        heap.resize(2 * m, 0f64);
+        let ptr = heap.as_mut_ptr();
+        // SAFETY: `heap.len() == 2 * m`.
+        (ptr, unsafe { ptr.add(m) })
+    };
+
+    // Pre-rotation: initialize every `0..m` element via raw pointers before forming `&mut [f64]`.
+    // Caller guarantees `m >= 16` is a power of two, so `m` is an exact multiple of 16.
+    let mut i = 0usize;
+    while i + 8 <= m {
+        // SAFETY: `i + 8 <= m`, `reversed[i..i+8] < m`, `2*k < n`, `n-1-2*k < n`,
+        // and `re_ptr`/`im_ptr` point to disjoint `m`-element allocations.
+        unsafe {
+            let k0 = *rotations.reversed.get_unchecked(i) as usize;
+            let k1 = *rotations.reversed.get_unchecked(i + 1) as usize;
+            let k2 = *rotations.reversed.get_unchecked(i + 2) as usize;
+            let k3 = *rotations.reversed.get_unchecked(i + 3) as usize;
+            let k4 = *rotations.reversed.get_unchecked(i + 4) as usize;
+            let k5 = *rotations.reversed.get_unchecked(i + 5) as usize;
+            let k6 = *rotations.reversed.get_unchecked(i + 6) as usize;
+            let k7 = *rotations.reversed.get_unchecked(i + 7) as usize;
+            let a = _mm512_setr_pd(
+                *input.get_unchecked(2 * k0) as f64,
+                *input.get_unchecked(2 * k1) as f64,
+                *input.get_unchecked(2 * k2) as f64,
+                *input.get_unchecked(2 * k3) as f64,
+                *input.get_unchecked(2 * k4) as f64,
+                *input.get_unchecked(2 * k5) as f64,
+                *input.get_unchecked(2 * k6) as f64,
+                *input.get_unchecked(2 * k7) as f64,
+            );
+            let b = _mm512_setr_pd(
+                *input.get_unchecked(n - 1 - 2 * k0) as f64,
+                *input.get_unchecked(n - 1 - 2 * k1) as f64,
+                *input.get_unchecked(n - 1 - 2 * k2) as f64,
+                *input.get_unchecked(n - 1 - 2 * k3) as f64,
+                *input.get_unchecked(n - 1 - 2 * k4) as f64,
+                *input.get_unchecked(n - 1 - 2 * k5) as f64,
+                *input.get_unchecked(n - 1 - 2 * k6) as f64,
+                *input.get_unchecked(n - 1 - 2 * k7) as f64,
+            );
+            let c = _mm512_loadu_pd(rotations.pre_re_rev.as_ptr().add(i));
+            let s = _mm512_loadu_pd(rotations.pre_im_rev.as_ptr().add(i));
+            let rr = _mm512_sub_pd(_mm512_mul_pd(a, c), _mm512_mul_pd(b, s));
+            let ii = _mm512_add_pd(_mm512_mul_pd(a, s), _mm512_mul_pd(b, c));
+            _mm512_storeu_pd(re_ptr.add(i), rr);
+            _mm512_storeu_pd(im_ptr.add(i), ii);
+        }
+        i += 8;
+    }
+    // SAFETY: `m` is a multiple of 16, so all `0..m` elements in both regions were just initialized.
+    let (re, im) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(re_ptr, m),
+            std::slice::from_raw_parts_mut(im_ptr, m),
+        )
+    };
+
+    // Stage 1: len = 2, half = 1, twiddle = (1.0, 0.0). 16 points per iteration.
+    let one = _mm512_set1_pd(1.0);
+    let zero = _mm512_setzero_pd();
+    let mut p = 0usize;
+    while p + 16 <= m {
+        // SAFETY: `p + 16 <= m`.
+        unsafe {
+            let r0 = _mm512_loadu_pd(re.as_ptr().add(p));
+            let r1 = _mm512_loadu_pd(re.as_ptr().add(p + 8));
+            let i0 = _mm512_loadu_pd(im.as_ptr().add(p));
+            let i1 = _mm512_loadu_pd(im.as_ptr().add(p + 8));
+            let ar = _mm512_unpacklo_pd(r0, r1);
+            let br = _mm512_unpackhi_pd(r0, r1);
+            let ai = _mm512_unpacklo_pd(i0, i1);
+            let bi = _mm512_unpackhi_pd(i0, i1);
+            let tr = _mm512_sub_pd(_mm512_mul_pd(br, one), _mm512_mul_pd(bi, zero));
+            let ti = _mm512_add_pd(_mm512_mul_pd(br, zero), _mm512_mul_pd(bi, one));
+            let sum_r = _mm512_add_pd(ar, tr);
+            let dif_r = _mm512_sub_pd(ar, tr);
+            let sum_i = _mm512_add_pd(ai, ti);
+            let dif_i = _mm512_sub_pd(ai, ti);
+            _mm512_storeu_pd(re.as_mut_ptr().add(p), _mm512_unpacklo_pd(sum_r, dif_r));
+            _mm512_storeu_pd(re.as_mut_ptr().add(p + 8), _mm512_unpackhi_pd(sum_r, dif_r));
+            _mm512_storeu_pd(im.as_mut_ptr().add(p), _mm512_unpacklo_pd(sum_i, dif_i));
+            _mm512_storeu_pd(im.as_mut_ptr().add(p + 8), _mm512_unpackhi_pd(sum_i, dif_i));
+        }
+        p += 16;
+    }
+
+    // Stage 2: len = 4, half = 2. 16 points per iteration.
+    {
+        let wr0 = rotations.twiddle_re[1];
+        let wr1 = rotations.twiddle_re[2];
+        let wi0 = rotations.twiddle_im[1];
+        let wi1 = rotations.twiddle_im[2];
+        let cr = _mm512_setr_pd(wr0, wr1, wr0, wr1, wr0, wr1, wr0, wr1);
+        let ci = _mm512_setr_pd(wi0, wi1, wi0, wi1, wi0, wi1, wi0, wi1);
+        let mut p = 0usize;
+        while p + 16 <= m {
+            // SAFETY: `p + 16 <= m`.
+            unsafe {
+                let r0 = _mm512_loadu_pd(re.as_ptr().add(p));
+                let r1 = _mm512_loadu_pd(re.as_ptr().add(p + 8));
+                let i0 = _mm512_loadu_pd(im.as_ptr().add(p));
+                let i1 = _mm512_loadu_pd(im.as_ptr().add(p + 8));
+                let ar = _mm512_shuffle_f64x2::<0x88>(r0, r1);
+                let br = _mm512_shuffle_f64x2::<0xDD>(r0, r1);
+                let ai = _mm512_shuffle_f64x2::<0x88>(i0, i1);
+                let bi = _mm512_shuffle_f64x2::<0xDD>(i0, i1);
+                let tr = _mm512_sub_pd(_mm512_mul_pd(br, cr), _mm512_mul_pd(bi, ci));
+                let ti = _mm512_add_pd(_mm512_mul_pd(br, ci), _mm512_mul_pd(bi, cr));
+                let sum_r = _mm512_add_pd(ar, tr);
+                let dif_r = _mm512_sub_pd(ar, tr);
+                let sum_i = _mm512_add_pd(ai, ti);
+                let dif_i = _mm512_sub_pd(ai, ti);
+                let tr0 = _mm512_shuffle_f64x2::<0x44>(sum_r, dif_r);
+                let tr1 = _mm512_shuffle_f64x2::<0xEE>(sum_r, dif_r);
+                let ti0 = _mm512_shuffle_f64x2::<0x44>(sum_i, dif_i);
+                let ti1 = _mm512_shuffle_f64x2::<0xEE>(sum_i, dif_i);
+                _mm512_storeu_pd(re.as_mut_ptr().add(p), _mm512_shuffle_f64x2::<0xD8>(tr0, tr0));
+                _mm512_storeu_pd(
+                    re.as_mut_ptr().add(p + 8),
+                    _mm512_shuffle_f64x2::<0xD8>(tr1, tr1),
+                );
+                _mm512_storeu_pd(im.as_mut_ptr().add(p), _mm512_shuffle_f64x2::<0xD8>(ti0, ti0));
+                _mm512_storeu_pd(
+                    im.as_mut_ptr().add(p + 8),
+                    _mm512_shuffle_f64x2::<0xD8>(ti1, ti1),
+                );
+            }
+            p += 16;
+        }
+    }
+
+    // Stage 3: len = 8, half = 4. 16 points per iteration.
+    {
+        // SAFETY: `m >= 16` guarantees `twiddle_re/im.len() == m - 1 >= 15 >= 7`.
+        let (cr, ci) = unsafe {
+            let cr4 = _mm256_loadu_pd(rotations.twiddle_re.as_ptr().add(3));
+            let ci4 = _mm256_loadu_pd(rotations.twiddle_im.as_ptr().add(3));
+            (
+                _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(cr4), cr4),
+                _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(ci4), ci4),
+            )
+        };
+        let mut p = 0usize;
+        while p + 16 <= m {
+            // SAFETY: `p + 16 <= m`.
+            unsafe {
+                let r0 = _mm512_loadu_pd(re.as_ptr().add(p));
+                let r1 = _mm512_loadu_pd(re.as_ptr().add(p + 8));
+                let i0 = _mm512_loadu_pd(im.as_ptr().add(p));
+                let i1 = _mm512_loadu_pd(im.as_ptr().add(p + 8));
+                let ar = _mm512_shuffle_f64x2::<0x44>(r0, r1);
+                let br = _mm512_shuffle_f64x2::<0xEE>(r0, r1);
+                let ai = _mm512_shuffle_f64x2::<0x44>(i0, i1);
+                let bi = _mm512_shuffle_f64x2::<0xEE>(i0, i1);
+                let tr = _mm512_sub_pd(_mm512_mul_pd(br, cr), _mm512_mul_pd(bi, ci));
+                let ti = _mm512_add_pd(_mm512_mul_pd(br, ci), _mm512_mul_pd(bi, cr));
+                let sum_r = _mm512_add_pd(ar, tr);
+                let dif_r = _mm512_sub_pd(ar, tr);
+                let sum_i = _mm512_add_pd(ai, ti);
+                let dif_i = _mm512_sub_pd(ai, ti);
+                _mm512_storeu_pd(re.as_mut_ptr().add(p), _mm512_shuffle_f64x2::<0x44>(sum_r, dif_r));
+                _mm512_storeu_pd(
+                    re.as_mut_ptr().add(p + 8),
+                    _mm512_shuffle_f64x2::<0xEE>(sum_r, dif_r),
+                );
+                _mm512_storeu_pd(im.as_mut_ptr().add(p), _mm512_shuffle_f64x2::<0x44>(sum_i, dif_i));
+                _mm512_storeu_pd(
+                    im.as_mut_ptr().add(p + 8),
+                    _mm512_shuffle_f64x2::<0xEE>(sum_i, dif_i),
+                );
+            }
+            p += 16;
+        }
+    }
+
+    // Stages 4+: len >= 16, half >= 8 (exact multiples of 8 f64 lanes).
+    let mut len = 16usize;
+    while len <= m {
+        let half = len / 2;
+        // SAFETY: `half - 1 + half == len - 1 <= m - 1 == twiddle_re.len()`.
+        let wr_ptr = unsafe { rotations.twiddle_re.as_ptr().add(half - 1) };
+        // SAFETY: `half - 1 + half == len - 1 <= m - 1 == twiddle_im.len()`.
+        let wi_ptr = unsafe { rotations.twiddle_im.as_ptr().add(half - 1) };
+        let mut start = 0usize;
+        while start < m {
+            let mut k = 0usize;
+            while k < half {
+                // SAFETY: `start + k + half + 8 <= start + len <= m` and `k + 8 <= half`.
+                unsafe {
+                    let ar = _mm512_loadu_pd(re.as_ptr().add(start + k));
+                    let ai = _mm512_loadu_pd(im.as_ptr().add(start + k));
+                    let br = _mm512_loadu_pd(re.as_ptr().add(start + half + k));
+                    let bi = _mm512_loadu_pd(im.as_ptr().add(start + half + k));
+                    let cr = _mm512_loadu_pd(wr_ptr.add(k));
+                    let ci = _mm512_loadu_pd(wi_ptr.add(k));
+                    let tr = _mm512_sub_pd(_mm512_mul_pd(br, cr), _mm512_mul_pd(bi, ci));
+                    let ti = _mm512_add_pd(_mm512_mul_pd(br, ci), _mm512_mul_pd(bi, cr));
+                    _mm512_storeu_pd(re.as_mut_ptr().add(start + half + k), _mm512_sub_pd(ar, tr));
+                    _mm512_storeu_pd(im.as_mut_ptr().add(start + half + k), _mm512_sub_pd(ai, ti));
+                    _mm512_storeu_pd(re.as_mut_ptr().add(start + k), _mm512_add_pd(ar, tr));
+                    _mm512_storeu_pd(im.as_mut_ptr().add(start + k), _mm512_add_pd(ai, ti));
+                }
+                k += 8;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+
+    // Post-rotation: pair symmetric blocks `k` and `m - 8 - k` so `wi(k)` (even
+    // outputs) and reversed `wr(m - 8 - k)` (odd outputs) interleave directly into
+    // contiguous 64-byte ZMM stores with zero scalar scatter or STLF stalls.
+    let scale_v = _mm256_set1_ps(scale);
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let interleave_rev =
+        _mm512_setr_epi32(0, 15, 1, 14, 2, 13, 3, 12, 4, 11, 5, 10, 6, 9, 7, 8);
+    let half_m = m / 2;
+    let mut k = 0usize;
+    while k + 8 <= half_m {
+        let k2 = m - 8 - k;
+        // SAFETY: `k + 8 <= half_m <= k2` and `k2 + 8 <= m`, so `2 * k + 16 <= n`
+        // and `n - 16 - 2 * k >= 2 * k + 16` (disjoint 16-element output windows).
+        unsafe {
+            let rv0 = _mm512_loadu_pd(re.as_ptr().add(k));
+            let iv0 = _mm512_loadu_pd(im.as_ptr().add(k));
+            let cv0 = _mm512_loadu_pd(rotations.post_re.as_ptr().add(k));
+            let sv0 = _mm512_loadu_pd(rotations.post_im.as_ptr().add(k));
+            let wr0 = _mm512_sub_pd(_mm512_mul_pd(rv0, cv0), _mm512_mul_pd(iv0, sv0));
+            let wi0 = _mm512_add_pd(_mm512_mul_pd(rv0, sv0), _mm512_mul_pd(iv0, cv0));
+            let wr0_f = _mm256_mul_ps(_mm512_cvtpd_ps(wr0), scale_v);
+            let wi0_f = _mm256_mul_ps(_mm256_xor_ps(_mm512_cvtpd_ps(wi0), sign_mask), scale_v);
+
+            let rv1 = _mm512_loadu_pd(re.as_ptr().add(k2));
+            let iv1 = _mm512_loadu_pd(im.as_ptr().add(k2));
+            let cv1 = _mm512_loadu_pd(rotations.post_re.as_ptr().add(k2));
+            let sv1 = _mm512_loadu_pd(rotations.post_im.as_ptr().add(k2));
+            let wr1 = _mm512_sub_pd(_mm512_mul_pd(rv1, cv1), _mm512_mul_pd(iv1, sv1));
+            let wi1 = _mm512_add_pd(_mm512_mul_pd(rv1, sv1), _mm512_mul_pd(iv1, cv1));
+            let wr1_f = _mm256_mul_ps(_mm512_cvtpd_ps(wr1), scale_v);
+            let wi1_f = _mm256_mul_ps(_mm256_xor_ps(_mm512_cvtpd_ps(wi1), sign_mask), scale_v);
+
+            let lo_pair = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(wi0_f), wr1_f);
+            let hi_pair = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(wi1_f), wr0_f);
+            _mm512_storeu_ps(
+                out.as_mut_ptr().add(2 * k),
+                _mm512_permutexvar_ps(interleave_rev, lo_pair),
+            );
+            _mm512_storeu_ps(
+                out.as_mut_ptr().add(n - 16 - 2 * k),
+                _mm512_permutexvar_ps(interleave_rev, hi_pair),
+            );
+        }
+        k += 8;
     }
 }
 
@@ -1146,17 +1512,13 @@ impl Decoder {
             }
         }
         if self.channels == 1 {
-            let src = &self.ch[0].out[..FRAME_SAMPLES];
-            for (dst, &v) in out[..FRAME_SAMPLES].iter_mut().zip(src) {
-                *dst = to_i16(v);
-            }
+            pcm_convert_mono(&self.ch[0].out[..FRAME_SAMPLES], &mut out[..FRAME_SAMPLES]);
         } else {
-            let s0 = &self.ch[0].out[..FRAME_SAMPLES];
-            let s1 = &self.ch[1].out[..FRAME_SAMPLES];
-            for i in 0..FRAME_SAMPLES {
-                out[2 * i] = to_i16(s0[i]);
-                out[2 * i + 1] = to_i16(s1[i]);
-            }
+            pcm_convert_stereo(
+                &self.ch[0].out[..FRAME_SAMPLES],
+                &self.ch[1].out[..FRAME_SAMPLES],
+                &mut out[..FRAME_SAMPLES * 2],
+            );
         }
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
@@ -1313,6 +1675,25 @@ impl Decoder {
     }
 
     fn coefficients(&mut self, b: &mut Bits, c: usize) -> Result<(), Error> {
+        /// Bit patterns for `0.0..=15.0` as `f32`, avoiding int->float conversion in `vec4`.
+        const VEC4_F32_BITS: [u32; 16] = [
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            4.0f32.to_bits(),
+            5.0f32.to_bits(),
+            6.0f32.to_bits(),
+            7.0f32.to_bits(),
+            8.0f32.to_bits(),
+            9.0f32.to_bits(),
+            10.0f32.to_bits(),
+            11.0f32.to_bits(),
+            12.0f32.to_bits(),
+            13.0f32.to_bits(),
+            14.0f32.to_bits(),
+            15.0f32.to_bits(),
+        ];
         let codes = codes();
         let table = b.bit() as usize;
         let (run, level): (&[u16], &[f32]) = if table == 1 {
@@ -1321,14 +1702,47 @@ impl Decoder {
             (&COEF0_RUN, &COEF0_LEVEL)
         };
         let subframe_len = self.subframe_len;
+        let zero_limit = subframe_len >> 8;
         let ch = &mut self.ch[c];
         let mut rl_mode = false;
         let mut cur = 0;
         let mut num_zeros = 0;
         while (self.transmit_num_vec_coeffs || !rl_mode) && cur + 3 < ch.num_vec_coeffs {
-            let mut vals = [0u32; 4];
-            let idx = codes.vec4.read(b);
-            if idx < 0 {
+            let (idx, mut tail) = codes.vec4.read_with_tail(b);
+            if idx == 0 {
+                ch.coeffs[cur] = 0.0;
+                ch.coeffs[cur + 1] = 0.0;
+                ch.coeffs[cur + 2] = 0.0;
+                ch.coeffs[cur + 3] = 0.0;
+                num_zeros += 4;
+                rl_mode |= num_zeros > zero_limit;
+                cur += 4;
+            } else if idx > 0 {
+                // `VEC4` max code length is 14 bits, so all <= 4 sign bits sit in `tail`.
+                let vals = [
+                    (idx >> 12) as usize,
+                    ((idx >> 8) & 0xf) as usize,
+                    ((idx >> 4) & 0xf) as usize,
+                    (idx & 0xf) as usize,
+                ];
+                let mut signs = 0usize;
+                for v in vals {
+                    if v != 0 {
+                        let neg_bit = ((tail >> 31) ^ 1) << 31;
+                        tail <<= 1;
+                        signs += 1;
+                        ch.coeffs[cur] = f32::from_bits(VEC4_F32_BITS[v] | neg_bit);
+                        num_zeros = 0;
+                    } else {
+                        ch.coeffs[cur] = 0.0;
+                        num_zeros += 1;
+                        rl_mode |= num_zeros > zero_limit;
+                    }
+                    cur += 1;
+                }
+                b.pos += signs;
+            } else {
+                let mut vals = [0u32; 4];
                 for i in (0..4).step_by(2) {
                     let idx = codes.vec2.read(b);
                     if idx < 0 {
@@ -1344,25 +1758,23 @@ impl Decoder {
                         vals[i + 1] = (idx & 0xf) as u32;
                     }
                 }
-            } else {
-                vals = [
-                    (idx >> 12) as u32,
-                    ((idx >> 8) & 0xf) as u32,
-                    ((idx >> 4) & 0xf) as u32,
-                    (idx & 0xf) as u32,
-                ];
-            }
-            for v in vals {
-                if v != 0 {
-                    let negative = !b.bit();
-                    ch.coeffs[cur] = if negative { -(v as f32) } else { v as f32 };
-                    num_zeros = 0;
-                } else {
-                    ch.coeffs[cur] = 0.0;
-                    num_zeros += 1;
-                    rl_mode |= num_zeros > subframe_len >> 8;
+                let mut sign_bits = b.peek32();
+                let mut signs = 0usize;
+                for v in vals {
+                    if v != 0 {
+                        let negative = (sign_bits >> 31) == 0;
+                        sign_bits <<= 1;
+                        signs += 1;
+                        ch.coeffs[cur] = if negative { -(v as f32) } else { v as f32 };
+                        num_zeros = 0;
+                    } else {
+                        ch.coeffs[cur] = 0.0;
+                        num_zeros += 1;
+                        rl_mode |= num_zeros > zero_limit;
+                    }
+                    cur += 1;
                 }
-                cur += 1;
+                b.pos += signs;
             }
             if b.overread() {
                 return Err(Error("vector coefficients"));
@@ -1374,10 +1786,12 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                // `COEF0`/`COEF1` max code length is 22 bits, so the trailing sign bit sits at bit 31 of `tail`.
+                let (code, tail) = codes.coef[table].read_with_tail(b);
                 if code > 1 {
                     offset += run[code as usize] as usize;
-                    let negative = !b.bit();
+                    b.pos += 1;
+                    let negative = (tail >> 31) == 0;
                     let v = level[code as usize];
                     ch.coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
@@ -1433,18 +1847,21 @@ impl Decoder {
                 } else {
                     let mut band = 0;
                     while band < self.num_bands {
-                        let idx = codes.scale_rl.read(b);
+                        let (idx, tail) = codes.scale_rl.read_with_tail(b);
                         let (skip, val, negative) = match idx {
                             0 => {
                                 let code = b.read(14);
                                 ((code & 0x3f) >> 1, (code >> 6) as i32, code & 1 == 0)
                             }
                             1 => break,
-                            _ => (
-                                SCALE_RL_RUN[idx as usize] as u32,
-                                SCALE_RL_LEVEL[idx as usize] as i32,
-                                !b.bit(),
-                            ),
+                            _ => {
+                                b.pos += 1;
+                                (
+                                    SCALE_RL_RUN[idx as usize] as u32,
+                                    SCALE_RL_LEVEL[idx as usize] as i32,
+                                    (tail >> 31) == 0,
+                                )
+                            }
                         };
                         band += skip as usize;
                         if band >= self.num_bands {
@@ -1593,12 +2010,11 @@ impl Decoder {
                 let ch = &mut self.ch[self.channel_indexes[i]];
                 let sf = ch.saved_scale_factors[ch.scale_factors];
                 for band in 0..self.num_bands {
+                    let start = sfb[band];
                     let end = sfb[band + 1].min(subframe_len);
                     let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
                     let quant = pow10_db(exp);
-                    for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
-                        *t = c * quant;
-                    }
+                    scale_band_f32(&ch.coeffs[start..end], &mut tmp[start..end], quant);
                 }
                 imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale);
             }
@@ -1641,17 +2057,13 @@ impl Decoder {
         let sfb = self.sfb_offsets[self.table_idx];
         let [a, b] = &mut self.ch;
         for band in 0..self.num_bands {
-            let range = sfb[band]..sfb[band + 1].min(self.subframe_len);
+            let start = sfb[band];
+            let end = sfb[band + 1].min(self.subframe_len);
             if self.transform_band[band] {
-                for y in range {
-                    let (l, r) = (a.coeffs[y], b.coeffs[y]);
-                    (a.coeffs[y], b.coeffs[y]) = (l - r, l + r);
-                }
+                butterfly_channel_band(&mut a.coeffs[start..end], &mut b.coeffs[start..end]);
             } else {
-                for y in range {
-                    a.coeffs[y] *= 181.0 / 128.0;
-                    b.coeffs[y] *= 181.0 / 128.0;
-                }
+                scale_band_inplace(&mut a.coeffs[start..end], 181.0 / 128.0);
+                scale_band_inplace(&mut b.coeffs[start..end], 181.0 / 128.0);
             }
         }
     }
@@ -1685,15 +2097,19 @@ fn windows() -> &'static [Vec<f32>; 3] {
 fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
     #[cfg(target_arch = "x86_64")]
-    if len >= 8
-        && len.is_multiple_of(8)
-        && window.len() >= 2 * len
-        && std::arch::is_x86_feature_detected!("avx2")
-    {
-        // SAFETY: runtime check confirmed AVX2 support, `len` is a positive multiple of 8,
-        // `block.len() >= 2 * len`, and `window.len() >= 2 * len`.
-        unsafe { window_overlap_avx2(block, window, len) };
-        return;
+    if window.len() >= 2 * len {
+        if len >= 16 && len.is_multiple_of(16) && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime check confirmed AVX-512F support, `len` is a positive multiple of 16,
+            // `block.len() >= 2 * len`, and `window.len() >= 2 * len`.
+            unsafe { window_overlap_avx512(block, window, len) };
+            return;
+        }
+        if len >= 8 && len.is_multiple_of(8) && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime check confirmed AVX2 support, `len` is a positive multiple of 8,
+            // `block.len() >= 2 * len`, and `window.len() >= 2 * len`.
+            unsafe { window_overlap_avx2(block, window, len) };
+            return;
+        }
     }
     window_overlap_scalar(block, window, len);
 }
@@ -1705,6 +2121,35 @@ fn window_overlap_scalar(block: &mut [f32], window: &[f32], len: usize) {
         let (wi, wj) = (window[i], window[j]);
         block[i] = s0 * wj - s1 * wi;
         block[j] = s0 * wi + s1 * wj;
+    }
+}
+
+/// IEEE-754 bit-exact AVX-512F 16-wide `window_overlap` (no FMA).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; workspace toolchain is 1.98.1 with runtime CPUID dispatch.
+unsafe fn window_overlap_avx512(block: &mut [f32], window: &[f32], len: usize) {
+    use std::arch::x86_64::*;
+    debug_assert!(2 * len <= block.len() && 2 * len <= window.len() && len.is_multiple_of(16));
+    let rev = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    let total = 2 * len;
+    let mut k = 0usize;
+    while k < len {
+        let hi_off = total - 16 - k;
+        // SAFETY: `k + 16 <= len` and `hi_off >= len`, so `[k..k+16]` and
+        // `[hi_off..hi_off+16]` are disjoint and within `block` and `window`.
+        unsafe {
+            let s0 = _mm512_loadu_ps(block.as_ptr().add(k));
+            let s1 = _mm512_permutexvar_ps(rev, _mm512_loadu_ps(block.as_ptr().add(hi_off)));
+            let wi = _mm512_loadu_ps(window.as_ptr().add(k));
+            let wj = _mm512_permutexvar_ps(rev, _mm512_loadu_ps(window.as_ptr().add(hi_off)));
+            let out_i = _mm512_sub_ps(_mm512_mul_ps(s0, wj), _mm512_mul_ps(s1, wi));
+            let out_j = _mm512_add_ps(_mm512_mul_ps(s0, wi), _mm512_mul_ps(s1, wj));
+            let out_j_rev = _mm512_permutexvar_ps(rev, out_j);
+            _mm512_storeu_ps(block.as_mut_ptr().add(k), out_i);
+            _mm512_storeu_ps(block.as_mut_ptr().add(hi_off), out_j_rev);
+        }
+        k += 16;
     }
 }
 
@@ -1737,6 +2182,221 @@ unsafe fn window_overlap_avx2(block: &mut [f32], window: &[f32], len: usize) {
             _mm256_storeu_ps(block.as_mut_ptr().add(hi_off), out_j_rev);
         }
         k += 8;
+    }
+}
+
+#[inline]
+fn scale_band_f32(src: &[f32], dst: &mut [f32], quant: f32) {
+    let len = src.len().min(dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime check confirmed AVX2 and `len <= src.len().min(dst.len())`.
+        unsafe { scale_band_f32_avx2(src, dst, len, quant) };
+        return;
+    }
+    for i in 0..len {
+        dst[i] = src[i] * quant;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scale_band_f32_avx2(src: &[f32], dst: &mut [f32], len: usize, quant: f32) {
+    use std::arch::x86_64::*;
+    let qv = _mm256_set1_ps(quant);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm256_loadu_ps(src.as_ptr().add(i));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(v, qv));
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len <= src.len().min(dst.len())`.
+        unsafe { *dst.get_unchecked_mut(i) = *src.get_unchecked(i) * quant };
+        i += 1;
+    }
+}
+
+#[inline]
+fn scale_band_inplace(data: &mut [f32], factor: f32) {
+    let len = data.len();
+    #[cfg(target_arch = "x86_64")]
+    if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime check confirmed AVX2 and `len == data.len()`.
+        unsafe { scale_band_inplace_avx2(data, len, factor) };
+        return;
+    }
+    for v in data {
+        *v *= factor;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scale_band_inplace_avx2(data: &mut [f32], len: usize, factor: f32) {
+    use std::arch::x86_64::*;
+    let fv = _mm256_set1_ps(factor);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len == data.len()`.
+        unsafe {
+            let p = data.as_mut_ptr().add(i);
+            _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), fv));
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len == data.len()`.
+        unsafe { *data.get_unchecked_mut(i) *= factor };
+        i += 1;
+    }
+}
+
+#[inline]
+fn butterfly_channel_band(a: &mut [f32], b: &mut [f32]) {
+    let len = a.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    if len >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime check confirmed AVX2 and `len <= a.len().min(b.len())`.
+        unsafe { butterfly_channel_band_avx2(a, b, len) };
+        return;
+    }
+    for i in 0..len {
+        let (l, r) = (a[i], b[i]);
+        (a[i], b[i]) = (l - r, l + r);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn butterfly_channel_band_avx2(a: &mut [f32], b: &mut [f32], len: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len <= a.len().min(b.len())`, and `a` & `b` are disjoint `&mut` slices.
+        unsafe {
+            let pa = a.as_mut_ptr().add(i);
+            let pb = b.as_mut_ptr().add(i);
+            let l = _mm256_loadu_ps(pa);
+            let r = _mm256_loadu_ps(pb);
+            _mm256_storeu_ps(pa, _mm256_sub_ps(l, r));
+            _mm256_storeu_ps(pb, _mm256_add_ps(l, r));
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        unsafe {
+            let l = *a.get_unchecked(i);
+            let r = *b.get_unchecked(i);
+            *a.get_unchecked_mut(i) = l - r;
+            *b.get_unchecked_mut(i) = l + r;
+        }
+        i += 1;
+    }
+}
+
+/// Bit-exact AVX2 conversion of 8 `f32` samples matching `to_i16(v)`:
+/// `(v * 32768.0).round().clamp(-32768.0, 32767.0) as i16` (ties away from zero,
+/// NaN -> 0, ±Inf -> ±max).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn f32x8_to_i32_exact_avx2(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let scale = _mm256_set1_ps(32768.0);
+    let sign_bit = _mm256_set1_ps(-0.0);
+    // Largest f32 strictly less than 0.5 (`0.5 - 2^-25`): adding copysign(half_down, s)
+    // and truncating toward zero matches IEEE round-ties-away-from-zero bit-for-bit across
+    // all f32 values within [-32768, 32767].
+    let half_down = _mm256_set1_ps(f32::from_bits(0x3eff_ffff));
+    let lo = _mm256_set1_ps(-32768.0);
+    let hi = _mm256_set1_ps(32767.0);
+    let s = _mm256_mul_ps(v, scale);
+    let bias = _mm256_or_ps(half_down, _mm256_and_ps(s, sign_bit));
+    let biased = _mm256_add_ps(s, bias);
+    let clamped = _mm256_min_ps(_mm256_max_ps(biased, lo), hi);
+    let ordered = _mm256_cmp_ps::<_CMP_ORD_Q>(s, s);
+    _mm256_cvttps_epi32(_mm256_and_ps(clamped, ordered))
+}
+
+fn pcm_convert_mono(src: &[f32], dst: &mut [i16]) {
+    let len = src.len().min(dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime check confirmed AVX2 and `len <= src.len().min(dst.len())`.
+        unsafe { pcm_convert_mono_avx2(src, dst, len) };
+        return;
+    }
+    for i in 0..len {
+        dst[i] = to_i16(src[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pcm_convert_mono_avx2(src: &[f32], dst: &mut [i16], len: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= src.len().min(dst.len())`.
+        unsafe {
+            let a = f32x8_to_i32_exact_avx2(_mm256_loadu_ps(src.as_ptr().add(i)));
+            let b = f32x8_to_i32_exact_avx2(_mm256_loadu_ps(src.as_ptr().add(i + 8)));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(a, b));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), packed);
+        }
+        i += 16;
+    }
+    while i < len {
+        // SAFETY: `i < len <= src.len().min(dst.len())`.
+        unsafe { *dst.get_unchecked_mut(i) = to_i16(*src.get_unchecked(i)) };
+        i += 1;
+    }
+}
+
+fn pcm_convert_stereo(s0: &[f32], s1: &[f32], dst: &mut [i16]) {
+    let frames = s0.len().min(s1.len()).min(dst.len() / 2);
+    #[cfg(target_arch = "x86_64")]
+    if frames >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime check confirmed AVX2 and `frames <= s0.len().min(s1.len())`
+        // with `2 * frames <= dst.len()`.
+        unsafe { pcm_convert_stereo_avx2(s0, s1, dst, frames) };
+        return;
+    }
+    for i in 0..frames {
+        dst[2 * i] = to_i16(s0[i]);
+        dst[2 * i + 1] = to_i16(s1[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pcm_convert_stereo_avx2(s0: &[f32], s1: &[f32], dst: &mut [i16], frames: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 8 <= frames {
+        // SAFETY: `i + 8 <= frames`, so `s0[i..i+8]`, `s1[i..i+8]`, and `dst[2*i..2*i+16]` are valid.
+        unsafe {
+            let l = f32x8_to_i32_exact_avx2(_mm256_loadu_ps(s0.as_ptr().add(i)));
+            let r = f32x8_to_i32_exact_avx2(_mm256_loadu_ps(s1.as_ptr().add(i)));
+            let lo = _mm256_unpacklo_epi32(l, r);
+            let hi = _mm256_unpackhi_epi32(l, r);
+            let interleaved = _mm256_packs_epi32(lo, hi);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i).cast(), interleaved);
+        }
+        i += 8;
+    }
+    while i < frames {
+        // SAFETY: `i < frames` and `2 * i + 1 < dst.len()`.
+        unsafe {
+            *dst.get_unchecked_mut(2 * i) = to_i16(*s0.get_unchecked(i));
+            *dst.get_unchecked_mut(2 * i + 1) = to_i16(*s1.get_unchecked(i));
+        }
+        i += 1;
     }
 }
 
@@ -2481,6 +3141,70 @@ mod tests {
             read_bytes_zero as f64 / rfz_s / 1e6,
             rfz_s * 1e9 / (rf_rounds * num_frames) as f64
         );
+
+        // Benchmark stereo 512-sample f32 -> i16 PCM conversion (scalar vs AVX2).
+        let s0: Vec<f32> = (0..FRAME_SAMPLES).map(|i| (i as f32 / 256.0) - 1.0).collect();
+        let s1: Vec<f32> = (0..FRAME_SAMPLES).map(|i| 1.0 - (i as f32 / 256.0)).collect();
+        let mut pcm_out = [0i16; FRAME_SAMPLES * 2];
+        let pcm_rounds = 100_000usize;
+        let tp_sc = std::time::Instant::now();
+        for _ in 0..pcm_rounds {
+            for i in 0..FRAME_SAMPLES {
+                pcm_out[2 * i] = to_i16(std::hint::black_box(s0[i]));
+                pcm_out[2 * i + 1] = to_i16(std::hint::black_box(s1[i]));
+            }
+        }
+        let pcm_sc_ns = tp_sc.elapsed().as_secs_f64() * 1e9 / pcm_rounds as f64;
+        let tp_av = std::time::Instant::now();
+        for _ in 0..pcm_rounds {
+            pcm_convert_stereo(
+                std::hint::black_box(&s0),
+                std::hint::black_box(&s1),
+                &mut pcm_out,
+            );
+        }
+        let pcm_av_ns = tp_av.elapsed().as_secs_f64() * 1e9 / pcm_rounds as f64;
+        println!(
+            "pcm_convert_stereo(512x2): scalar {pcm_sc_ns:.1} ns -> SIMD {pcm_av_ns:.1} ns ({:.1}x)",
+            pcm_sc_ns / pcm_av_ns
+        );
+
+        // Benchmark shifted packet bit-unpacking (2040 bytes, shift=3): scalar vs AVX2.
+        let src_shift = vec![0xA5u8; 2048];
+        let mut dst_shift = vec![0u8; 2040];
+        let sh_rounds = 100_000usize;
+        let ts_sc = std::time::Instant::now();
+        for _ in 0..sh_rounds {
+            // SAFETY: `src_shift.len() == 2048 > 2040 == dst_shift.len()`.
+            unsafe {
+                copy_shifted_scalar(
+                    std::hint::black_box(&src_shift),
+                    dst_shift.as_mut_ptr(),
+                    2040,
+                    3,
+                );
+            }
+        }
+        let sh_sc_s = ts_sc.elapsed().as_secs_f64();
+        let ts_av = std::time::Instant::now();
+        for _ in 0..sh_rounds {
+            // SAFETY: `src_shift.len() == 2048 > 2040 == dst_shift.len()`.
+            unsafe {
+                copy_shifted_bytes(
+                    std::hint::black_box(&src_shift),
+                    dst_shift.as_mut_ptr(),
+                    2040,
+                    3,
+                );
+            }
+        }
+        let sh_av_s = ts_av.elapsed().as_secs_f64();
+        println!(
+            "copy_shifted(2040B, shift=3): scalar {:.1} MB/s -> SIMD {:.1} MB/s ({:.1}x)",
+            (sh_rounds * 2040) as f64 / sh_sc_s / 1e6,
+            (sh_rounds * 2040) as f64 / sh_av_s / 1e6,
+            sh_sc_s / sh_av_s,
+        );
     }
 
     /// Exhaustively verifies the 2-level VLC lookup tables match the exact
@@ -2585,6 +3309,189 @@ mod tests {
             assert_eq!(r1.is_ok(), r2.is_ok());
             assert_eq!(pcm_alloc.as_slice(), &pcm_into[..]);
             at = frame.next;
+        }
+    }
+
+    /// Exhaustive Wave 2 bit-exact verification across:
+    /// 1. `copy_shifted_avx2` vs `copy_shifted_scalar` for all 7 shifts and all lengths `0..=137`;
+    /// 2. `pcm_convert_mono` / `pcm_convert_stereo` vs `to_i16` across exact half-integer ties,
+    ///    adjacent ULPs, subnormals, ±0, ±inf, NaNs, and 50,000 random floats;
+    /// 3. `scale_band_f32`, `scale_band_inplace`, `butterfly_channel_band` vs scalar;
+    /// 4. `imdct_half_avx512` vs `imdct_half_avx2` vs `imdct_half_scalar` (`f32::to_bits()` exact);
+    /// 5. `window_overlap_avx512` vs `window_overlap_avx2` vs `window_overlap_scalar` (`to_bits()`);
+    /// 6. `Vlc::read_with_tail` vs `Vlc::read` + `Bits::peek32()` across all 7 VLC tables.
+    #[test]
+    fn wave2_simd_bit_unpack_pcm_band_and_avx512_match_scalar_bits() {
+        // 1. Shifted bit-unpack across all 7 shifts and lengths 0..=137.
+        let src: Vec<u8> = (0..140u8)
+            .map(|i| i.wrapping_mul(0x5d) ^ 0xa7)
+            .collect();
+        for shift in 1..=7u32 {
+            for len in 0..=137usize {
+                let mut got = vec![0xeeu8; len];
+                let mut expected = vec![0xeeu8; len];
+                // SAFETY: `src.len() == 140 > len`.
+                unsafe {
+                    copy_shifted_bytes(&src[..len + 1], got.as_mut_ptr(), len, shift);
+                    copy_shifted_scalar(&src[..len + 1], expected.as_mut_ptr(), len, shift);
+                }
+                assert_eq!(got, expected, "copy_shifted shift={shift} len={len}");
+            }
+        }
+
+        // 2. Bit-exact PCM conversion (ties away from zero, NaN, ±Inf, ±0, subnormals, ULP edges).
+        let mut vals = vec![
+            0.0f32,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::NAN,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0xffc0_5678),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            1e20,
+            -1e20,
+            32767.0 / 32768.0,
+            -32768.0 / 32768.0,
+        ];
+        // Every integer tie `(k + 0.5) / 32768.0` and its immediate ULP neighbors across the full i16 range.
+        for k in [-32769i32, -32768, -32767, -16385, -16384, -2, -1, 0, 1, 2, 16384, 32766, 32767, 32768] {
+            for frac in [-0.5f32, 0.0, 0.5] {
+                let base = (k as f32 + frac) / 32768.0;
+                vals.push(base);
+                vals.push(base.next_down());
+                vals.push(base.next_up());
+            }
+        }
+        let mut rng = Noise(0xdead_beef_cafe_1337);
+        for _ in 0..50_000 {
+            let bits = rng.next() as u32;
+            let f = f32::from_bits(bits);
+            vals.push(f);
+            // Also dense uniform samples in [-1.2, 1.2].
+            let u = ((rng.next() & 0x00ff_ffff) as f32 / (1 << 23) as f32) * 1.2 - 1.2;
+            vals.push(u);
+        }
+        let mut mono_got = vec![0i16; vals.len()];
+        pcm_convert_mono(&vals, &mut mono_got);
+        for (idx, (&v, &g)) in vals.iter().zip(&mono_got).enumerate() {
+            assert_eq!(g, to_i16(v), "pcm_convert_mono mismatch at {idx} v={v:?} ({:#010x})", v.to_bits());
+        }
+
+        let half = vals.len() / 2;
+        let s0 = &vals[..half];
+        let s1 = &vals[half..2 * half];
+        let mut stereo_got = vec![0i16; 2 * half];
+        pcm_convert_stereo(s0, s1, &mut stereo_got);
+        for i in 0..half {
+            assert_eq!(stereo_got[2 * i], to_i16(s0[i]), "stereo L mismatch at {i}");
+            assert_eq!(stereo_got[2 * i + 1], to_i16(s1[i]), "stereo R mismatch at {i}");
+        }
+
+        // 3. Band scale & butterfly bit-exactness.
+        let src_f = noise(131, 0x7777);
+        let mut dst_f = vec![0.0f32; 131];
+        scale_band_f32(&src_f, &mut dst_f, 1.375);
+        for i in 0..131 {
+            assert_eq!(dst_f[i].to_bits(), (src_f[i] * 1.375).to_bits());
+        }
+        let mut inp = src_f.clone();
+        scale_band_inplace(&mut inp, 181.0 / 128.0);
+        for i in 0..131 {
+            assert_eq!(inp[i].to_bits(), (src_f[i] * (181.0 / 128.0)).to_bits());
+        }
+        let mut a = noise(131, 0x1111);
+        let mut b = noise(131, 0x2222);
+        let a_ref = a.clone();
+        let b_ref = b.clone();
+        butterfly_channel_band(&mut a, &mut b);
+        for i in 0..131 {
+            assert_eq!(a[i].to_bits(), (a_ref[i] - b_ref[i]).to_bits());
+            assert_eq!(b[i].to_bits(), (a_ref[i] + b_ref[i]).to_bits());
+        }
+
+        // 4. IMDCT AVX-512 vs AVX2 vs scalar bit-exactness (`f32::to_bits()`).
+        for n in [128usize, 256, 512] {
+            let input = noise(n, 0x5120 + n as u64);
+            let rot = &rotations()[log2(n) as usize - 7];
+            let scale = 2.0 / n as f32 / 32768.0;
+            let mut out_scalar = vec![0.0f32; n];
+            imdct_half_scalar(&input, &mut out_scalar, scale, rot);
+            let sb: Vec<u32> = out_scalar.iter().map(|v| v.to_bits()).collect();
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut out_avx2 = vec![0.0f32; n];
+                // SAFETY: runtime check confirmed AVX2 and `n` is 128/256/512.
+                unsafe { imdct_half_avx2(&input, &mut out_avx2, scale, rot) };
+                let ab: Vec<u32> = out_avx2.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(ab, sb, "imdct_half_avx2 mismatch n={n}");
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut out_avx512 = vec![0.0f32; n];
+                // SAFETY: runtime check confirmed AVX-512F and `n` is 128/256/512.
+                unsafe { imdct_half_avx512(&input, &mut out_avx512, scale, rot) };
+                let zb: Vec<u32> = out_avx512.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(zb, sb, "imdct_half_avx512 mismatch n={n}");
+            }
+        }
+
+        // 5. `window_overlap` AVX-512 vs AVX2 vs scalar bit-exactness.
+        for (idx, n) in [128usize, 256, 512].into_iter().enumerate() {
+            let win = &windows()[idx];
+            let orig = noise(n, 0x9999 + n as u64);
+            let mut sc = orig.clone();
+            window_overlap_scalar(&mut sc, win, n / 2);
+            let sb: Vec<u32> = sc.iter().map(|v| v.to_bits()).collect();
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut av = orig.clone();
+                // SAFETY: runtime check confirmed AVX2 and `n` is 128/256/512.
+                unsafe { window_overlap_avx2(&mut av, win, n / 2) };
+                assert_eq!(av.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), sb);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut z = orig.clone();
+                // SAFETY: runtime check confirmed AVX-512F and `n` is 128/256/512.
+                unsafe { window_overlap_avx512(&mut z, win, n / 2) };
+                assert_eq!(z.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), sb);
+            }
+        }
+
+        // 6. `Vlc::read_with_tail` matches `Vlc::read` + trailing bits across all 7 tables.
+        let c = codes();
+        let tables: [&Vlc; 7] = [
+            &c.scale,
+            &c.scale_rl,
+            &c.coef[0],
+            &c.coef[1],
+            &c.vec4,
+            &c.vec2,
+            &c.vec1,
+        ];
+        let mut stream = [0u8; 256];
+        for b in &mut stream {
+            *b = rng.next() as u8;
+        }
+        for vlc in tables {
+            for start in 0..1024usize {
+                let mut b1 = Bits { data: &stream, pos: start, end: stream.len() * 8 };
+                let mut b2 = Bits { data: &stream, pos: start, end: stream.len() * 8 };
+                let sym1 = vlc.read(&mut b1);
+                let expected_top8 = b1.peek32() >> 24;
+                let (sym2, tail) = vlc.read_with_tail(&mut b2);
+                assert_eq!((sym2, b2.pos), (sym1, b1.pos));
+                assert_eq!(tail >> 24, expected_top8);
+            }
         }
     }
 }

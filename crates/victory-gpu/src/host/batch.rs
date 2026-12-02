@@ -380,6 +380,28 @@ pub(super) fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+/// Partitions `spans` in O(N) so all entries with `to - from >= min_len` come
+/// first, then sorts only that large prefix descending by span length.
+/// Avoids sorting thousands of `< 512 KiB` spans on every world submission.
+fn partition_large_first(
+    spans: &mut [(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    min_len: usize,
+) -> usize {
+    let mut split = 0usize;
+    for i in 0..spans.len() {
+        if spans[i].2 - spans[i].1 >= min_len {
+            if i != split {
+                spans.swap(i, split);
+            }
+            split += 1;
+        }
+    }
+    if split > 1 {
+        spans[..split].sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
+    }
+    split
+}
+
 impl Batch {
     pub(super) fn set_own_covered(&mut self, own: Option<&card_steps::Taken>) {
         if let Some(own) = own
@@ -692,9 +714,17 @@ impl Batch {
         }
         // Schedule largest spans (e.g. the 174 MiB heap) first so workers never
         // stall waiting on a large span started near the tail of the flush.
-        if spans.len() > 1 {
-            spans.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
-        }
+        // When `many`, partition `>= LARGE_SPAN` in O(N) and sort only those
+        // large spans instead of sorting thousands of small spans.
+        const LARGE_SPAN: usize = 512 << 10;
+        let large_count = if many {
+            partition_large_first(&mut spans, LARGE_SPAN)
+        } else {
+            if spans.len() > 1 {
+                spans.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
+            }
+            spans.len()
+        };
         let ahead = !crate::watch::is_kept() && spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -702,15 +732,6 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        // Run large spans (`>= 512 KiB`) as dedicated 1-span jobs ahead of small
-        // batched chunks when `many` is true so a huge heap never blocks 15 small
-        // spans on one worker.
-        const LARGE_SPAN: usize = 512 << 10;
-        let large_count = if many {
-            spans.partition_point(|&(_, from, to)| to - from >= LARGE_SPAN)
-        } else {
-            spans.len()
-        };
         let small_count = spans.len() - large_count;
         const SMALL_CHUNK: usize = 16;
         let small_jobs = small_count.div_ceil(SMALL_CHUNK);
@@ -762,9 +783,10 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        let summed0 = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+        let summed2 = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+        PREPARING[2].fetch_sub(summed2, Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed0, Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -830,20 +852,25 @@ impl Batch {
     /// The fills noted are done.
     pub(super) fn fill(&mut self) {
         // Below this many the threads cost more than they save.
-        const FEW: usize = 96;
-        const PART: usize = 64;
+        const FEW: usize = 32;
         if self.fills.is_empty() {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        if self.fills.len() < FEW || !wide_refresh() {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
+            // Fills are pure title->upload reads (zero `VirtualProtect` /
+            // `JOURNAL` locks), so fan out across the 16-thread `victory-under`
+            // pool instead of the 6-thread `victory-wide` pool.
             let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+            let part = (fills.len() / 16).clamp(16, 64);
+            crate::land::each_under(fills.len().div_ceil(part), &|i| {
+                let start = i * part;
+                let end = (start + part).min(fills.len());
+                for &(dst, src, len) in &fills[start..end] {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
@@ -935,14 +962,14 @@ impl Batch {
                 // `>= 512 KiB` ranges ahead of 16-span small chunks (matching
                 // `refresh_front`) so a huge heap never stalls behind small work.
                 let mut refreshes = std::mem::take(&mut self.refreshes);
-                if refreshes.len() > 1 {
-                    refreshes.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
-                }
                 let many = refreshes.len() > FEW;
                 const LARGE_SPAN: usize = 512 << 10;
                 let large_count = if many {
-                    refreshes.partition_point(|&(_, from, to)| to - from >= LARGE_SPAN)
+                    partition_large_first(&mut refreshes, LARGE_SPAN)
                 } else {
+                    if refreshes.len() > 1 {
+                        refreshes.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
+                    }
                     refreshes.len()
                 };
                 let small_count = refreshes.len() - large_count;
@@ -1046,7 +1073,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
     }
-    let since = crate::watch::changes();
+    let since = if title_dst { crate::watch::changes() } else { 0 };
     // (A title destination that is away only while the runtime changes a
     // mapping beside it is written when that is done.)
     let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));

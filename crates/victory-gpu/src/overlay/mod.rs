@@ -21,6 +21,8 @@
 //! - `VICTORY_OVERLAY_ALPHA=<0.15..1.0>` (default `0.95`)
 //! - `VICTORY_SYS_TELEMETRY=<path>` (live Linux/NVIDIA sensor sidecar written by
 //!   `scripts/victory-sampler.sh`)
+//! - `VICTORY_OVERLAY_DUMP=<path>` (opt-in single-frame PNG/PPM canvas dump;
+//!   zero overhead when unset; optional `VICTORY_OVERLAY_DUMP_AT=<secs>`)
 
 pub(crate) mod canvas;
 pub(crate) mod font;

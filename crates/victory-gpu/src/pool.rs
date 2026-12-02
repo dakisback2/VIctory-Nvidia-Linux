@@ -38,6 +38,14 @@ const TEX_SMALL_MAX: u64 = 256 << 10;
 const TEX_LARGE_BLOCK: u64 = 16 << 20;
 /// Bytes of a staging upload pool block (host RAM).
 const STAGING_BLOCK: u64 = 16 << 20;
+/// Bytes of a device-local buffer pool block for non-bindless `uav_buffer_local`
+/// scratch allocations (`<= BUF_MAX_ITEM`), preventing thousands of 32–64 KiB
+/// committed `DEFAULT` allocations from fragmenting/leaking vkd3d-proton slabs.
+const BUF_BLOCK: u64 = 16 << 20;
+/// Largest single `uav_buffer_local` allocation placed in [`BUFFERS`].
+const BUF_MAX_ITEM: u64 = 2 << 20;
+/// D3D12 placement alignment for buffers (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
+const BUF_ALIGN: u64 = 64 << 10;
 /// Blocks with nothing in them that are kept under moderate pressure (small pool).
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 64 MiB of small blocks.
@@ -45,11 +53,15 @@ const SPARE_KEPT: usize = 16;
 /// Empty large (16 MiB) blocks kept under moderate pressure / plenty of room (64 MiB).
 const SPARE_LARGE: usize = 1;
 const SPARE_LARGE_KEPT: usize = 4;
+/// Empty 16 MiB local-buffer blocks kept under moderate pressure / plenty of room.
+const BUF_SPARE: usize = 1;
+const BUF_SPARE_KEPT: usize = 2;
 /// The same of blocks of staging buffers, which are the PC's memory (64 MiB).
 const STAGING_KEPT: usize = 4;
-/// How many empty small / large texture blocks are kept now.
+/// How many empty small / large texture and local-buffer blocks are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 static SPARES_LARGE: AtomicUsize = AtomicUsize::new(SPARE_LARGE);
+static SPARES_BUF: AtomicUsize = AtomicUsize::new(BUF_SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 74 % ([`crate::host::keep_freed`]), [`SPARE`] below
@@ -64,8 +76,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     } else {
         SPARE_LARGE
     };
+    let buf_limit = if limit == 0 {
+        0
+    } else if limit >= SPARE_KEPT {
+        BUF_SPARE_KEPT
+    } else {
+        BUF_SPARE
+    };
     SPARES.store(limit, Ordering::Relaxed);
     SPARES_LARGE.store(large_limit, Ordering::Relaxed);
+    SPARES_BUF.store(buf_limit, Ordering::Relaxed);
     let tick = now();
     // Collect freed heaps/buffers under the pool lock and retire/drop them
     // outside the lock so reclamation never stalls concurrent allocations or
@@ -76,6 +96,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let freed_large = TEXTURES_LARGE
         .try_lock()
         .map_or_else(|_| Vec::new(), |mut pool| pool.reclaim(tick, large_limit, true));
+    let freed_buf = BUFFERS
+        .try_lock()
+        .map_or_else(|_| Vec::new(), |mut pool| pool.reclaim(tick, buf_limit, true));
     let freed_staging = STAGING.try_lock().map_or_else(
         |_| Vec::new(),
         |mut pool| {
@@ -94,6 +117,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
     if !freed_large.is_empty() {
         crate::host::retire(freed_large);
+    }
+    if !freed_buf.is_empty() {
+        crate::host::retire(freed_buf);
     }
     drop(freed_staging);
 }
@@ -618,12 +644,14 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, TEX_BLOCK));
 static TEXTURES_LARGE: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_LARGE_KEPT, TEX_LARGE_BLOCK));
-/// Serializes slow `CreateHeap + MakeResident + mapped()` growth for `TEXTURES`
-/// outside the `TEXTURES` lock so `Reclaim::release()` and pool-hit allocations
-/// never block behind a 10–110 ms Copy-queue residency wait.
-/// Lock order: ALWAYS `GROWING` -> `TEXTURES` (and `GROWING_LARGE` -> `TEXTURES_LARGE`).
+static BUFFERS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUF_SPARE_KEPT, BUF_BLOCK));
+/// Serializes slow `CreateHeap` (+ `MakeResident + mapped()` for bindless
+/// texture pools) growth outside each pool mutex so `Reclaim::release()` and
+/// pool-hit allocations never stall behind heap creation.
+/// Lock order: ALWAYS `GROWING*` -> corresponding pool mutex.
 static GROWING: Mutex<()> = Mutex::new(());
 static GROWING_LARGE: Mutex<()> = Mutex::new(());
+static GROWING_BUF: Mutex<()> = Mutex::new(());
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, STAGING_BLOCK));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -632,6 +660,10 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 
 /// Bytes of the pieces textures hold now (across both small and large pools).
 static HELD: AtomicU64 = AtomicU64::new(0);
+/// Bytes and cumulative alloc/return counts of pieces placed in [`BUFFERS`].
+static BUF_HELD: AtomicU64 = AtomicU64::new(0);
+static BUF_HITS: AtomicU64 = AtomicU64::new(0);
+static BUF_RETURNS: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
@@ -671,6 +703,16 @@ pub(crate) fn texture_pool_classes() -> Option<(usize, usize, usize, usize)> {
     let small = TEXTURES.try_lock().ok()?;
     let large = TEXTURES_LARGE.try_lock().ok()?;
     Some((small.empty_blocks(), small.blocks(), large.empty_blocks(), large.blocks()))
+}
+
+/// Non-blocking `(held_bytes, total_bytes, empty_blocks, total_blocks, alloc_hits)`
+/// snapshot of the device-local buffer pool ([`BUFFERS`]) for VRAM breakdown logs.
+pub(crate) fn buffer_pool_detail() -> Option<(u64, u64, usize, usize, u64)> {
+    let pool = BUFFERS.try_lock().ok()?;
+    let blocks = pool.blocks();
+    let total = blocks as u64 * BUF_BLOCK;
+    let held = BUF_HELD.load(Ordering::Relaxed);
+    Some((held, total, pool.empty_blocks(), blocks, BUF_HITS.load(Ordering::Relaxed)))
 }
 
 /// Free bytes ready for immediate placement inside existing, partially-filled
@@ -803,14 +845,21 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     Some((owned, memory.0, piece.start, data))
 }
 
-/// An object the host texture holds and releases when it goes: its piece
-/// is free then.
+#[derive(Clone, Copy)]
+enum ReclaimKind {
+    TexSmall,
+    TexLarge,
+    BufLocal,
+}
+
+/// An object a pooled host resource holds and releases when it goes: its piece
+/// is returned to its owning pool then.
 #[repr(C)]
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
-    large: bool,
+    kind: ReclaimKind,
 }
 
 struct Methods([*const (); 3]);
@@ -847,9 +896,21 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            let pool = if gone.large { &TEXTURES_LARGE } else { &TEXTURES };
-            lock(pool).give(gone.piece, now());
+            match gone.kind {
+                ReclaimKind::TexSmall => {
+                    HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                    lock(&TEXTURES).give(gone.piece, now());
+                }
+                ReclaimKind::TexLarge => {
+                    HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                    lock(&TEXTURES_LARGE).give(gone.piece, now());
+                }
+                ReclaimKind::BufLocal => {
+                    BUF_HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                    BUF_RETURNS.fetch_add(1, Ordering::Relaxed);
+                    lock(&BUFFERS).give(gone.piece, now());
+                }
+            }
         }
         left
     }
@@ -874,18 +935,103 @@ fn made_now(texture: &ID3D12Resource) {
     recent.push_back((texture.as_raw() as usize, now));
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, large: bool) {
+/// Makes `resource` give `piece` back when the last reference to it goes.
+fn give_back_with(resource: &ID3D12Resource, piece: Piece, kind: ReclaimKind) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, large }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, kind }));
     // SAFETY: a COM object of ours with one reference, which this takes and
-    // drops at the end; the texture takes its own.
+    // drops at the end; the resource takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if resource.SetPrivateDataInterface(&KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
+            // under a resource that may be alive.
             std::mem::forget(object);
+        }
+    }
+}
+
+/// Places a non-bindless device-local UAV buffer (`<= BUF_MAX_ITEM`) inside a
+/// pooled 16 MiB `D3D12_HEAP_TYPE_DEFAULT` (`ALLOW_ONLY_BUFFERS`) heap,
+/// avoiding tens of thousands of small committed `DEFAULT` allocations from
+/// fragmenting or leaking vkd3d-proton allocator slabs.
+pub(crate) fn local_uav_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    if !on() || size == 0 || size > BUF_MAX_ITEM {
+        return None;
+    }
+    let alloc = size.next_multiple_of(BUF_ALIGN);
+    let tick = now();
+    let spare_limit = SPARES_BUF.load(Ordering::Relaxed);
+    let make_heap = || -> Option<ID3D12Heap> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BUF_BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation of a non-bindless device-local buffer heap.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, bytes = BUF_BLOCK, "no block of local buffer memory");
+        }
+        heap
+    };
+    let (mut taken, _, retired) =
+        lock(&BUFFERS).take_ripe_existing(alloc, BUF_ALIGN, tick, Ripe::ALL, spare_limit);
+    if !retired.is_empty() {
+        crate::host::retire(retired);
+    }
+    if taken.is_none() {
+        let _grow = lock(&GROWING_BUF);
+        let (retry_taken, _, retry_retired) =
+            lock(&BUFFERS).take_ripe_existing(alloc, BUF_ALIGN, tick, Ripe::ALL, spare_limit);
+        if !retry_retired.is_empty() {
+            crate::host::retire(retry_retired);
+        }
+        if retry_taken.is_some() {
+            taken = retry_taken;
+        } else if lock(&BUFFERS).can_grow(tick) {
+            match make_heap() {
+                Some(new_heap) => {
+                    taken = lock(&BUFFERS).add_and_take(new_heap, alloc, BUF_ALIGN, Ripe::ALL);
+                }
+                None => {
+                    lock(&BUFFERS).note_growth_failed(tick);
+                    return None;
+                }
+            }
+        }
+    }
+    let (piece, heap, _) = taken?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: `piece` is exclusively owned, 64 KiB aligned inside `heap`, and
+    // `heap` stays alive while any placed resource exists on it.
+    let result = unsafe {
+        device.CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+    };
+    match (result, made) {
+        (Ok(()), Some(made)) => {
+            BUF_HELD.fetch_add(piece.len, Ordering::Relaxed);
+            BUF_HITS.fetch_add(1, Ordering::Relaxed);
+            give_back_with(&made, piece, ReclaimKind::BufLocal);
+            Some(made)
+        }
+        _ => {
+            lock(&BUFFERS).give(piece, now());
+            None
         }
     }
 }
@@ -1015,7 +1161,11 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece, large);
+            give_back_with(
+                &made,
+                piece,
+                if large { ReclaimKind::TexLarge } else { ReclaimKind::TexSmall },
+            );
             made_now(&made);
             Some(made)
         }
@@ -1297,5 +1447,27 @@ mod tests {
         let (full, _, retired) = pool.take_ripe_existing(TEX_BLOCK, 65536, 600, Ripe::ALL, 0);
         assert_eq!(full.unwrap().1, 8);
         assert_eq!(retired, vec![9]);
+    }
+
+    /// A pooled local UAV buffer (`Host::uav_buffer_local`) returns its 64 KiB
+    /// aligned heap slice to [`BUFFERS`] when its last reference drops.
+    #[test]
+    fn a_local_uav_buffer_gives_its_piece_back_when_it_goes() {
+        let Some(host) = crate::host::host() else { return };
+        assert!(local_uav_buffer(&host.device, 0).is_none());
+        assert!(local_uav_buffer(&host.device, BUF_MAX_ITEM + 1).is_none());
+        let Some(buf) = local_uav_buffer(&host.device, 32 << 10) else { return };
+        assert_eq!(crate::host::references(&buf), 1);
+        assert!(BUF_HELD.load(Ordering::Relaxed) >= BUF_ALIGN);
+        // SAFETY: live D3D12 buffer with valid GPU VA.
+        assert!(unsafe { buf.GetGPUVirtualAddress() }.is_multiple_of(BUF_ALIGN));
+        let other = buf.clone();
+        drop(buf);
+        assert_eq!(crate::host::references(&other), 1);
+        let returns_before = BUF_RETURNS.load(Ordering::Relaxed);
+        drop(other);
+        assert!(BUF_RETURNS.load(Ordering::Relaxed) > returns_before);
+        // SAFETY: plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

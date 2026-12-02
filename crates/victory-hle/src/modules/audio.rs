@@ -193,16 +193,23 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
-/// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+/// Host pointer to `len` bytes of title memory at a device address, if one
+/// heap block holds them all (returns a raw pointer without materializing a
+/// whole-range `&mut [u8]`, avoiding aliasing blocks the title reads).
+fn heap_ptr(apu: u32, len: usize) -> Option<*mut u8> {
     let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    (offset + len <= heap.blocks[&host].size).then_some((host + offset) as *mut u8)
+}
+
+/// `len` bytes of title memory at a device address, if one heap block holds
+/// them all.
+fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+    let ptr = heap_ptr(apu, len)?;
+    // SAFETY: inside a live heap block, which the title and the audio
+    // hardware share like on the console.
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -343,7 +350,10 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
-    /// Reusable frame decode scratch to avoid heap allocation per XMA frame.
+    /// Reusable compressed frame byte buffer (`xma::read_frame_into`).
+    frame_buf: Vec<u8>,
+    /// Reusable frame decode scratch (`Decoder::decode_into`) to avoid heap
+    /// allocation per XMA frame.
     scratch: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
@@ -460,6 +470,7 @@ impl Xma {
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * 2),
+            frame_buf: Vec::new(),
             scratch: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -761,6 +772,11 @@ fn pump(context: Context, voice: &mut Voice) {
     if size == 0 {
         return;
     }
+    // Resolve the whole output ring once per pass via raw pointer (avoiding
+    // both per-block `HEAP.read()` lookups and a whole-ring `&mut [u8]` that
+    // could alias blocks the title's audio thread concurrently reads).
+    let ring_base = context.get(7);
+    let ring_ptr = heap_ptr(ring_base, size as usize * BLOCK_BYTES);
     while context.field(1, 31, 1) == 1 {
         // A skipped frame or an input boundary can advance the decoder without
         // producing samples. Publish only complete blocks, except the final
@@ -777,9 +793,24 @@ fn pump(context: Context, voice: &mut Voice) {
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
-        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
-            return;
+        let out = match ring_ptr {
+            Some(base) => {
+                // SAFETY: `ring_ptr` was validated to span `size * BLOCK_BYTES`
+                // inside a live APU heap block and `write < size`.
+                unsafe {
+                    std::slice::from_raw_parts_mut(
+                        base.add(write as usize * BLOCK_BYTES),
+                        BLOCK_BYTES,
+                    )
+                }
+            }
+            None => {
+                let address = ring_base as usize + write as usize * BLOCK_BYTES;
+                let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+                    return;
+                };
+                out
+            }
         };
         let take = SAMPLES_PER_BLOCK.min(voice.pcm.len());
         let (chunks, _) = out.as_chunks_mut::<2>();
@@ -864,7 +895,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let mut frame_buf = std::mem::take(&mut voice.frame_buf);
+    let Some(meta) = xma::read_frame_into(data, at, &mut frame_buf) else {
+        voice.frame_buf = frame_buf;
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -874,34 +907,38 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
     let mut pcm = std::mem::take(&mut voice.scratch);
-    pcm.clear();
-    let want = xma::FRAME_SAMPLES * channels;
-    if pcm.capacity() < want {
-        pcm.reserve(want);
+    // Size from `decoder.channels()` (matching `Decoder::decode_into`) so even
+    // if `context.channels()` toggled mid-stream, `decode_into` always writes
+    // all `want` samples (or silence on error) and never replays stale PCM.
+    let want = xma::FRAME_SAMPLES * decoder.channels();
+    if pcm.len() < want {
+        pcm.resize(want, 0);
     }
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    let mut produced = want;
+    if let Err(e) = decoder.decode_into(&frame_buf, meta.bits, &mut pcm[..want]) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
-                bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                bits = meta.bits,
+                head = ?&frame_buf[..frame_buf.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
         }
     }
-    let mut next = frame.next.unwrap_or(0);
+    voice.frame_buf = frame_buf;
+    let mut next = meta.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
     let ends_loop = loop_end != 0
-        && (frame.start == loop_end
-            || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
+        && (meta.start == loop_end
+            || (meta.start < loop_end && meta.next.is_none_or(|n| loop_end < n)));
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        produced = produced.min(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -909,9 +946,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(produced);
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&pcm[skip..produced]);
     voice.scratch = pcm;
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
@@ -1593,6 +1630,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame_buf: Vec::new(),
             scratch: Vec::new(),
             skip: 0,
             ended: false,
@@ -1794,5 +1832,53 @@ mod tests {
         }
         ApuFree(input);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn xma_decode_reuses_frame_and_pcm_scratch_buffers() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 2 | 1 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(2, 32);
+        context.set(5, input_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            frame_buf: Vec::new(),
+            scratch: Vec::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        // First frame allocates reusable buffers; subsequent frames reuse them in place.
+        assert!(decode(context, &mut voice));
+        let frame_ptr = voice.frame_buf.as_ptr();
+        let scratch_ptr = voice.scratch.as_ptr();
+        assert!(!voice.frame_buf.is_empty());
+        assert_eq!(voice.scratch.len(), xma::FRAME_SAMPLES);
+        for _ in 0..4 {
+            assert!(decode(context, &mut voice));
+            assert_eq!(voice.frame_buf.as_ptr(), frame_ptr);
+            assert_eq!(voice.scratch.as_ptr(), scratch_ptr);
+        }
+        ApuFree(input);
     }
 }

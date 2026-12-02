@@ -8,8 +8,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -19,7 +21,7 @@ pub extern "system" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&wide(name), false).unwrap_or_else(|| host::get_module_handle_w(name))
+    with_wide(name, |s| find_module(s, false)).unwrap_or_else(|| host::get_module_handle_w(name))
 }
 
 /// See [`GetModuleHandleW`].
@@ -27,15 +29,44 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
+    find_module(&narrow_cow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
+}
+
+/// A NUL-terminated string from the title (borrows without allocating for
+/// valid UTF-8/ASCII names).
+fn narrow_cow<'a>(text: *const u8) -> Cow<'a, str> {
+    // SAFETY: the title passes a NUL-terminated string.
+    unsafe { CStr::from_ptr(text.cast()) }.to_string_lossy()
 }
 
 /// A NUL-terminated string from the title.
 fn narrow(text: *const u8) -> String {
-    // SAFETY: the title passes a NUL-terminated string.
-    unsafe { CStr::from_ptr(text.cast()) }
-        .to_string_lossy()
-        .into_owned()
+    narrow_cow(text).into_owned()
+}
+
+/// Decodes a NUL-terminated UTF-16 string onto a stack buffer when pure ASCII
+/// and `<= 260` code units (eliminating heap allocation on hot module lookups).
+fn with_wide<R>(text: *const u16, f: impl FnOnce(&str) -> R) -> R {
+    const STACK_MAX: usize = 260;
+    let mut buf = [0u8; STACK_MAX];
+    let mut i = 0;
+    // SAFETY: the title passes a NUL-terminated UTF-16 string.
+    unsafe {
+        while i < STACK_MAX {
+            let u = *text.add(i);
+            if u == 0 {
+                // SAFETY: every written byte is `< 0x80` (valid ASCII / UTF-8).
+                let s = std::str::from_utf8_unchecked(&buf[..i]);
+                return f(s);
+            }
+            if u >= 0x80 {
+                break;
+            }
+            buf[i] = u as u8;
+            i += 1;
+        }
+    }
+    f(&wide(text))
 }
 
 /// See [`narrow`].
@@ -114,7 +145,7 @@ pub extern "system" fn LoadLibraryExA(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+        && let Some(handle) = find_module(&narrow_cow(name), runs_code(flags))
     {
         return handle;
     }
@@ -128,7 +159,7 @@ pub extern "system" fn LoadLibraryExW(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&wide(name), runs_code(flags))
+        && let Some(handle) = with_wide(name, |s| find_module(s, runs_code(flags)))
     {
         return handle;
     }
@@ -182,6 +213,37 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+/// Cached basenames of host module handles (`HMODULE -> "kernel32.dll"`) to
+/// avoid repeated `GetModuleFileNameW` syscalls + UTF-16 decoding on
+/// `GetProcAddress`. Evicted on `FreeLibrary`.
+static HOST_MODULE_NAMES: LazyLock<RwLock<HashMap<usize, Arc<str>>>> =
+    LazyLock::new(Default::default);
+
+fn host_module_file(module: *mut c_void) -> Option<Arc<str>> {
+    let key = module as usize;
+    if let Some(cached) = HOST_MODULE_NAMES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some(cached);
+    }
+    let mut path = [0u16; 260];
+    let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
+    if len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
+    let file = path.rsplit(['\\', '/']).next()?;
+    let file: Arc<str> = Arc::from(file);
+    let mut cache = HOST_MODULE_NAMES.write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() < 512 {
+        cache.insert(key, file.clone());
+    }
+    Some(file)
+}
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
@@ -189,16 +251,13 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     if module.is_null() || runtime::image_path(module as usize).is_some() {
         return None;
     }
-    let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
+    let symbol: Cow<'_, str> = if (name as usize) < 0x1_0000 {
+        Cow::Owned(format!("#{}", name as usize))
     } else {
-        narrow(name)
+        narrow_cow(name)
     };
-    let mut path = [0u16; 260];
-    let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
-    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
-    let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+    let file = host_module_file(module)?;
+    crate::registry::lookup(&file, &symbol).map(|address| address as *mut c_void)
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
@@ -209,7 +268,19 @@ pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
     {
         return 1;
     }
-    host::free_library(module)
+    let ok = host::free_library(module);
+    let key = module as usize;
+    if HOST_MODULE_NAMES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
+    {
+        HOST_MODULE_NAMES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+    ok
 }
 
 /// Title images hear of thread starts and ends from us, not from the
@@ -451,14 +522,27 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// Console titles pin threads onto their fixed 7-core Xbox topology (often
 /// placing several threads onto the same single core mask). On a 16+ thread
 /// host, hard-pinning multiple game threads onto one core starves them while
-/// dozens of cores sit idle; `Soft` keeps the full process affinity mask
-/// (respecting `taskset` / `WINE_CPU_TOPOLOGY`) and passes single-core masks
-/// as a soft `SetThreadIdealProcessor` locality hint instead.
-/// `VICTORY_TITLE_AFFINITY=host` (or `0`) passes masks through unchanged.
+/// dozens of cores sit idle:
+/// - `Soft` (default on `>= 16` CPUs): keeps the full process affinity mask
+///   (respecting `taskset` / `WINE_CPU_TOPOLOGY`) and passes single-core masks
+///   as a soft `SetThreadIdealProcessor` locality hint.
+/// - `Mask(bits)` (`VICTORY_TITLE_AFFINITY=mask:0x3f00003f` or `0xfff000fff`):
+///   constrains ONLY guest title threads to an L3-local CCD mask while leaving
+///   all host CPUs open for VIctory's background Rust worker pools.
+/// - `Host` (`VICTORY_TITLE_AFFINITY=host` or `0`): passes masks unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AffinityMode {
     Host,
     Soft,
+    Mask(usize),
+}
+
+fn parse_hex_mask(raw: &str) -> Option<usize> {
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    usize::from_str_radix(hex, 16).ok().filter(|&m| m != 0)
 }
 
 fn parse_affinity_mode(value: Option<&OsStr>, cpus: usize) -> AffinityMode {
@@ -472,6 +556,19 @@ fn parse_affinity_mode(value: Option<&OsStr>, cpus: usize) -> AffinityMode {
         {
             AffinityMode::Soft
         }
+        Some(v)
+            if v.get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mask:")) =>
+        {
+            parse_hex_mask(&v[5..]).map_or_else(
+                || if cpus >= 16 { AffinityMode::Soft } else { AffinityMode::Host },
+                AffinityMode::Mask,
+            )
+        }
+        Some(v) if v.starts_with("0x") || v.starts_with("0X") => parse_hex_mask(v).map_or_else(
+            || if cpus >= 16 { AffinityMode::Soft } else { AffinityMode::Host },
+            AffinityMode::Mask,
+        ),
         _ if cpus >= 16 => AffinityMode::Soft,
         _ => AffinityMode::Host,
     }
@@ -482,9 +579,31 @@ fn affinity_mode() -> AffinityMode {
     *MODE.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         let mode = parse_affinity_mode(std::env::var_os("VICTORY_TITLE_AFFINITY").as_deref(), cpus);
-        tracing::info!(?mode, cpus, "title thread affinity mode (VICTORY_TITLE_AFFINITY=host|soft)");
+        tracing::info!(
+            ?mode,
+            cpus,
+            "title thread affinity mode (VICTORY_TITLE_AFFINITY=host|soft|mask:<hex>)"
+        );
         mode
     })
+}
+
+/// Returns the `(index % popcount)`-th set CPU bit position in `mask`.
+fn nth_set_bit(mut mask: usize, index: u32) -> Option<u32> {
+    let count = mask.count_ones();
+    if count == 0 {
+        return None;
+    }
+    let mut target = index % count;
+    while mask != 0 {
+        let bit = mask.trailing_zeros();
+        if target == 0 {
+            return Some(bit);
+        }
+        target -= 1;
+        mask &= mask - 1;
+    }
+    None
 }
 
 /// Computes `(effective_mask, optional_ideal_cpu)` for a requested affinity mask.
@@ -508,6 +627,31 @@ fn resolve_affinity_mask(
                 .then(|| requested.trailing_zeros());
             Some((target, ideal))
         }
+        AffinityMode::Mask(guest_mask) => {
+            let allowed = if process_mask != 0 {
+                guest_mask & process_mask
+            } else {
+                guest_mask
+            };
+            let target = if allowed != 0 {
+                allowed
+            } else if process_mask != 0 {
+                process_mask
+            } else {
+                requested
+            };
+            let ideal = if requested.count_ones() == 1 {
+                let cpu = requested.trailing_zeros();
+                if (requested & target) != 0 {
+                    Some(cpu)
+                } else {
+                    nth_set_bit(target, cpu)
+                }
+            } else {
+                None
+            };
+            Some((target, ideal))
+        }
     }
 }
 
@@ -529,7 +673,7 @@ fn note_affinity_mask(requested: usize, target: usize, mode: AffinityMode) {
                 requested = format_args!("{requested:#x}"),
                 effective = format_args!("{target:#x}"),
                 ?mode,
-                "title SetThreadAffinityMask"
+                "title thread affinity"
             );
             return;
         }
@@ -539,7 +683,7 @@ fn note_affinity_mask(requested: usize, target: usize, mode: AffinityMode) {
 /// [`AffinityMode`].
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     let mode = affinity_mode();
-    let process_mask = if mode == AffinityMode::Soft {
+    let process_mask = if mode != AffinityMode::Host {
         host::process_affinity_mask().unwrap_or(0)
     } else {
         0
@@ -558,6 +702,49 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
     prev
 }
 
+/// Win32 `GROUP_AFFINITY` layout (`kernel32!SetThreadGroupAffinity`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupAffinity {
+    pub mask: usize,
+    pub group: u16,
+    pub reserved: [u16; 3],
+}
+
+/// [`AffinityMode`] for titles using `SetThreadGroupAffinity` on group 0.
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    if affinity.is_null() {
+        return host::set_thread_group_affinity(thread, affinity, previous);
+    }
+    // SAFETY: checked non-null; caller passes a `GROUP_AFFINITY`.
+    let requested = unsafe { *affinity };
+    let mode = affinity_mode();
+    if mode == AffinityMode::Host || requested.group != 0 || requested.mask == 0 {
+        return host::set_thread_group_affinity(thread, affinity, previous);
+    }
+    let process_mask = host::process_affinity_mask().unwrap_or(0);
+    let Some((target, ideal)) = resolve_affinity_mask(requested.mask, process_mask, mode) else {
+        host::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    note_affinity_mask(requested.mask, target, mode);
+    let effective = GroupAffinity {
+        mask: target,
+        ..requested
+    };
+    let ok = host::set_thread_group_affinity(thread, &effective, previous);
+    if ok != 0
+        && let Some(cpu) = ideal
+    {
+        host::set_thread_ideal_processor(thread, cpu);
+    }
+    ok
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -566,6 +753,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -594,6 +782,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
             hle_export!(SetThreadAffinityMask),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -722,6 +911,27 @@ mod host {
         }
     }
 
+    pub(super) fn set_thread_group_affinity(
+        thread: *mut c_void,
+        affinity: *const super::GroupAffinity,
+        previous: *mut super::GroupAffinity,
+    ) -> i32 {
+        type Fn = extern "system" fn(
+            *mut c_void,
+            *const super::GroupAffinity,
+            *mut super::GroupAffinity,
+        ) -> i32;
+        static ADDR: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let Some(addr) = *ADDR.get_or_init(|| {
+            crate::host::function("kernel32.dll", "SetThreadGroupAffinity")
+        }) else {
+            return 0;
+        };
+        // SAFETY: `kernel32!SetThreadGroupAffinity` uses the exact `GROUP_AFFINITY` ABI.
+        let f: Fn = unsafe { std::mem::transmute(addr) };
+        f(thread, affinity, previous)
+    }
+
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
@@ -826,6 +1036,21 @@ mod host {
     }
 
     pub(super) fn set_thread_ideal_processor(_: *mut c_void, _: u32) {}
+
+    pub(super) fn set_thread_group_affinity(
+        _: *mut c_void,
+        affinity: *const super::GroupAffinity,
+        previous: *mut super::GroupAffinity,
+    ) -> i32 {
+        if affinity.is_null() {
+            return 0;
+        }
+        if !previous.is_null() {
+            // SAFETY: non-null caller buffer; echo requested affinity on non-Windows.
+            unsafe { previous.write(*affinity) };
+        }
+        1
+    }
 
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
 
@@ -1034,7 +1259,96 @@ mod tests {
             resolve_affinity_mask(1 << 0, 0x0fc0, AffinityMode::Soft),
             Some((0x0fc0, None))
         );
+        // Guest-CCD mask mode (`VICTORY_TITLE_AFFINITY=mask:<hex>`): constrains
+        // title threads onto L3-local CCD bits while leaving host pools free.
+        let ccd0 = 0x0000_3f00_003f_usize; // CPUs 0..5, 24..29
+        let ccd1 = 0x0000_0fc0_usize; // CPUs 6..11
+        assert_eq!(
+            parse_affinity_mode(Some(OsStr::new("mask:0x3f00003f")), 48),
+            AffinityMode::Mask(ccd0)
+        );
+        assert_eq!(
+            parse_affinity_mode(Some(OsStr::new("0x0fc0")), 48),
+            AffinityMode::Mask(ccd1)
+        );
+        assert_eq!(
+            parse_affinity_mode(Some(OsStr::new("mask:0")), 48),
+            AffinityMode::Soft
+        );
+        // Non-ASCII multi-byte UTF-8 straddling byte index 5 must never panic.
+        assert_eq!(
+            parse_affinity_mode(Some(OsStr::new("éééé")), 48),
+            AffinityMode::Soft
+        );
+        assert_eq!(
+            crate::registry::lookup(
+                "api-ms-win-core-processtopology-l1-1-0.dll",
+                "SetThreadGroupAffinity"
+            ),
+            Some(SetThreadGroupAffinity as *const () as usize)
+        );
+        assert_eq!(
+            resolve_affinity_mask(1 << 2, all48, AffinityMode::Mask(ccd0)),
+            Some((ccd0, Some(2)))
+        );
+        // Single-bit pins outside `ccd1` remap onto distinct set bits of `ccd1`.
+        assert_eq!(
+            resolve_affinity_mask(1 << 0, all48, AffinityMode::Mask(ccd1)),
+            Some((ccd1, Some(6)))
+        );
+        assert_eq!(
+            resolve_affinity_mask(1 << 1, all48, AffinityMode::Mask(ccd1)),
+            Some((ccd1, Some(7)))
+        );
+        // Intersection with restricted `process_mask` falls back cleanly if disjoint.
+        assert_eq!(
+            resolve_affinity_mask(0x7f, 0x003f, AffinityMode::Mask(ccd0)),
+            Some((0x003f, None))
+        );
+        assert_eq!(
+            resolve_affinity_mask(0x7f, 0x003f, AffinityMode::Mask(ccd1)),
+            Some((0x003f, None))
+        );
         assert_eq!(SetThreadAffinityMask(std::ptr::null_mut(), 0), 0);
+
+        // `SetThreadGroupAffinity` handles null and group 0 cleanly.
+        assert_eq!(
+            SetThreadGroupAffinity(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        #[cfg(windows)]
+        // SAFETY: returns the pseudo-handle for the current thread.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+        #[cfg(not(windows))]
+        let thread = std::ptr::null_mut();
+        let single_bit = host::process_affinity_mask()
+            .filter(|&m| m != 0)
+            .map_or(1usize, |m| 1usize << m.trailing_zeros());
+        let req = GroupAffinity {
+            mask: single_bit,
+            group: 0,
+            reserved: [0; 3],
+        };
+        let mut prev = GroupAffinity {
+            mask: 0,
+            group: 0,
+            reserved: [0; 3],
+        };
+        let ok = SetThreadGroupAffinity(thread, &req, &mut prev);
+        assert_ne!(ok, 0);
+        if prev.mask != 0 {
+            let _ = host::set_thread_group_affinity(thread, &prev, std::ptr::null_mut());
+        }
+
+        // Zero-alloc `with_wide` handles ASCII stack path and non-ASCII fallback.
+        let ascii = w("kernel32.dll");
+        assert_eq!(with_wide(ascii.as_ptr(), str::to_owned), "kernel32.dll");
+        let unicode = w("café.dll");
+        assert_eq!(with_wide(unicode.as_ptr(), str::to_owned), "café.dll");
 
         // Zero-alloc default host allowlist matches `HostPolicy::default()`.
         let policy = HostPolicy::default();

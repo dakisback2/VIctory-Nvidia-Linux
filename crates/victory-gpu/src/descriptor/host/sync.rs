@@ -165,6 +165,15 @@ impl HostHeap {
         resource: Option<&ID3D12Resource>,
         retired: &mut Vec<ID3D12Resource>,
     ) {
+        self.keep_ref_with(index, resource, Some(retired));
+    }
+
+    pub(super) fn keep_ref_with(
+        &self,
+        index: u32,
+        resource: Option<&ID3D12Resource>,
+        retired: Option<&mut Vec<ID3D12Resource>>,
+    ) {
         if resource.is_none() && !self.kept_present.contains(index) {
             return;
         }
@@ -186,7 +195,10 @@ impl HostHeap {
             std::mem::replace(&mut *slot, resource.cloned())
         };
         if let Some(old) = old {
-            push_retired(retired, old);
+            match retired {
+                Some(buf) => push_retired(buf, old),
+                None => crate::host::retire_resource(old),
+            }
         }
     }
 
@@ -578,23 +590,16 @@ impl HostHeap {
         }
     }
 
-    /// The records last seen of the title's heap, `step` bytes each, held for
-    /// threads that compare what they read of its changed pages beside one
-    /// another ([`Copied::changes`]; `super::sync_heaps`: the title copies
-    /// records into its heap as bytes).
-    ///
-    /// The page says only that something on it was written, and `mirror`
-    /// by itself would take every buffer or placed-texture record on it for
-    /// newly written each time (it leaves such a slot unmade until a draw
-    /// or a pass uses it): the texture queue's entry for the slot would
-    /// start again, and the buffer pass would look at 2,048 slots for one
-    /// that changed.
+    /// The 12-byte `[tag, i, generation]` record headers last seen of the
+    /// title's heap (`step` bytes per slot), held for threads that compare
+    /// what they read of its changed pages beside one another
+    /// ([`Copied::changes_headers`]; `super::sync_heaps`).
     pub(crate) fn copied_begin(&self, step: usize) -> Copied<'_> {
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         if copied.is_empty() {
             // Nothing there: a slot never looked at that holds nothing is
             // as it was.
-            copied.resize(self.count as usize * step, 0);
+            copied.resize(self.count as usize, [0u32; 3]);
         }
         let (at, len) = (copied.as_mut_ptr(), copied.len());
         Copied { at, len, step, _held: copied }
@@ -683,12 +688,16 @@ impl HostHeap {
         out
     }
 
-    /// Fast lock-free read of the last mirrored record key in slot `index` (0 if none).
+    /// Whether lock-free `quick` mirror lookup is enabled (`VICTORY_QUICK_MIRROR`).
     #[inline]
-    pub(crate) fn quick_key(&self, index: u32) -> u64 {
-        if !quick_mirror() {
-            return 0;
-        }
+    pub(crate) fn quick_enabled(&self) -> bool {
+        quick_mirror()
+    }
+
+    /// Fast lock-free read of the last mirrored record key in slot `index` (0 if none),
+    /// assuming the caller already checked [`HostHeap::quick_enabled`].
+    #[inline]
+    pub(crate) fn quick_key_raw(&self, index: u32) -> u64 {
         self.quick
             .get(index as usize)
             .map_or(0, |k| k.load(std::sync::atomic::Ordering::Acquire))
@@ -865,25 +874,66 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
+            if !later
+                && !self.sampler
+                && key != 0
+                && let View::Shader(resource, desc) = view
+                && let Some(copy) = crate::resource::host_copy(*resource as crate::object::This)
+            {
+                let created = match cached_object_srv(key, *resource as crate::object::This, &copy, desc) {
+                    CachedSrv::Handle(src_handle) => {
+                        self.copy_from(index, src_handle);
+                        true
+                    }
+                    CachedSrv::Refused => {
+                        self.write_null_for(index, view);
+                        false
+                    }
+                    CachedSrv::Bypass => {
+                        let ok = host().is_some_and(|h| {
+                            make_object_texture_srv(
+                                &h.device,
+                                *resource as crate::object::This,
+                                &copy,
+                                desc,
+                                self.at(index),
+                            )
+                        });
+                        if ok {
+                            self.put(index);
+                        } else {
+                            self.write_null_for(index, view);
+                        }
+                        ok
+                    }
+                };
+                if self.has_raw_twins() {
+                    self.clear_twin(index);
+                }
+                self.keep_ref_with(index, created.then_some(&copy.texture), retired);
+                self.note_tlas_slot(index, None);
+                self.quick_is(index, key);
             } else {
-                make_twinned(view, self.at(index), self.twin(index))
-            };
-            if kept.is_none() {
-                self.write_null_for(index, view);
-            } else {
-                self.put(index);
+                let kept = if later {
+                    None
+                } else {
+                    make_twinned(view, self.at(index), self.twin(index))
+                };
+                if kept.is_none() {
+                    self.write_null_for(index, view);
+                } else {
+                    self.put(index);
+                }
+                if self.has_raw_twins() {
+                    self.twin_made(index, kept.is_some() && twinned(view));
+                }
+                match retired {
+                    Some(buf) => self.keep_batched(index, kept.flatten(), buf),
+                    None => self.keep(index, kept.flatten()),
+                }
+                self.note_tlas_slot(index, if later { None } else { tlas_view_va(view) });
+                self.quick_is(index, if later { 0 } else { key });
             }
-            if self.has_raw_twins() {
-                self.twin_made(index, kept.is_some() && twinned(view));
-            }
-            match retired {
-                Some(buf) => self.keep_batched(index, kept.flatten(), buf),
-                None => self.keep(index, kept.flatten()),
-            }
-            self.note_tlas_slot(index, if later { None } else { tlas_view_va(view) });
-            self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }

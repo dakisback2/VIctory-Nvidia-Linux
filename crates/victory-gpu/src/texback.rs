@@ -149,6 +149,11 @@ impl Target {
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
+        // Reject unaddressable/XOR-mode layouts before recording a GPU copy
+        // and allocating a readback buffer that `land()` could never tile.
+        if !layout.addressable() {
+            return None;
+        }
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
@@ -282,12 +287,81 @@ fn cached_footprints(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> Op
     Some(map.entry(key).or_insert(entry).clone())
 }
 
+/// Whether `fp` tiles every single byte of `[0, size)` in `layout` with zero
+/// uncovered subresources, mip-tail gaps, or alignment padding slack.
+fn fully_covered(layout: &victory_formats::texture::Layout, mips: u32, subresources: usize, size: usize) -> bool {
+    let d = &layout.desc;
+    if d.dimension == victory_formats::texture::Dimension::Tex3d
+        || !layout.addressable()
+        || size == 0
+        || layout.size != size as u64
+        || mips != layout.mips.len() as u32
+        || subresources != layout.mips.len().saturating_mul(layout.slices as usize)
+    {
+        return false;
+    }
+    let elem = u64::from(d.element_bytes);
+    let mut covered = 0u64;
+    for m in &layout.mips {
+        if m.pitch != m.width || m.rows != m.height || m.tail.is_some() {
+            return false;
+        }
+        let Some(sub) = u64::from(m.width)
+            .checked_mul(u64::from(m.height))
+            .and_then(|v| v.checked_mul(u64::from(m.depth)))
+            .and_then(|v| v.checked_mul(elem))
+        else {
+            return false;
+        };
+        covered = covered.saturating_add(sub);
+    }
+    covered.checked_mul(u64::from(layout.slices)) == Some(size as u64)
+}
+
+/// Worker cap for parallel macro-tile tiling of large (>= 12 MiB) 2D
+/// readbacks; smaller textures always run inline inside `victory-formats`.
+fn tile_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        if crate::residency::limited_host_ram() {
+            return 1;
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if cores >= 16 {
+            4
+        } else if cores >= 8 {
+            2
+        } else {
+            1
+        }
+    })
+}
+
+fn with_tiled<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    const KEEP_MAX: usize = 16 << 20;
+    const SHRINK_TO: usize = 4 << 20;
+    thread_local! {
+        static TILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    TILED.with_borrow_mut(|tiled| {
+        if tiled.len() < size {
+            tiled.resize(size, 0);
+        }
+        let out = f(&mut tiled[..size]);
+        if tiled.capacity() > KEEP_MAX {
+            *tiled = Vec::with_capacity(SHRINK_TO);
+        }
+        out
+    })
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     readback: Option<Readback>,
     fp: Arc<CachedFootprints>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    fully_covered: bool,
 }
 
 impl Drop for Back {
@@ -331,16 +405,21 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { readback: Some(readback), fp, layout: target.layout, ticket: target.ticket })
+    let size = target.ticket.end - target.ticket.at;
+    let covered = fully_covered(&target.layout, fp.mips, fp.footprints.len(), size);
+    Some(Back {
+        readback: Some(readback),
+        fp,
+        layout: target.layout,
+        ticket: target.ticket,
+        fully_covered: covered,
+    })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    thread_local! {
-        static TILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let Some(readback) = back.readback.as_ref() else {
         return;
     };
@@ -356,15 +435,13 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    TILED.with_borrow_mut(|tiled| {
-        if tiled.len() < size {
-            tiled.resize(size, 0);
-        }
-        let tiled = &mut tiled[..size];
-        // Phase 1: briefly snapshot uncovered title bytes under the mapping and
-        // ticket locks, then release both locks during CPU tiling so remaps and
-        // resource releases are never stalled by tiling work.
-        {
+    let max_threads = tile_threads();
+    with_tiled(size, |tiled| {
+        // Phase 1: snapshot uncovered title bytes only when the tiled
+        // subresources do not bijectively overwrite all `size` bytes. Full-
+        // coverage textures (100% of GTA 6's ocean readbacks) skip this lock
+        // acquisition and title-RAM read entirely.
+        if !back.fully_covered {
             let _mapping = crate::watch::title_memory_reading();
             let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
             if !back.ticket.valid.load(Ordering::Acquire) {
@@ -383,7 +460,15 @@ pub(crate) fn land(back: &Back) {
             let len = pitch * rows as usize * f.Depth as usize;
             // SAFETY: persistently mapped readback buffer written by the completed list.
             let linear = unsafe { std::slice::from_raw_parts(readback.data.add(footprint.Offset as usize), len) };
-            if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+            if let Err(e) = back.layout.tile_parallel(
+                tiled,
+                mip,
+                slice,
+                linear,
+                pitch,
+                pitch * rows as usize,
+                max_threads,
+            ) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
                 return;
@@ -516,5 +601,47 @@ mod tests {
         replaced(0x9000);
         remapped(0x5000, 0x1000);
         assert!(fresh.valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fully_covered_bijectively_overwrites_every_ocean_readback_byte() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        // All 4 default GTA 6 water readback shapes (256x256 R32F, 256x256 R32G32F,
+        // 64x64 R16G16B16A16F, 128x128 R16G16F) with 64KB Thin D swizzle.
+        for (w, h, elem, swizzle) in [
+            (256, 256, 4, Swizzle::SW_64KB_D),
+            (256, 256, 8, Swizzle::SW_64KB_D),
+            (64, 64, 8, Swizzle::SW_4KB_D),
+            (128, 128, 4, Swizzle::SW_64KB_D),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth: 1,
+                mips: 1,
+                element_bytes: elem,
+                block: 1,
+                samples: 1,
+                swizzle,
+            })
+            .expect("valid water layout");
+            let size = layout.size as usize;
+            assert!(
+                fully_covered(&layout, 1, 1, size),
+                "expected full coverage for {w}x{h} elem={elem} swizzle={swizzle:?}"
+            );
+            // Extra alignment slack or missing subresources must disable the shortcut.
+            assert!(!fully_covered(&layout, 1, 1, size + 4096));
+            assert!(!fully_covered(&layout, 1, 0, size));
+            // Prove every single byte of `tiled` is overwritten regardless of initial fill.
+            let pitch = (w * elem) as usize;
+            let linear: Vec<u8> = (0..pitch * h as usize).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            let mut from_aa = vec![0xAAu8; size];
+            let mut from_55 = vec![0x55u8; size];
+            layout.tile_parallel(&mut from_aa, 0, 0, &linear, pitch, linear.len(), 4).unwrap();
+            layout.tile_parallel(&mut from_55, 0, 0, &linear, pitch, linear.len(), 4).unwrap();
+            assert_eq!(from_aa, from_55, "untouched byte leaked for {w}x{h} elem={elem}");
+        }
     }
 }

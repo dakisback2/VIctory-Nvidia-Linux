@@ -223,7 +223,11 @@ pub(crate) struct OverlaySnapshot {
     pub(crate) submit_busy_ms: f64,
     pub(crate) gpu_idle_ms: f64,
     pub(crate) gpu_idle_behind_ms: f64,
-    pub(crate) gpu_idle_game_ms: f64,
+    /// GPU idle time spent sleeping at the active frame-rate cap (`SetFrameIntervalX` / `VICTORY_FPS`).
+    pub(crate) gpu_idle_paced_ms: f64,
+    /// Remaining unpaced GPU idle outside `victory-submit` (title CPU waits plus off-submit
+    /// emulator workers such as `thin` recording, `relay` landing, HWRT prep, or I/O/PSO stalls).
+    pub(crate) gpu_idle_other_ms: f64,
     pub(crate) waits_for_gpu_ms: f64,
     pub(crate) title_copy_ms: f64,
     pub(crate) title_copy_mb: f64,
@@ -284,7 +288,8 @@ impl Default for OverlaySnapshot {
             submit_busy_ms: 0.0,
             gpu_idle_ms: 0.0,
             gpu_idle_behind_ms: 0.0,
-            gpu_idle_game_ms: 0.0,
+            gpu_idle_paced_ms: 0.0,
+            gpu_idle_other_ms: 0.0,
             waits_for_gpu_ms: 0.0,
             title_copy_ms: 0.0,
             title_copy_mb: 0.0,
@@ -555,6 +560,8 @@ impl MetricsTracker {
         let mut sum_submit = 0.0;
         let mut sum_idle = 0.0;
         let mut sum_idle_behind = 0.0;
+        let mut sum_idle_paced = 0.0;
+        let mut sum_idle_other = 0.0;
         let mut sum_waits = 0.0;
         let mut sum_copy_ms = 0.0;
         let mut sum_copy_mb = 0.0;
@@ -577,10 +584,18 @@ impl MetricsTracker {
         let mut sum_rt_prep = 0.0;
 
         for s in self.history.iter().skip(start) {
+            let s_idle = s.gpu_idle_ms.min(s.frame_ms);
+            let s_behind = s.gpu_idle_behind_us_ms.min(s_idle);
+            let s_rem = (s_idle - s_behind).max(0.0);
             sum_frame += s.frame_ms;
             sum_submit += s.submit_busy_ms;
-            sum_idle += s.gpu_idle_ms;
-            sum_idle_behind += s.gpu_idle_behind_us_ms;
+            sum_idle += s_idle;
+            sum_idle_behind += s_behind;
+            if sample_is_paced(s, s_idle) {
+                sum_idle_paced += s_rem;
+            } else {
+                sum_idle_other += s_rem;
+            }
             sum_waits += s.waits_for_gpu_ms;
             sum_copy_ms += s.title_copy_ms;
             sum_copy_mb += s.title_copy_mb;
@@ -611,7 +626,11 @@ impl MetricsTracker {
         snap.submit_busy_ms = sum_submit / d;
         snap.gpu_idle_ms = (sum_idle / d).min(snap.avg_ms);
         snap.gpu_idle_behind_ms = (sum_idle_behind / d).min(snap.gpu_idle_ms);
-        snap.gpu_idle_game_ms = (snap.gpu_idle_ms - snap.gpu_idle_behind_ms).max(0.0);
+        snap.gpu_idle_paced_ms = (sum_idle_paced / d)
+            .min((snap.gpu_idle_ms - snap.gpu_idle_behind_ms).max(0.0));
+        snap.gpu_idle_other_ms = (sum_idle_other / d).min(
+            (snap.gpu_idle_ms - snap.gpu_idle_behind_ms - snap.gpu_idle_paced_ms).max(0.0),
+        );
         snap.gpu_busy_ms = (snap.avg_ms - snap.gpu_idle_ms).max(0.0);
         snap.gpu_busy_pct = if snap.avg_ms > 1e-6 {
             (100.0 * snap.gpu_busy_ms / snap.avg_ms).clamp(0.0, 100.0)
@@ -698,6 +717,17 @@ impl MetricsTracker {
     }
 }
 
+fn sample_is_paced(s: &FrameSample, s_idle: f64) -> bool {
+    if s.target_interval_ms < 1.0 || s.frame_ms <= 0.0 {
+        return false;
+    }
+    let tol = (s.target_interval_ms * 0.08).max(0.4);
+    let near_cap = (s.frame_ms - s.target_interval_ms).abs() <= tol;
+    let gpu_busy_ratio = ((s.frame_ms - s_idle) / s.frame_ms).clamp(0.0, 1.0);
+    let submit_ratio = (s.submit_busy_ms / s.frame_ms).clamp(0.0, 1.0);
+    near_cap && gpu_busy_ratio < 0.85 && submit_ratio < 0.55
+}
+
 fn sanitize_nonneg(v: f64) -> f64 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
@@ -767,7 +797,7 @@ pub(crate) fn classify_raw(snap: &OverlaySnapshot, samples: usize) -> (Bottlenec
     let mem_sync_ratio = (snap.mem_sync_ms / frame).clamp(0.0, 1.0);
     let idle_ratio = (snap.gpu_idle_ms / frame).clamp(0.0, 1.0);
     let idle_behind_ratio = (snap.gpu_idle_behind_ms / frame).clamp(0.0, 1.0);
-    let idle_game_ratio = (snap.gpu_idle_game_ms / frame).clamp(0.0, 1.0);
+    let idle_other_ratio = (snap.gpu_idle_other_ms / frame).clamp(0.0, 1.0);
 
     // 4. Clean frame-rate cap / VSync / SetFrameIntervalX pacing (supports up to 1000 FPS).
     if snap.target_interval_ms >= 1.0 {
@@ -818,8 +848,8 @@ pub(crate) fn classify_raw(snap: &OverlaySnapshot, samples: usize) -> (Bottlenec
         return (Bottleneck::CpuSubmitBound, d, t);
     }
 
-    // 9. CPU-bound in the game itself (GPU idle while waiting for title submits).
-    if (idle_ratio >= 0.20 && idle_game_ratio >= idle_behind_ratio)
+    // 9. Unpaced non-submit CPU wait (title CPU or off-submit worker stalls).
+    if (idle_other_ratio >= 0.20 && idle_other_ratio >= idle_behind_ratio)
         || (sys.has_cpu_hw && sys.cpu_busiest_core_pct >= 88.0 && effective_gpu_pct < 82.0)
     {
         let (d, t) = describe_bottleneck(Bottleneck::CpuGameBound, snap);
@@ -835,7 +865,7 @@ pub(crate) fn classify_raw(snap: &OverlaySnapshot, samples: usize) -> (Bottlenec
     // Fallbacks by highest utilization.
     let kind = if effective_gpu_pct >= 80.0 {
         Bottleneck::GpuBound
-    } else if submit_ratio >= idle_game_ratio {
+    } else if submit_ratio >= idle_other_ratio {
         if mem_sync_ratio >= 0.35 {
             Bottleneck::MemSyncBound
         } else {
@@ -901,12 +931,12 @@ fn describe_bottleneck(kind: Bottleneck, snap: &OverlaySnapshot) -> (String, Str
             let peak = if sys.has_cpu_hw {
                 format!("Peak {:.0}%", sys.cpu_busiest_core_pct)
             } else {
-                format!("Idle {:.1}ms", snap.gpu_idle_game_ms)
+                format!("Other {:.1}ms", snap.gpu_idle_other_ms)
             };
             (
                 format!(
-                    "GPU idle {:.1}ms waiting on title | Sub {:.1}ms",
-                    snap.gpu_idle_game_ms, snap.submit_busy_ms
+                    "GPU idle {:.1}ms (title/workers) | Sub {:.1}ms",
+                    snap.gpu_idle_other_ms, snap.submit_busy_ms
                 ),
                 peak,
             )
@@ -1693,5 +1723,132 @@ unknown_key=123
         assert_eq!(hi_snap.stutters, 1);
         assert!((hi_snap.worst_ms - 20.0).abs() < 0.01);
         assert!((hi_snap.cur_ms - 1000.0 / 240.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn separates_gpu_idle_into_behind_us_paced_and_other_cleanly() {
+        // 1. 30 FPS paced menu/loading: idle outside submit goes to `paced`, NOT `other`.
+        let mut paced30 = MetricsTracker::new();
+        for _ in 0..30 {
+            paced30.push(FrameSample {
+                frame_ms: 33.33,
+                target_interval_ms: 33.33,
+                submit_busy_ms: 0.6,
+                gpu_idle_ms: 31.5,
+                gpu_idle_behind_us_ms: 0.5,
+                ..Default::default()
+            });
+        }
+        let s30 = paced30.snapshot(
+            (2560, 1440),
+            MemorySnapshot::default(),
+            SystemTelemetry::default(),
+        );
+        assert_eq!(s30.bottleneck, Bottleneck::FramePaced);
+        assert!((s30.gpu_idle_behind_ms - 0.5).abs() < 1e-4);
+        assert!((s30.gpu_idle_paced_ms - 31.0).abs() < 1e-4);
+        assert!(s30.gpu_idle_other_ms.abs() < 1e-6);
+        assert!(
+            ((s30.gpu_busy_ms
+                + s30.gpu_idle_behind_ms
+                + s30.gpu_idle_paced_ms
+                + s30.gpu_idle_other_ms)
+                - s30.avg_ms)
+                .abs()
+                < 1e-6
+        );
+
+        // 2. 240 FPS paced screen (4.17 ms): idle sleep goes to `paced`, zero `other`.
+        let mut paced240 = MetricsTracker::new();
+        for _ in 0..HISTORY_LEN {
+            paced240.push(FrameSample {
+                frame_ms: 4.17,
+                target_interval_ms: 4.167,
+                submit_busy_ms: 0.10,
+                gpu_idle_ms: 3.92,
+                gpu_idle_behind_us_ms: 0.06,
+                ..Default::default()
+            });
+        }
+        let s240 = paced240.snapshot(
+            (2560, 1440),
+            MemorySnapshot::default(),
+            SystemTelemetry::default(),
+        );
+        assert_eq!(s240.bottleneck, Bottleneck::FramePaced);
+        assert!((s240.gpu_idle_behind_ms - 0.06).abs() < 1e-4);
+        assert!((s240.gpu_idle_paced_ms - 3.86).abs() < 1e-4);
+        assert!(s240.gpu_idle_other_ms.abs() < 1e-6);
+
+        // 3. Unpaced gameplay with off-submit worker/title idle: goes to `other`, zero `paced`.
+        let mut unpaced = MetricsTracker::new();
+        for _ in 0..25 {
+            unpaced.push(FrameSample {
+                frame_ms: 48.8,
+                target_interval_ms: 4.167,
+                submit_busy_ms: 31.7,
+                gpu_idle_ms: 27.75,
+                gpu_idle_behind_us_ms: 18.5,
+                ..Default::default()
+            });
+        }
+        let su = unpaced.snapshot(
+            (2560, 1440),
+            MemorySnapshot::default(),
+            SystemTelemetry::default(),
+        );
+        assert!((su.gpu_idle_behind_ms - 18.5).abs() < 1e-4);
+        assert!(su.gpu_idle_paced_ms.abs() < 1e-6);
+        assert!((su.gpu_idle_other_ms - 9.25).abs() < 1e-4);
+        assert!(
+            ((su.gpu_busy_ms
+                + su.gpu_idle_behind_ms
+                + su.gpu_idle_paced_ms
+                + su.gpu_idle_other_ms)
+                - su.avg_ms)
+                .abs()
+                < 1e-6
+        );
+
+        // 4. Mixed transition window (half 30 FPS paced + half unpaced slow frames):
+        // paced frames keep their idle in `paced`, unpaced frames in `other`, exact sum preserved.
+        let mut mixed = MetricsTracker::new();
+        for _ in 0..10 {
+            mixed.push(FrameSample {
+                frame_ms: 33.33,
+                target_interval_ms: 33.33,
+                submit_busy_ms: 0.6,
+                gpu_idle_ms: 31.5,
+                gpu_idle_behind_us_ms: 0.5,
+                ..Default::default()
+            });
+        }
+        for _ in 0..10 {
+            mixed.push(FrameSample {
+                frame_ms: 60.0,
+                target_interval_ms: 33.33,
+                submit_busy_ms: 20.0,
+                gpu_idle_ms: 25.0,
+                gpu_idle_behind_us_ms: 10.0,
+                ..Default::default()
+            });
+        }
+        let sm = mixed.snapshot(
+            (2560, 1440),
+            MemorySnapshot::default(),
+            SystemTelemetry::default(),
+        );
+        assert!((sm.gpu_idle_behind_ms - 5.25).abs() < 1e-4);
+        assert!((sm.gpu_idle_paced_ms - 15.5).abs() < 1e-4);
+        assert!((sm.gpu_idle_other_ms - 7.5).abs() < 1e-4);
+        assert!(
+            ((sm.gpu_busy_ms
+                + sm.gpu_idle_behind_ms
+                + sm.gpu_idle_paced_ms
+                + sm.gpu_idle_other_ms)
+                - sm.avg_ms)
+                .abs()
+                < 1e-6
+        );
     }
 }

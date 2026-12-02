@@ -25,9 +25,14 @@
 #   --overlay [mode]    built-in VIctory D3D12 performance overlay (default: full; modes: full|compact|minimal|fps|hidden|off)
 #   --no-overlay        disable built-in VIctory performance overlay (VICTORY_OVERLAY=0)
 #   --mangohud          enable MangoHud overlay and frame log (off by default)
-#   --cpu-topology <m>  Pin Wine CPU topology for the game run only (shader/pipeline prebuilds
-#                       always use all host threads). Modes: all (default), 1ccd, 2ccd,
+#   --title-affinity <m> Pin ONLY guest title threads to an L3-local CCD mask in-process
+#                       (keeps all host threads open for VIctory's Rust worker pools; preferred
+#                       over --cpu-topology on multi-CCD CPUs). Modes: auto|soft|host|1ccd|2ccd|
+#                       1ccd-nosmt|2ccd-nosmt|mask:0x<hex> (env: VICTORY_TITLE_AFFINITY)
+#   --cpu-topology <m>  Pin full Wine process CPU topology for the game run only (shader/pipeline
+#                       prebuilds always use all host threads). Modes: all (default), 1ccd, 2ccd,
 #                       1ccd-nosmt, 2ccd-nosmt, or raw N:c0,c1,... (env: VICTORY_CPU_TOPOLOGY)
+#                       Note: restricts VIctory's Rust worker pools too; prefer --title-affinity.
 #   --wayland           opt-in native Wayland Wine driver (PROTON_ENABLE_WAYLAND=1)
 #   --performance       opt-in CachyOS game-performance power profile while running
 #                       (VICTORY_GAME_PERFORMANCE=1; no LD_PRELOAD)
@@ -45,7 +50,8 @@
 #   VICTORY_EXE                  victory.exe to run (default: the cross-built build)
 #   PROTON_USE_NTSYNC            1 when /dev/ntsync is accessible (override with PROTON_NO_NTSYNC=1)
 #   PROTON_ENABLE_WAYLAND        1 for native winewayland.drv (default: XWayland)
-#   VICTORY_CPU_TOPOLOGY         all|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|N:c0,... (default: all)
+#   VICTORY_TITLE_AFFINITY       guest-only CCD affinity (soft|host|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|mask:0x...)
+#   VICTORY_CPU_TOPOLOGY         full-process Wine topology: all|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|N:c0,... (default: all)
 #   VKD3D_CONFIG                 vkd3d-proton flags (default: no_descriptor_heap,no_upload_hvv)
 #   VKD3D_DISABLE_EXTENSIONS     disabled Vulkan extensions (default: VK_NV_raw_access_chains)
 #   VKD3D_SWAPCHAIN_PRESENT_MODE IMMEDIATE|MAILBOX|FIFO|FIFO_RELAXED|FIFO_LATEST_READY (optional)
@@ -144,6 +150,52 @@ print(f"{len(selected)}:{','.join(str(c) for c in selected)}")
 PY
 }
 
+# Resolve a portable guest-only VICTORY_TITLE_AFFINITY value (mask:0x<hex>, soft,
+# or host) from sysfs L3 CCDs while keeping all host CPUs open to VIctory's
+# background Rust worker pools.
+resolve_title_affinity() {
+  local mode="${1:-}"
+  mode="${mode#"${mode%%[![:space:]]*}"}"
+  mode="${mode%"${mode##*[![:space:]]}"}"
+  local lower="${mode,,}"
+  case "$lower" in
+    ""|auto|all|off) return 0 ;;
+    host|0) printf 'host\n'; return 0 ;;
+    soft|free|unlock|1) printf 'soft\n'; return 0 ;;
+  esac
+  if [[ "$lower" =~ ^mask:(0x)?([0-9a-f]+)$ ]]; then
+    printf 'mask:0x%s\n' "${BASH_REMATCH[2]}"
+    return 0
+  fi
+  if [[ "$lower" =~ ^0x([0-9a-f]+)$ ]]; then
+    printf 'mask:0x%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  case "$lower" in
+    1ccd|2ccd|1ccd-nosmt|2ccd-nosmt) ;;
+    *)
+      echo "invalid --title-affinity '$mode' (expected auto, soft|free|unlock|1, host|0, 1ccd, 2ccd, 1ccd-nosmt, 2ccd-nosmt, or mask:[0x]<hex>)" >&2
+      return 2 ;;
+  esac
+  local topo
+  topo="$(resolve_cpu_topology "$lower")" || return 2
+  python3 -I - "$mode" "$topo" <<'PY'
+import sys
+
+mode, topo = sys.argv[1], sys.argv[2]
+cpus = [int(c) for c in topo.split(":", 1)[1].split(",") if c]
+if not cpus or max(cpus) >= 64:
+    sys.stderr.write(
+        f"cannot encode --title-affinity '{mode}' ({topo}) as a 64-bit group-0 mask\n"
+    )
+    sys.exit(2)
+mask = 0
+for c in cpus:
+    mask |= 1 << c
+print(f"mask:0x{mask:x}")
+PY
+}
+
 # Fingerprint ONLY the vkd3d-proton knobs that alter serialized pipeline library
 # blobs or SPIR-V codegen so runtime-only A/B flags (e.g. no_staggered_submit,
 # no_upload_hvv, VKD3D_SWAPCHAIN_*) never wipe warm host-pipelines.bin caches.
@@ -173,7 +225,7 @@ vkd3d_pipeline_key() {
 }
 
 # Options that apply to every command, taken out first.
-profile=release console="${VICTORY_CONSOLE:-series-x}" bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 hw_rt="${VICTORY_HW_RT:-1}" cpu_topology="${VICTORY_CPU_TOPOLOGY:-}" wayland=0 game_perf="${VICTORY_GAME_PERFORMANCE:-0}" args=()
+profile=release console="${VICTORY_CONSOLE:-series-x}" bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 hw_rt="${VICTORY_HW_RT:-1}" title_affinity="${VICTORY_TITLE_AFFINITY:-}" cpu_topology="${VICTORY_CPU_TOPOLOGY:-}" wayland=0 game_perf="${VICTORY_GAME_PERFORMANCE:-0}" args=()
 while (( $# )); do
   case "$1" in
     --console) shift; console="${1:?--console needs series-x or series-s}" ;;
@@ -206,6 +258,7 @@ while (( $# )); do
     --no-overlay) export VICTORY_OVERLAY="0" ;;
     --mangohud) mangohud=1 ;;
     --no-mangohud) mangohud=0 ;;
+    --title-affinity) shift; title_affinity="${1:?--title-affinity needs auto|soft|host|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|mask:0x...}" ;;
     --cpu-topology) shift; cpu_topology="${1:?--cpu-topology needs all|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|N:c0,...}" ;;
     --wayland) wayland=1 ;;
     --performance) game_perf=1 ;;
@@ -299,6 +352,7 @@ mkdir -p "$cache" "$data"
 export VICTORY_CACHE_DIR="$(winpath "$cache")"
 export VICTORY_DATA_DIR="$(winpath "$data")"
 if [[ -n "${VICTORY_CONFIG:-}" ]]; then export VICTORY_CONFIG="$(winpath "$VICTORY_CONFIG")"; fi
+if [[ "${VICTORY_OVERLAY_DUMP:-}" == /* ]]; then export VICTORY_OVERLAY_DUMP="$(winpath "$VICTORY_OVERLAY_DUMP")"; fi
 
 # Microsoft's DXC (dxcompiler.dll, dxil.dll) beside the exe: under Wine our
 # shaders only compile with it (no 3D without). Copied in from
@@ -310,12 +364,17 @@ done
 [[ -f "$(dirname "$exe")/dxcompiler.dll" ]] || echo "warning: no dxcompiler.dll beside $exe or in $dxc_dir;" \
   "get dxcompiler.dll and dxil.dll from Microsoft's DirectXShaderCompiler release (bin/x64)." >&2
 
-# vkd3d-proton settings for NVIDIA under Proton:
+# vkd3d-proton settings for NVIDIA under Proton (A/B verified on RTX 5080, driver 620.73.04):
 # - no_descriptor_heap: VK_EXT_descriptor_heap on NVIDIA 620.x leaks ~10 MB/s of
 #   internal driver VRAM (shrinking VK_EXT_memory_budget heapBudget even while
 #   D3D12 CurrentUsage is flat), hitting 16 GB max VRAM within minutes.
 # - no_upload_hvv: keep D3D12_HEAP_TYPE_UPLOAD (texture staging, list scratch,
 #   send buffers) in host RAM instead of consuming Resizable BAR VRAM.
+# - Do NOT add no_staggered_submit (triggered Xid 13 MMU fault on RTX 5080 620.73.04,
+#   run 20261202-000739) and do NOT clear VK_NV_raw_access_chains (enabling it caused
+#   Xid 13 SM Warp MMU fault -> compute hang -> 30 s watchdog crash, run 20261202-002430).
+# - Keep VKD3D_SWAPCHAIN_* unset by default: VIctory's built-in 3-buffer ALLOW_TEARING
+#   swapchain beat MAILBOX (-6.4%) and IMMEDIATE+LATENCY_FRAMES=1 (-25.6%).
 export VKD3D_CONFIG="${VKD3D_CONFIG-no_descriptor_heap,no_upload_hvv}"
 export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS-VK_NV_raw_access_chains}"
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/victory/vkd3d}"
@@ -409,7 +468,7 @@ fi
 if [[ "${VICTORY_PREBUILD:-1}" != 0 ]]; then
   switches=$(
     env | grep -E '^VICTORY_' \
-      | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD|SYS_TELEMETRY|OVERLAY|LOG|LOG_SYNC|LOG_ANSI|CPU_TOPOLOGY|GAME_PERFORMANCE|FPS)=' \
+      | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD|SYS_TELEMETRY|OVERLAY(_[A-Z0-9_]+)?|LOG|LOG_SYNC|LOG_ANSI|TITLE_AFFINITY|CPU_TOPOLOGY|GAME_PERFORMANCE|FPS)=' \
       | sort
     printf 'VKD3D_PIPELINE_KEY=%s\n' "$vkd3d_key"
   )
@@ -432,8 +491,18 @@ if [[ "${VICTORY_PREBUILD:-1}" != 0 ]]; then
   fi
 fi
 
-# Apply optional CPU topology pinning only to the game run (after shader/PSO
-# prebuilds, which always benefit from all host threads).
+# Apply optional guest-only CCD affinity (preferred) and/or full-process CPU
+# topology pinning only to the game run (after shader/PSO prebuilds, which
+# always benefit from all host threads).
+if [[ -n "$title_affinity" ]]; then
+  resolved_affinity="$(resolve_title_affinity "$title_affinity")"
+  if [[ -n "$resolved_affinity" ]]; then
+    export VICTORY_TITLE_AFFINITY="$resolved_affinity"
+    echo "title affinity ($title_affinity): $resolved_affinity" >&2
+  else
+    unset VICTORY_TITLE_AFFINITY
+  fi
+fi
 if [[ -n "$cpu_topology" ]]; then
   resolved_topo="$(resolve_cpu_topology "$cpu_topology")"
   if [[ -n "$resolved_topo" ]]; then

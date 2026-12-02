@@ -34,14 +34,22 @@ struct Inflight {
     ready: Condvar,
 }
 
+const INFLIGHT_SHARDS: usize = 16;
+
 #[derive(Debug)]
 struct CacheInner {
     root: PathBuf,
     /// 256-bit set of `00..ff` hex shard directories already confirmed created.
     created_dirs: [AtomicU64; 4],
-    /// Single-flight deduplication so concurrent pipeline workers missing on
-    /// the same key convert it once instead of N times in parallel.
-    inflight: Mutex<HashMap<CacheKey, Arc<Inflight>>>,
+    /// Sharded single-flight deduplication so concurrent pipeline workers
+    /// missing on the same key convert it once while distinct keys don't contend.
+    inflight: [Mutex<HashMap<CacheKey, Arc<Inflight>>>; INFLIGHT_SHARDS],
+}
+
+impl CacheInner {
+    fn shard(&self, key: &CacheKey) -> &Mutex<HashMap<CacheKey, Arc<Inflight>>> {
+        &self.inflight[usize::from(key.0.as_bytes()[0]) & (INFLIGHT_SHARDS - 1)]
+    }
 }
 
 /// Content-addressed store under the user's cache directory.
@@ -60,7 +68,7 @@ impl Cache {
             inner: Arc::new(CacheInner {
                 root,
                 created_dirs: [const { AtomicU64::new(0) }; 4],
-                inflight: Mutex::new(HashMap::new()),
+                inflight: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             }),
         })
     }
@@ -143,7 +151,7 @@ impl Cache {
             let role = {
                 let mut inflight = self
                     .inner
-                    .inflight
+                    .shard(&key)
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = inflight.get(&key) {
@@ -181,7 +189,7 @@ impl Cache {
                     impl Drop for Guard<'_> {
                         fn drop(&mut self) {
                             self.inner
-                                .inflight
+                                .shard(&self.key)
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .remove(&self.key);
@@ -438,5 +446,46 @@ mod tests {
         assert_eq!(first, again);
         assert_eq!(std::fs::read(&again).unwrap(), b"ALPHA");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn concurrent_distinct_keys_convert_in_parallel_across_shards() {
+        use std::sync::Barrier;
+
+        struct BarrierUpper {
+            barrier: Barrier,
+        }
+        impl Converter for BarrierUpper {
+            fn id(&self) -> &'static str {
+                "test.barrier_upper"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                // Only passes if all 4 distinct keys enter `convert()` concurrently.
+                self.barrier.wait();
+                Ok(input.to_ascii_uppercase())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Arc::new(BarrierUpper {
+            barrier: Barrier::new(4),
+        });
+        let inputs = [b"shader_a".as_slice(), b"shader_b", b"shader_c", b"shader_d"];
+        let handles: Vec<_> = inputs
+            .iter()
+            .map(|&inp| {
+                let cache = cache.clone();
+                let conv = conv.clone();
+                std::thread::spawn(move || cache.get_or_convert(conv.as_ref(), inp).unwrap())
+            })
+            .collect();
+        for (h, inp) in handles.into_iter().zip(inputs) {
+            let p = h.join().unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), inp.to_ascii_uppercase());
+        }
     }
 }

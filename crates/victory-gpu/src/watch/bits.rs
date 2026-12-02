@@ -34,7 +34,7 @@ impl Bits {
     /// 64 KiB blocks covered by a single allocated piece (4 GiB).
     pub(crate) const PIECE_BLOCKS: usize = Self::WORDS * 64;
     /// 128 TiB, what a process has.
-    pub(super) const PIECES: usize = 1 << 15;
+    pub(crate) const PIECES: usize = 1 << 15;
     /// Total 64 KiB blocks addressable in a 128 TiB user space (`2^31`).
     pub(crate) const MAX_BLOCKS: usize = Self::PIECES * Self::PIECE_BLOCKS;
 
