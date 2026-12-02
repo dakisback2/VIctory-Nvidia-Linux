@@ -7,10 +7,13 @@ use super::*;
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    // The length is the title's (`fread`'s size times count, saturated).
-    let last = at.saturating_add(len).div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
-        let opened = open_range(at, at.saturating_add(len), true);
+    // The length is the title's (`fread`'s size times count, saturated);
+    // clamp block range to 128 TiB user space so huge lengths never hang.
+    let first = at / BLOCK;
+    let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+    if first < last && (!light() || PROTECTED.any(first, last)) {
+        let end = last.saturating_mul(BLOCK);
+        let opened = open_range(at, end, true);
         #[cfg(feature = "diagnostics")]
         tally(6, opened as u64);
         let _ = opened;
@@ -30,34 +33,41 @@ pub struct KernelWrite(usize, usize, u64);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let range_mask = if len == 0 { 0 } else { shards_in(first, last) };
+    let first = at / BLOCK;
+    let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
+    let range_mask = if len == 0 || first >= last { 0 } else { shards_in(first, last) };
     if range_mask != 0 {
+        let open_end = last.saturating_mul(BLOCK);
         let mut mask = range_mask;
         loop {
             let mut set = GuardSet::lock_timed(mask);
-            if let Err(extra) = try_open_in_set(&mut set, at, at.saturating_add(len)) {
+            if let Err(extra) = try_open_in_set(&mut set, at, open_end) {
                 mask |= extra;
                 continue;
             }
             // Nothing known of them stands while they are left alone.
-            set.for_stripes_mut(first, last, |a, b, g| {
-                let absent: Vec<usize> = g.absent.range(a..b).collect();
+            // Push exactly once per shard in `range_mask` (matching `Drop`,
+            // without dedup) so concurrent readers targeting the same 64 KiB
+            // block stay protected until the LAST reader drops, and huge
+            // saturated lengths (`usize::MAX`) stay O(64 shards).
+            set.for_each_mut(|s, g| {
+                if (range_mask & (1u64 << s)) == 0 {
+                    return;
+                }
+                let absent: Vec<usize> = g.absent.range(first..last).collect();
                 for block in absent {
                     g.absent.remove(block);
                     if g.held.remove(block) {
                         PUBLISHED.clear(block);
                     }
                 }
-                if !g.kernel.contains(&(first, last)) {
-                    g.kernel.push((first, last));
-                }
+                g.kernel.push((first, last));
             });
             break;
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last }, range_mask)
+    KernelWrite(first, if range_mask == 0 { first } else { last }, range_mask)
 }
 
 impl Drop for KernelWrite {
@@ -534,7 +544,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let first = at / BLOCK;
     if len != 0 {
         crate::hwrt::title_memory_freed(at, len);
-        let end = at.saturating_add(len).div_ceil(BLOCK);
+        crate::texback::remapped(at, len);
+        crate::descriptor::host::remapped(at, len);
+        crate::views::views_gone(at, len);
+        let end = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
         VIEW_BLOCKS.clear_range(first, end);
         NON_WATCHED.clear_range(first, end);
         clear_reservations(first, end);
@@ -542,12 +555,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
         loop {
             let mut set = GuardSet::lock(mask);
             let mut any_noted = false;
-            set.for_stripes_mut(first, end, |a, b, g| {
+            set.for_each_mut(|_, g| {
                 if !any_noted
-                    && (g.protected.range(a..b).next().is_some()
-                        || g.absent.range(a..b).next().is_some()
-                        || g.placeholders.range(a..b).next().is_some()
-                        || g.foreign.range(a..b).next().is_some())
+                    && (g.protected.range(first..end).next().is_some()
+                        || g.absent.range(first..end).next().is_some()
+                        || g.placeholders.range(first..end).next().is_some()
+                        || g.foreign.range(first..end).next().is_some())
                 {
                     any_noted = true;
                 }
@@ -556,20 +569,20 @@ pub fn title_memory_freed(at: usize, len: usize) {
                 return;
             }
             // Open guarded blocks first (retry with union mask if cross-shard aliases exist).
-            if let Err(extra) = try_open_in_set(&mut set, at, end * BLOCK) {
+            if let Err(extra) = try_open_in_set(&mut set, at, end.saturating_mul(BLOCK)) {
                 mask |= extra;
                 continue;
             }
-            set.for_stripes_mut(first, end, |a, b, g| {
-                g.placeholders.remove_all(a..b);
-                let absent: Vec<usize> = g.absent.range(a..b).collect();
+            set.for_each_mut(|_, g| {
+                g.placeholders.remove_all(first..end);
+                let absent: Vec<usize> = g.absent.range(first..end).collect();
                 for block in absent {
                     g.absent.remove(block);
                     if g.held.remove(block) {
                         PUBLISHED.clear(block);
                     }
                 }
-                let foreign: Vec<usize> = g.foreign.range(a..b).copied().collect();
+                let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
                 for block in foreign {
                     g.foreign.remove(&block);
                 }
@@ -579,11 +592,16 @@ pub fn title_memory_freed(at: usize, len: usize) {
         }
     }
     // Resolve the full Win32 allocation extent BEFORE taking all 64 guard shard
-    // locks so `VirtualFree(addr, 0, MEM_RELEASE)` evicts DXR BLAS/IBs covering
-    // the entire freed allocation instead of bailing on `len == 0`.
+    // locks so `VirtualFree(addr, 0, MEM_RELEASE)` evicts DXR BLAS/IBs,
+    // texback readbacks, descriptor texture slots, and views covering the
+    // entire freed allocation instead of bailing on `len == 0`.
     let alloc_end = allocation_end(at, at);
     if alloc_end > at {
-        crate::hwrt::title_memory_freed(at, alloc_end - at);
+        let actual_len = alloc_end - at;
+        crate::hwrt::title_memory_freed(at, actual_len);
+        crate::texback::remapped(at, actual_len);
+        crate::descriptor::host::remapped(at, actual_len);
+        crate::views::views_gone(at, actual_len);
     }
     let mut set = GuardSet::lock(u64::MAX);
     if VIEW_BLOCKS.any(first, first + 1) || NON_WATCHED.any(first, first + 1) {

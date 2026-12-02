@@ -50,6 +50,173 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// Live 64 KiB physical pages allocated by `XMemAllocatePhysicalPages` (not yet
+/// freed by `XMemFreePhysicalPages`).
+static ALLOC_PHYS_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Live bytes allocated by the non-32-bit `XMemAllocDefault` heap path.
+static XMEM_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Live committed bytes tracked from `XMemVirtualAlloc(..., MEM_COMMIT, ...)`.
+static VIRTUAL_COMMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Subset of [`VIRTUAL_COMMIT_BYTES`] committed with `GRAPHICS` flags.
+static VIRTUAL_GPU_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Count of live entries in `Physical::holes` (fast-path skip in `title_virtual_free`).
+static HOLES_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Non-overlapping committed virtual ranges from `XMemVirtualAlloc`:
+/// `start -> (len, is_graphics)` so `XMemGetWorkingSetStatistics` reports
+/// accurate title-owned memory instead of total Wine + VIctory + vkd3d commit.
+static VIRTUAL_COMMITS: LazyLock<Mutex<BTreeMap<usize, (usize, bool)>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn note_virtual_commit(base: usize, size: usize, gpu: bool) {
+    let aligned = size.next_multiple_of(4096);
+    if aligned == 0 {
+        return;
+    }
+    let end = base.saturating_add(aligned);
+    if end <= base {
+        return;
+    }
+    let mut map = VIRTUAL_COMMITS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut delta_total: isize = 0;
+    let mut delta_gpu: isize = 0;
+    // Trim or remove any existing spans overlapping `[base, end)` so repeated
+    // `MEM_COMMIT` on an already-committed range never double-counts.
+    let first = map
+        .range(..=base)
+        .next_back()
+        .filter(|&(&s, &(len, _))| s.saturating_add(len) > base)
+        .map(|(&s, _)| s);
+    let mut hit: Vec<usize> = first.into_iter().collect();
+    let tail_start = base.saturating_add(1);
+    if tail_start < end {
+        hit.extend(map.range(tail_start..end).map(|(&s, _)| s));
+    }
+    let mut reinsert: Vec<(usize, usize, bool)> = Vec::new();
+    for s in hit {
+        if let Some((len, was_gpu)) = map.remove(&s) {
+            let s_end = s.saturating_add(len);
+            delta_total -= len as isize;
+            if was_gpu {
+                delta_gpu -= len as isize;
+            }
+            if s < base {
+                let left = base - s;
+                reinsert.push((s, left, was_gpu));
+                delta_total += left as isize;
+                if was_gpu {
+                    delta_gpu += left as isize;
+                }
+            }
+            if s_end > end {
+                let right = s_end - end;
+                reinsert.push((end, right, was_gpu));
+                delta_total += right as isize;
+                if was_gpu {
+                    delta_gpu += right as isize;
+                }
+            }
+        }
+    }
+    for (s, len, g) in reinsert {
+        map.insert(s, (len, g));
+    }
+    let len = end - base;
+    map.insert(base, (len, gpu));
+    delta_total += len as isize;
+    if gpu {
+        delta_gpu += len as isize;
+    }
+    if delta_total >= 0 {
+        VIRTUAL_COMMIT_BYTES.fetch_add(delta_total as usize, Ordering::Relaxed);
+    } else {
+        VIRTUAL_COMMIT_BYTES.fetch_sub((-delta_total) as usize, Ordering::Relaxed);
+    }
+    if delta_gpu >= 0 {
+        VIRTUAL_GPU_BYTES.fetch_add(delta_gpu as usize, Ordering::Relaxed);
+    } else {
+        VIRTUAL_GPU_BYTES.fetch_sub((-delta_gpu) as usize, Ordering::Relaxed);
+    }
+}
+
+fn note_virtual_free(base: usize, end: usize) {
+    if end <= base {
+        return;
+    }
+    let mut map = VIRTUAL_COMMITS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() {
+        return;
+    }
+    let first = map
+        .range(..=base)
+        .next_back()
+        .filter(|&(&s, &(len, _))| s.saturating_add(len) > base)
+        .map(|(&s, _)| s);
+    let mut hit: Vec<usize> = first.into_iter().collect();
+    let tail_start = base.saturating_add(1);
+    if tail_start < end {
+        hit.extend(map.range(tail_start..end).map(|(&s, _)| s));
+    }
+    let mut freed_total: usize = 0;
+    let mut freed_gpu: usize = 0;
+    let mut reinsert: Vec<(usize, usize, bool)> = Vec::new();
+    for s in hit {
+        if let Some((len, was_gpu)) = map.remove(&s) {
+            let s_end = s.saturating_add(len);
+            let ov_lo = s.max(base);
+            let ov_hi = s_end.min(end);
+            let removed = ov_hi.saturating_sub(ov_lo);
+            freed_total += removed;
+            if was_gpu {
+                freed_gpu += removed;
+            }
+            if s < base {
+                reinsert.push((s, base - s, was_gpu));
+            }
+            if s_end > end {
+                reinsert.push((end, s_end - end, was_gpu));
+            }
+        }
+    }
+    for (s, len, g) in reinsert {
+        map.insert(s, (len, g));
+    }
+    if freed_total > 0 {
+        VIRTUAL_COMMIT_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(freed_total))
+            })
+            .ok();
+    }
+    if freed_gpu > 0 {
+        VIRTUAL_GPU_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(freed_gpu))
+            })
+            .ok();
+    }
+}
+
+/// Resolves the end address of a Win32 allocation starting at `base` (for
+/// `VirtualFree(base, 0, MEM_RELEASE)`).
+fn allocation_extent_end(base: usize) -> usize {
+    let mut cur = base;
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let mbi_size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // SAFETY: querying our own process address space.
+    while unsafe { VirtualQueryEx(GetCurrentProcess(), cur as *const c_void, &mut mbi, mbi_size) } != 0 {
+        if mbi.AllocationBase as usize != base || mbi.RegionSize == 0 {
+            break;
+        }
+        let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if next <= cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -181,6 +348,9 @@ pub extern "system" fn XMemVirtualAlloc(
         if placeholder {
             victory_gpu::title_memory_placeholder(at as usize, size);
         } else {
+            if kind & MEM_COMMIT != 0 {
+                note_virtual_commit(at as usize, size, flags & GRAPHICS != 0);
+            }
             victory_gpu::title_memory_allocated(at as usize, size);
         }
     }
@@ -344,6 +514,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    XMEM_HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -360,15 +531,20 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
+    if attributes & ALLOC_32BIT != 0 {
+        title_virtual_free(address, 0, MEM_RELEASE);
+        return;
+    }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // whole reservation, or a header-prefixed block.
+    // header-prefixed block.
     unsafe {
-        if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
-            return;
-        }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        XMEM_HEAP_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(size))
+            })
+            .ok();
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -512,10 +688,43 @@ struct Physical {
     views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
-    holes: HashMap<usize, usize>,
+    holes: BTreeMap<usize, usize>,
 }
 
 impl Physical {
+    fn insert_hole(&mut self, at: usize, len: usize) {
+        if self.holes.insert(at, len).is_none() {
+            HOLES_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn remove_hole(&mut self, at: usize) -> Option<usize> {
+        let removed = self.holes.remove(&at);
+        if removed.is_some() {
+            HOLES_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    fn remove_holes_in(&mut self, base: usize, end: usize) {
+        if self.holes.is_empty() || end <= base {
+            return;
+        }
+        let first = self
+            .holes
+            .range(..=base)
+            .next_back()
+            .filter(|&(&at, &len)| at.saturating_add(len) > base)
+            .map(|(&at, _)| at);
+        let mut hit: Vec<usize> = first.into_iter().collect();
+        let tail_start = base.saturating_add(1);
+        if tail_start < end {
+            hit.extend(self.holes.range(tail_start..end).map(|(&at, _)| at));
+        }
+        for at in hit {
+            self.remove_hole(at);
+        }
+    }
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -696,6 +905,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         };
         table.pages.insert(first + index * FRAMES, slice);
     }
+    ALLOC_PHYS_PAGES.fetch_add(n, Ordering::Relaxed);
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
@@ -721,7 +931,15 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut table = page_table_mut();
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+    let freed = gone.len();
     drop(table);
+    if freed > 0 {
+        ALLOC_PHYS_PAGES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(freed))
+            })
+            .ok();
+    }
     drop(gone);
     1
 }
@@ -1437,6 +1655,11 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // Keep removed `Slice`s alive until AFTER `title_memory_unmapping` and
+    // `pool::all(ops)` (`UnmapViewOfFile2`) complete so `Section::drop` never
+    // fires `title_memory_section_gone` / `CloseHandle` while views are still
+    // mapped in `views.rs` or in the OS address space.
+    let mut retired_slices: Vec<Slice> = Vec::new();
     for op in &mut ops {
         let there = physical
             .views
@@ -1448,9 +1671,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
+                    retired_slices.push(slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
+                physical.remove_hole(op.at);
                 (op.had, op.own) = (true, lean());
             }
             // Part of a larger view.
@@ -1462,7 +1686,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         if op.had {
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
+        op.own = physical.remove_hole(op.at) == Some(PAGE) && lean();
         if op.slice.is_some() && !op.own {
             // Cut out of a larger placeholder here, not side by side: a
             // thread that maps a piece while others cut the same one can
@@ -1483,11 +1707,12 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
-                physical.holes.insert(op.at, PAGE);
+                physical.insert_hole(op.at, PAGE);
             }
             _ => ok &= done,
         }
     }
+    drop(retired_slices);
     ok
 }
 
@@ -1614,7 +1839,7 @@ mod pool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
+    let own = physical.remove_hole(base) == Some(len) && lean();
     if !show(base, len, &slice, own) {
         return false;
     }
@@ -1787,7 +2012,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             )
         });
         if gone != 0 && at >= base && at + size <= end {
-            physical.holes.insert(at, size);
+            physical.insert_hole(at, size);
         }
         if at < base {
             map(physical, at, base - at, slice.clone());
@@ -1818,11 +2043,10 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
+/// The title's budget and title-owned memory usage (physical pages, committed
+/// `XMemVirtualAlloc` regions, and `XMemAllocDefault` heaps), excluding Wine,
+/// vkd3d-proton, and VIctory host shadow/staging/descriptor overhead so the
+/// title's memory governor never sees ~3x false over-budget pressure.
 pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
@@ -1834,20 +2058,31 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
+    let phys_pages = ALLOC_PHYS_PAGES.load(Ordering::Relaxed);
+    let phys_bytes = phys_pages.saturating_mul(PAGE);
+    let virt_bytes = VIRTUAL_COMMIT_BYTES.load(Ordering::Relaxed);
+    let virt_gpu_bytes = VIRTUAL_GPU_BYTES.load(Ordering::Relaxed);
+    let heap_bytes = XMEM_HEAP_BYTES.load(Ordering::Relaxed);
+    // Modest baseline for the title's PE image, CRT, and thread stacks; clamped
+    // to actual process commit so isolated unit tests report accurate small values.
+    let baseline = counters.PagefileUsage.clamp(1, 64 * MIB);
+    let title_used = baseline
+        .saturating_add(phys_bytes)
+        .saturating_add(virt_bytes)
+        .saturating_add(heap_bytes);
+    let gpu_optimal_used = phys_bytes
+        .saturating_add(virt_gpu_bytes)
+        .min(title_used)
+        .min(gpu_optimal);
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
+        physical_pages: phys_pages.min(u32::MAX as usize) as u32,
         gpu_optimal_limit: gpu_optimal,
+        gpu_optimal_used,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -1856,6 +2091,11 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            gpu_used_mb = stats.gpu_optimal_used >> 20,
+            phys_mb = phys_bytes >> 20,
+            virt_mb = virt_bytes >> 20,
+            heap_mb = heap_bytes >> 20,
+            proc_mb = counters.PagefileUsage >> 20,
             "the title asks how much memory it uses"
         );
     }
@@ -1885,16 +2125,37 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
-/// The title's own `VirtualFree`. What the GPU side noted of the memory goes
-/// first: the address may be other memory's the moment it is free.
+/// The title's own `VirtualFree`. Holds `title_memory_remapping()` across GPU
+/// invalidation and the host `VirtualFree` so raw in-place texture reads
+/// holding `MAPPING.read()` can never fault on concurrently decommitted/freed
+/// pages, and keeps `VIRTUAL_COMMITS` + `PHYSICAL.holes` accurate.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        victory_gpu::title_memory_freed(address as usize, size);
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 || address.is_null() {
+        // SAFETY: the title's own arguments.
+        return unsafe { VirtualFree(address, size, kind) };
     }
+    let at = address as usize;
+    let end = if size == 0 {
+        allocation_extent_end(at)
+    } else {
+        at.saturating_add(size)
+    };
+    // Maintain strict lock order: `PHYSICAL` -> `title_memory_remapping()`.
+    let _physical = (kind & MEM_RELEASE != 0 && HOLES_COUNT.load(Ordering::Relaxed) > 0).then(|| {
+        let mut p = physical();
+        p.remove_holes_in(at, end);
+        p
+    });
+    let _changing = victory_gpu::title_memory_remapping();
+    victory_gpu::title_memory_freed(at, size);
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 {
+        note_virtual_free(at, end);
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1980,8 +2241,7 @@ mod tests {
             )
         };
         assert_eq!(watched, 0);
-        // SAFETY: our own reservation.
-        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
         assert_eq!(query(p).flags, 0);
         // No address field: above the 32-bit range and below 2^40, where
         // the console keeps it.
@@ -1994,8 +2254,7 @@ mod tests {
         );
         assert!(!p.is_null() && (p as usize) >= 1 << 32, "{p:p}");
         assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
-        // SAFETY: our own reservation.
-        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
     }
 
     #[test]
@@ -2564,5 +2823,50 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn working_set_tracks_physical_virtual_and_heap_allocations_accurately() {
+        let mut s0 = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut s0), 1);
+
+        let phys = allocate(16);
+        let virt = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!virt.is_null());
+        let heap = XMemAllocDefault(2 * MIB, 0);
+        assert!(!heap.is_null());
+
+        let mut s1 = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut s1), 1);
+        assert!(
+            s1.physical_pages >= s0.physical_pages + 16,
+            "physical_pages should track allocated 64 KiB pages: before={} after={}",
+            s0.physical_pages,
+            s1.physical_pages
+        );
+        assert!(
+            s1.gpu_optimal_used >= s0.gpu_optimal_used + 16 * PAGE + 4 * MIB
+                || s1.gpu_optimal_used == s1.title_used,
+            "gpu_optimal_used should include physical pages and GRAPHICS virtual commits: s0={s0:?} s1={s1:?}"
+        );
+        assert!(
+            s1.title_used >= s0.title_used + 16 * PAGE + 4 * MIB,
+            "title_used should include physical, virtual, and heap allocations: s0={s0:?} s1={s1:?}"
+        );
+
+        XMemFreeDefault(heap, 0);
+        assert_ne!(title_virtual_free(virt, 0, MEM_RELEASE), 0);
+        assert_eq!(XMemFreePhysicalPages(16, phys.as_ptr()), 1);
+
+        let mut s2 = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut s2), 1);
+        assert_eq!(s2.physical_pages, s0.physical_pages);
+        assert_eq!(s2.gpu_optimal_used, s0.gpu_optimal_used);
     }
 }

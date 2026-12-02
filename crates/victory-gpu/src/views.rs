@@ -9,11 +9,34 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use windows_sys::Win32::System::Memory as mem;
 
 /// The console's 64 KiB physical page unit.
 const K64: usize = 64 << 10;
+
+/// Owned whole-section mapping returned by [`beside`] behind an [`Arc`] guard
+/// so concurrent writers (even with `VICTORY_LAND_ANYTIME=1` when `MAPPING` is
+/// not held) keep the view mapped until their writes finish, preventing
+/// use-after-unmap races with [`title_memory_section_gone`].
+pub(crate) struct WholeView {
+    base: usize,
+}
+
+impl Drop for WholeView {
+    fn drop(&mut self) {
+        if self.base != 0 {
+            // SAFETY: a view mapped by `beside` and owned by this `WholeView`;
+            // no reader holds an `Arc<WholeView>` once `drop` runs.
+            unsafe {
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.base as *mut c_void,
+                });
+            }
+        }
+    }
+}
 
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
@@ -27,9 +50,9 @@ struct Views {
     pages_twice: usize,
     /// Sections by handle: bytes.
     sections: Vec<(usize, u64)>,
-    /// Our own view of a whole section, by its handle (0: the host gave
-    /// none), made when first asked for ([`beside`]) and kept.
-    whole: Vec<(usize, usize)>,
+    /// Our own view of a whole section, by its handle (`base == 0` if the host
+    /// refused to map it), kept behind an `Arc` so active writers pin it alive.
+    whole: Vec<(usize, Arc<WholeView>)>,
 }
 
 /// Read by many threads at once (write faults, landings), changed when the
@@ -71,20 +94,30 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 
 /// The runtime made a section of `bytes` for physical pages.
 pub fn title_memory_section(section: usize, bytes: u64) {
-    let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes));
-    let total: u64 = v.sections.iter().map(|s| s.1).sum();
-    SECTIONS_BYTES.store(total, std::sync::atomic::Ordering::Relaxed);
+    let old_whole: Option<Arc<WholeView>> = {
+        let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
+        // If a closed handle value is reused by the OS, detach and drop the
+        // old `Arc<WholeView>` outside the lock so it unmaps cleanly once any
+        // in-flight reader finishes instead of leaking the VA range forever.
+        let old = v
+            .whole
+            .iter()
+            .position(|w| w.0 == section)
+            .map(|i| v.whole.swap_remove(i).1);
+        v.sections.push((section, bytes));
+        let total: u64 = v.sections.iter().map(|s| s.1).sum();
+        SECTIONS_BYTES.store(total, std::sync::atomic::Ordering::Relaxed);
+        old
+    };
+    drop(old_whole);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
-/// sees is of it any more, and [`beside`]'s view goes.
+/// sees is of it any more, and [`beside`]'s view unmaps once any in-flight
+/// reader releases its [`Arc<WholeView>`].
 pub fn title_memory_section_gone(section: usize) {
-    let whole = {
+    let whole: Option<Arc<WholeView>> = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
         let total: u64 = v.sections.iter().map(|s| s.1).sum();
@@ -92,12 +125,7 @@ pub fn title_memory_section_gone(section: usize) {
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
-    if let Some(base) = whole.filter(|&base| base != 0) {
-        // SAFETY: a view of ours. Who writes through it found the section
-        // in a view the title saw and holds off its unmapping
-        // (`crate::watch::title_memory_reading`), which came before this.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
-    }
+    drop(whole);
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -125,13 +153,20 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
     }
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    let tail_start = at.saturating_add(1);
+    let mut gone: Vec<usize> = first.into_iter().collect();
+    if tail_start < end {
+        gone.extend(v.views.range(tail_start..end).map(|(base, _)| *base));
+    }
     for base in gone {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
@@ -334,23 +369,23 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// shows it, which holds for every view of the section. The caller holds
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
-pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
+pub(crate) fn beside(at: usize, len: usize) -> Option<(usize, Arc<WholeView>)> {
     let known = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
             return None;
         };
-        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1, offset))
+        v.whole.iter().find(|w| w.0 == section).map(|w| (w.1.clone(), offset))
     };
-    if let Some((base, offset)) = known {
-        return (base != 0).then(|| base + offset as usize);
+    if let Some((whole, offset)) = known {
+        return (whole.base != 0).then(|| (whole.base + offset as usize, whole));
     }
     let mut v = views_mut();
     let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
         return None;
     };
-    let base = match v.whole.iter().find(|w| w.0 == section) {
-        Some(w) => w.1,
+    let whole = match v.whole.iter().find(|w| w.0 == section) {
+        Some(w) => w.1.clone(),
         None => {
             let &(_, bytes) = v.sections.iter().find(|s| s.0 == section)?;
             // SAFETY: the whole of a section the runtime made; a view the
@@ -359,11 +394,12 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
             if base == 0 {
                 tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
             }
-            v.whole.push((section, base));
-            base
+            let whole = Arc::new(WholeView { base });
+            v.whole.push((section, whole.clone()));
+            whole
         }
     };
-    (base != 0).then(|| base + offset as usize)
+    (whole.base != 0).then(|| (whole.base + offset as usize, whole))
 }
 
 #[cfg(test)]
@@ -438,5 +474,8 @@ mod tests {
         assert_eq!(cover(at + 4 * K64, K64), Cover::Run(77, 4 * K64 as u64));
         views_gone(at + 4 * K64, K64);
         assert_eq!(cover(at + 4 * K64, K64), Cover::None);
+        // Zero-length `views_gone` must be a safe no-op (never panic in BTreeMap::range).
+        views_gone(at, 0);
+        views_gone(usize::MAX, 0);
     }
 }

@@ -33,6 +33,8 @@ impl Bits {
     pub(super) const WORDS: usize = 1 << 10;
     /// 128 TiB, what a process has.
     pub(super) const PIECES: usize = 1 << 15;
+    /// Total 64 KiB blocks addressable in a 128 TiB user space (`2^31`).
+    pub(super) const MAX_BLOCKS: usize = Self::PIECES * Self::WORDS * 64;
 
     pub(super) const fn new() -> Bits {
         Bits([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES])
@@ -74,6 +76,7 @@ impl Bits {
 
     pub(super) fn set_range(&self, first: usize, last: usize) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        let last = last.min(Self::MAX_BLOCKS);
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -98,6 +101,7 @@ impl Bits {
     }
 
     pub(super) fn clear_range(&self, first: usize, last: usize) {
+        let last = last.min(Self::MAX_BLOCKS);
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -115,6 +119,7 @@ impl Bits {
 
     /// Whether a bit of `[first, last)` is set.
     pub(super) fn any(&self, first: usize, last: usize) -> bool {
+        let last = last.min(Self::MAX_BLOCKS);
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -136,6 +141,7 @@ impl Bits {
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
     pub(super) fn all(&self, first: usize, last: usize) -> bool {
+        let last = last.min(Self::MAX_BLOCKS);
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -831,6 +837,7 @@ impl GuardSet {
     }
 
     pub(super) fn for_stripes_mut(&mut self, first: usize, last: usize, mut f: impl FnMut(usize, usize, &mut Guards)) {
+        let last = last.min(Bits::MAX_BLOCKS);
         let mut cur = first;
         while cur < last {
             let stripe_end = ((cur >> STRIPE_SHIFT) + 1) << STRIPE_SHIFT;

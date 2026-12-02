@@ -1308,7 +1308,7 @@ mod many_askers_tests {
                             let reading = (next(3) == 0).then(super::title_memory_reading);
                             how = usize::from(reading.is_some());
                             let beside = reading.as_ref().and_then(|_| crate::views::beside(word, 8));
-                            if let Some(to) = beside {
+                            if let Some((to, _guard)) = beside {
                                 unsafe { (to as *mut u64).write_volatile(2) };
                                 super::landed_beside(&[word / 4096], &[(word, 8)]);
                                 past.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1785,6 +1785,52 @@ mod many_askers_tests {
                 assert!(w <= t1, "untouched block {b} should stay clean");
             }
         }
+        super::title_memory_unmapping(at, size);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// Saturated `fread` lengths (`usize::MAX`) must never hang under guard
+    /// locks, and overlapping concurrent `KernelWrite` guards on the same block
+    /// must remain active until the LAST reader drops.
+    #[test]
+    fn saturated_kernel_writing_and_overlapping_refcount_are_safe() {
+        use super::{BLOCK, PROTECTED};
+        use windows_sys::Win32::System::Memory::*;
+        // Saturated length must complete promptly without spinning 2^42 times.
+        let huge = super::kernel_writing(0x1_0000, usize::MAX);
+        drop(huge);
+        assert!(!PROTECTED.any(1, usize::MAX));
+
+        // Overlapping `KernelWrite`s on a real view block keep it unguarded
+        // until both readers finish.
+        let size = BLOCK;
+        // SAFETY: fresh 1-block pagefile section mapped RW.
+        let view = unsafe {
+            let sec = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null());
+            assert!(!sec.is_null());
+            MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, size)
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        let _ = writes(at, at + size, true).expect("view");
+        assert!(PROTECTED.any(at / BLOCK, at / BLOCK + 1));
+
+        let k1 = super::kernel_writing(at, size);
+        let k2 = super::kernel_writing(at, size);
+        assert!(!PROTECTED.any(at / BLOCK, at / BLOCK + 1));
+        // Dropping the first reader MUST keep the block unguarded while `k2` lives.
+        drop(k1);
+        let _ = writes(at, at + size, true);
+        assert!(
+            !PROTECTED.any(at / BLOCK, at / BLOCK + 1),
+            "second overlapping KernelWrite must prevent re-guarding"
+        );
+        // Once the second reader drops, `writes` may guard the block again.
+        drop(k2);
+        let _ = writes(at, at + size, true);
+        assert!(PROTECTED.any(at / BLOCK, at / BLOCK + 1));
+
         super::title_memory_unmapping(at, size);
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };

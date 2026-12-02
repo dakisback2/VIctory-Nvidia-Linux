@@ -593,7 +593,8 @@ pub(super) fn uncommitted_end(block: usize) -> usize {
 /// without mutating anything so the caller can re-lock the union in ascending
 /// shard order.
 pub(super) fn try_open_in_set(set: &mut GuardSet, start: usize, end: usize) -> Result<usize, u64> {
-    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let first = start / BLOCK;
+    let last = end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
     if first >= last {
         return Ok(0);
     }
@@ -602,8 +603,8 @@ pub(super) fn try_open_in_set(set: &mut GuardSet, start: usize, end: usize) -> R
         return Err(need);
     }
     let mut aliased = Vec::new();
-    set.for_stripes_mut(first, last, |a, b, g| {
-        aliased.extend(g.aliased.range(a..b));
+    set.for_each_mut(|_, g| {
+        aliased.extend(g.aliased.range(first..last));
     });
     let mut alias_targets: Vec<(usize, Vec<usize>)> = Vec::new();
     if !aliased.is_empty() {
@@ -623,8 +624,8 @@ pub(super) fn try_open_in_set(set: &mut GuardSet, start: usize, end: usize) -> R
         }
     }
     let mut blocks: Vec<usize> = Vec::new();
-    set.for_stripes_mut(first, last, |a, b, g| {
-        blocks.extend(g.protected.range(a..b));
+    set.for_each_mut(|_, g| {
+        blocks.extend(g.protected.range(first..last));
     });
     let here = blocks.len();
     if !alias_targets.is_empty() {
