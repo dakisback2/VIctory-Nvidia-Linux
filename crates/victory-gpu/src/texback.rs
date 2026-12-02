@@ -19,7 +19,8 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -66,25 +67,57 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
-static TRACKING: AtomicBool = AtomicBool::new(false);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        LIVE_TICKETS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Inline metadata stored beside each `Weak<Ticket>` so read-only scans skip
+/// `Weak::upgrade()` atomic traffic and avoid taking `TICKETS.write()` when no
+/// live ticket matches a remap or resource release.
+struct TicketEntry {
+    owner: usize,
+    at: usize,
+    end: usize,
+    weak: Weak<Ticket>,
+}
+
+static TICKETS: RwLock<Vec<TicketEntry>> = RwLock::new(Vec::new());
+static LIVE_TICKETS: AtomicUsize = AtomicUsize::new(0);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    // Increment before locking `TICKETS` so concurrent `invalidate()` calls
+    // never observe `0` across the `0 -> 1` transition once `ticket` is queued.
+    LIVE_TICKETS.fetch_add(1, Ordering::AcqRel);
     let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
-    tickets.retain(|weak| weak.strong_count() != 0);
-    tickets.push(Arc::downgrade(&ticket));
-    TRACKING.store(true, Ordering::Relaxed);
+    tickets.retain(|entry| entry.weak.strong_count() != 0);
+    tickets.push(TicketEntry {
+        owner,
+        at,
+        end,
+        weak: Arc::downgrade(&ticket),
+    });
     ticket
 }
 
-fn invalidate(matches: impl Fn(&Ticket) -> bool) {
-    if !TRACKING.load(Ordering::Relaxed) {
+fn invalidate(matches: impl Fn(usize, usize, usize) -> bool) {
+    if LIVE_TICKETS.load(Ordering::Acquire) == 0 {
         return;
     }
-    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
-        let Some(ticket) = weak.upgrade() else { return false };
-        if matches(&ticket) {
+    let any_match = {
+        let tickets = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+        tickets
+            .iter()
+            .any(|e| matches(e.owner, e.at, e.end) && e.weak.strong_count() > 0)
+    };
+    if !any_match {
+        return;
+    }
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|entry| {
+        let Some(ticket) = entry.weak.upgrade() else { return false };
+        if matches(entry.owner, entry.at, entry.end) {
             ticket.valid.store(false, Ordering::Release);
         }
         true
@@ -92,16 +125,16 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
 }
 
 pub(crate) fn released(owner: usize) {
-    invalidate(|ticket| ticket.owner == owner);
+    invalidate(|o, _, _| o == owner);
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    invalidate(|_, a, _| a == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
-    invalidate(|ticket| at < ticket.end && ticket.at < end);
+    invalidate(|_, a, e| at < e && a < end);
 }
 
 pub(crate) struct Target {
@@ -124,15 +157,21 @@ impl Target {
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
 }
 
-/// Pooled D3D12 readback buffer, returned to `SPARE` when [`Back`] drops
-/// (after the command list that recorded the copy has finished and reset).
+/// Pooled persistently-mapped D3D12 readback buffer, returned to `SPARE` when
+/// [`Back`] drops (after the command list that recorded the copy has finished
+/// and reset).
 struct Readback {
     buffer: ID3D12Resource,
+    data: *mut u8,
     size: u64,
 }
 
-// SAFETY: `ID3D12Resource` is free-threaded and `Readback` has a single owner.
+// SAFETY: `ID3D12Resource` is free-threaded, `Readback` has a single owner, and
+// `data` is a persistent readback mapping valid for `buffer`'s lifetime and only
+// read (never mutated through `&Back`) after GPU completion.
 unsafe impl Send for Readback {}
+// SAFETY: as above; `land` only reads through `data` after the GPU copy completes.
+unsafe impl Sync for Readback {}
 
 static SPARE: Mutex<Vec<Readback>> = Mutex::new(Vec::new());
 const SPARE_MAX_BYTES: u64 = 32 << 20;
@@ -152,27 +191,101 @@ fn take_readback(host: &crate::host::Host, needed: u64) -> Option<Readback> {
     }
     let size = needed.max(64 << 10).next_power_of_two();
     let buffer = host.read_back_buffer(size)?;
-    Some(Readback { buffer, size })
+    let mut data = std::ptr::null_mut();
+    // SAFETY: newly created D3D12 READBACK buffer of `size` bytes; persistently
+    // mapped for CPU reads after GPU fence completion.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+            return None;
+        }
+    }
+    Some(Readback { buffer, data: data.cast::<u8>(), size })
 }
 
 fn give_readback(rb: Readback) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(rb);
-    let mut total: u64 = spare.iter().map(|r| r.size).sum();
-    if total > SPARE_MAX_BYTES {
-        spare.sort_by_key(|r| std::cmp::Reverse(r.size));
-        while total > SPARE_MAX_BYTES && !spare.is_empty() {
-            total -= spare.remove(0).size;
+    let mut evicted = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(rb);
+        let mut total: u64 = spare.iter().map(|r| r.size).sum();
+        if total > SPARE_MAX_BYTES {
+            // Keep larger reusable buffers hot; evict smallest first and drop
+            // outside the `SPARE` lock.
+            spare.sort_by_key(|r| std::cmp::Reverse(r.size));
+            while total > SPARE_MAX_BYTES {
+                let Some(gone) = spare.pop() else { break };
+                total -= gone.size;
+                evicted.push(gone);
+            }
         }
     }
+    drop(evicted);
+}
+
+type FootprintKey = (i32, u64, u32, u16, u16, i32);
+
+struct CachedFootprints {
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    rows: Vec<u32>,
+    mips: u32,
+    total: u64,
+}
+
+static FOOTPRINTS: RwLock<Option<HashMap<FootprintKey, Arc<CachedFootprints>>>> = RwLock::new(None);
+
+fn cached_footprints(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> Option<Arc<CachedFootprints>> {
+    let key: FootprintKey = (
+        desc.Dimension.0,
+        desc.Width,
+        desc.Height,
+        desc.DepthOrArraySize,
+        desc.MipLevels,
+        desc.Format.0,
+    );
+    {
+        let map = FOOTPRINTS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(fp) = map.as_ref().and_then(|m| m.get(&key)) {
+            return Some(fp.clone());
+        }
+    }
+    let mips = u32::from(desc.MipLevels.max(1));
+    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
+    let n = subresources as usize;
+    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+    let mut rows = vec![0u32; n];
+    let mut total = 0u64;
+    // SAFETY: out arrays of `n` entries.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            desc,
+            0,
+            subresources,
+            0,
+            Some(footprints.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            None,
+            Some(&mut total),
+        )
+    };
+    // The last footprint's advertised extent can omit row-end padding.
+    // The tiler reads a pitched slice, so the mapped buffer must include it.
+    for (footprint, &rows) in footprints.iter().zip(&rows) {
+        let format = footprint.Footprint;
+        let pitched = u64::from(format.RowPitch)
+            .checked_mul(u64::from(rows))?
+            .checked_mul(u64::from(format.Depth))?;
+        total = total.max(footprint.Offset.checked_add(pitched)?);
+    }
+    let entry = Arc::new(CachedFootprints { footprints, rows, mips, total });
+    let mut map = FOOTPRINTS.write().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    Some(map.entry(key).or_insert(entry).clone())
 }
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     readback: Option<Readback>,
-    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
-    rows: Vec<u32>,
-    mips: u32,
+    fp: Arc<CachedFootprints>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
 }
@@ -200,36 +313,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let texture = &target.copy.texture;
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
-    let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
-    let n = subresources as usize;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
-    let mut rows = vec![0u32; n];
-    let mut total = 0u64;
-    // SAFETY: out arrays of `n` entries.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &desc,
-            0,
-            subresources,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        )
-    };
-    // The last footprint's advertised extent can omit row-end padding.
-    // The tiler reads a pitched slice, so the mapped buffer must include it.
-    for (footprint, &rows) in footprints.iter().zip(&rows) {
-        let format = footprint.Footprint;
-        let pitched = u64::from(format.RowPitch)
-            .checked_mul(u64::from(rows))?
-            .checked_mul(u64::from(format.Depth))?;
-        total = total.max(footprint.Offset.checked_add(pitched)?);
-    }
-    let readback = take_readback(host, total)?;
-    for (i, footprint) in footprints.iter().enumerate() {
+    let fp = cached_footprints(host, &desc)?;
+    let readback = take_readback(host, fp.total)?;
+    for (i, footprint) in fp.footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(&readback.buffer) },
@@ -245,7 +331,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { readback: Some(readback), footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { readback: Some(readback), fp, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -258,13 +344,14 @@ pub(crate) fn land(back: &Back) {
     let Some(readback) = back.readback.as_ref() else {
         return;
     };
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
+    let note_stale = || {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
             tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
         }
+    };
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        note_stale();
         return;
     }
     let (at, end) = back.range();
@@ -274,35 +361,44 @@ pub(crate) fn land(back: &Back) {
             tiled.resize(size, 0);
         }
         let tiled = &mut tiled[..size];
-        // Keep title bytes the subresources do not cover.
-        if !crate::host::read_into(at as *const u8, tiled) {
-            return;
-        }
-        let mut data = std::ptr::null_mut();
-        // SAFETY: our read-back buffer, written by the list that has run.
-        unsafe {
-            if readback.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        // Phase 1: briefly snapshot uncovered title bytes under the mapping and
+        // ticket locks, then release both locks during CPU tiling so remaps and
+        // resource releases are never stalled by tiling work.
+        {
+            let _mapping = crate::watch::title_memory_reading();
+            let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+            if !back.ticket.valid.load(Ordering::Acquire) {
+                note_stale();
+                return;
+            }
+            if !crate::host::read_into(at as *const u8, tiled) {
                 return;
             }
         }
-        for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-            let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+        // Phase 2: tile from the persistently-mapped readback buffer outside all locks.
+        for (i, (footprint, &rows)) in back.fp.footprints.iter().zip(&back.fp.rows).enumerate() {
+            let (mip, slice) = (i as u32 % back.fp.mips, i as u32 / back.fp.mips);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             let len = pitch * rows as usize * f.Depth as usize;
-            // SAFETY: the subresource's part of the mapped buffer.
-            let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+            // SAFETY: persistently mapped readback buffer written by the completed list.
+            let linear = unsafe { std::slice::from_raw_parts(readback.data.add(footprint.Offset as usize), len) };
             if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-                // SAFETY: mapped above.
-                unsafe { readback.buffer.Unmap(0, None) };
                 return;
             }
         }
-        // SAFETY: mapped above.
-        unsafe { readback.buffer.Unmap(0, None) };
-        crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+        // Phase 3: re-verify ticket validity under both locks before writing back.
+        {
+            let _mapping = crate::watch::title_memory_reading();
+            let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+            if !back.ticket.valid.load(Ordering::Acquire) {
+                note_stale();
+                return;
+            }
+            crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+        }
         let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
         if copied == 1 || copied.is_multiple_of(128) {
             tracing::info!(copied, bytes = size, "texture readback landed");
@@ -412,6 +508,13 @@ mod tests {
 
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
-        assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+        let fresh = track(94, 0x2000, 0x3000);
+        assert!(fresh.valid.load(Ordering::Acquire));
+        // Non-matching invalidations take the read-only fast path without
+        // disturbing live tickets.
+        released(999);
+        replaced(0x9000);
+        remapped(0x5000, 0x1000);
+        assert!(fresh.valid.load(Ordering::Acquire));
     }
 }

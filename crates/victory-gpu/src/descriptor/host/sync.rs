@@ -1,6 +1,19 @@
-use super::super::{VIEW_TAG, View, view_at};
+use super::super::{VIEW_TAG, View, view_alive, view_at};
 use super::*;
 use crate::host::host;
+
+/// Appends `old` to `retired` if no equal COM pointer is already present.
+#[inline]
+fn push_retired(retired: &mut Vec<ID3D12Resource>, old: ID3D12Resource) {
+    use windows::core::Interface;
+    let raw = old.as_raw();
+    if retired.last().is_some_and(|r| r.as_raw() == raw) {
+        return;
+    }
+    if !retired.iter().any(|r| r.as_raw() == raw) {
+        retired.push(old);
+    }
+}
 
 impl HostHeap {
     /// Copies a cached pre-built CPU null descriptor directly into shader-visible
@@ -20,6 +33,50 @@ impl HostHeap {
         }
     }
 
+    /// Writes a generic null SRV into view-heap slot `index` via a single
+    /// cached CPU-to-shader-visible copy (or staged fallback).
+    pub(super) fn write_cached_null_view(&self, index: u32) {
+        if self.sampler {
+            return;
+        }
+        if let Some(src) = cached_null_view() {
+            self.copy_cached_null(index, src);
+        } else {
+            null_view(self.at(index));
+            self.put(index);
+        }
+    }
+
+    /// Writes a kind-matched null descriptor for `view` into view-heap slot
+    /// `index`, preferring the immutable cached null descriptors over per-slot
+    /// `Create*View` COM calls.
+    pub(super) fn write_null_for(&self, index: u32, view: &View) {
+        if self.sampler {
+            return;
+        }
+        if let Some(src) = cached_null_for(view) {
+            self.copy_cached_null(index, src);
+        } else {
+            null_for(view, self.at(index));
+            self.put(index);
+        }
+    }
+
+    /// Writes the neutral grey stand-in texture descriptor for `view` into
+    /// view-heap slot `index` (when 2D or 2D array), else a kind-matched null
+    /// descriptor. Returns the pinned neutral texture when used.
+    pub(super) fn write_neutral_for(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+        if self.sampler {
+            return None;
+        }
+        if let Some((src, tex)) = cached_neutral_for(view) {
+            self.copy_cached_null(index, src);
+            return Some(tex);
+        }
+        self.write_null_for(index, view);
+        None
+    }
+
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     #[cfg(test)]
     pub(crate) fn make_null(&self, index: u32) {
@@ -36,15 +93,12 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            if let Some(src) = cached_null_view() {
-                self.copy_cached_null(index, src);
-            } else {
-                null_view(self.at(index));
-                self.put(index);
-            }
+            self.write_cached_null_view(index);
             self.write_stride(index, 0);
         }
-        self.clear_twin(index);
+        if self.has_raw_twins() {
+            self.clear_twin(index);
+        }
         match retired {
             Some(buf) => self.keep_batched(index, None, buf),
             None => self.keep(index, None),
@@ -99,15 +153,47 @@ impl HostHeap {
     /// resources into `retired` for a single `retire_resources` call per chunk.
     pub(super) fn keep_batched(&self, index: u32, resource: Option<ID3D12Resource>, retired: &mut Vec<ID3D12Resource>) {
         if let Some(old) = self.swap_kept(index, resource) {
-            use windows::core::Interface;
-            let raw = old.as_raw();
-            if !retired.iter().any(|r| r.as_raw() == raw) {
-                retired.push(old);
+            push_retired(retired, old);
+        }
+    }
+
+    /// Like [`HostHeap::keep_batched`], borrowing `resource` so repeated writes
+    /// of the same resource skip COM `AddRef`/`Release`.
+    pub(super) fn keep_ref_batched(
+        &self,
+        index: u32,
+        resource: Option<&ID3D12Resource>,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        if resource.is_none() && !self.kept_present.contains(index) {
+            return;
+        }
+        let Some(slot_mutex) = self.kept.get(index as usize) else {
+            return;
+        };
+        use windows::core::Interface;
+        let target_raw = resource.map(Interface::as_raw);
+        let old = {
+            let mut slot = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == target_raw {
+                return;
             }
+            if resource.is_some() {
+                self.kept_present.put_locked(index);
+            } else {
+                self.kept_present.remove(index);
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        if let Some(old) = old {
+            push_retired(retired, old);
         }
     }
 
     pub(super) fn swap_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        if resource.is_none() && !self.kept_present.contains(index) {
+            return None;
+        }
         let slot = self.kept.get(index as usize)?;
         use windows::core::Interface;
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,11 +201,19 @@ impl HostHeap {
         if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
             return None;
         }
+        if resource.is_some() {
+            self.kept_present.put_locked(index);
+        } else {
+            self.kept_present.remove(index);
+        }
         std::mem::replace(&mut *slot, resource)
     }
 
     /// What slot `index` views.
     pub(super) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+        if !self.kept_present.contains(index) {
+            return None;
+        }
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -207,29 +301,36 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        let Some(host) = host() else { return };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
+        if let Some(src) = cached_null_raw_uav() {
+            self.copy_cached_null(index, src);
+        } else if let Some(host) = host() {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 1,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
                 },
-            },
-        };
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                None::<&ID3D12Resource>,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.at(index),
-            )
-        };
-        self.put(index);
-        self.clear_twin(index);
+            };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    self.at(index),
+                )
+            };
+            self.put(index);
+        } else {
+            return;
+        }
+        if self.has_raw_twins() {
+            self.clear_twin(index);
+        }
         self.write_stride(index, 0);
         self.keep(index, None);
     }
@@ -275,7 +376,7 @@ impl HostHeap {
     ) {
         let Some(host) = host() else { return };
         let stage0 = staged(false, 0);
-        let stage1 = staged(false, 1);
+        let stage1 = self.has_raw_twins().then(|| staged(false, 1)).flatten();
         self.constant_at_prepared(host, stage0, stage1, index, buffer, buffer_gpu, gpu, size, retired);
     }
 
@@ -296,7 +397,6 @@ impl HostHeap {
         size: u32,
         retired: &mut Vec<ID3D12Resource>,
     ) {
-        use windows::core::Interface;
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -315,62 +415,47 @@ impl HostHeap {
             }
         };
         // A program that reads it as raw bytes reads its twin.
-        if desc.SizeInBytes > 0 && (index as usize) < self.twins.len() {
-            let first = (gpu - buffer_gpu) / 4;
-            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
-                        StructureByteStride: 0,
-                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        if self.has_raw_twins() {
+            if desc.SizeInBytes > 0 && (index as usize) < self.twins.len() {
+                let first = (gpu - buffer_gpu) / 4;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: desc.SizeInBytes / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
                     },
-                },
-            };
-            let twin_dst = self.cpu(self.raw + index);
-            // SAFETY: as above, and a slot of our heaps.
-            unsafe {
-                match stage1 {
-                    Some(s1) => {
-                        host.device.CreateShaderResourceView(buffer, Some(&raw), s1);
-                        host.device.CopyDescriptorsSimple(1, twin_dst, s1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                };
+                let twin_dst = self.cpu(self.raw + index);
+                // SAFETY: as above, and a slot of our heaps.
+                unsafe {
+                    match stage1 {
+                        Some(s1) => {
+                            host.device.CreateShaderResourceView(buffer, Some(&raw), s1);
+                            host.device.CopyDescriptorsSimple(1, twin_dst, s1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        }
+                        None => host.device.CreateShaderResourceView(buffer, Some(&raw), twin_dst),
                     }
-                    None => host.device.CreateShaderResourceView(buffer, Some(&raw), twin_dst),
-                }
-            };
-            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.clear_twin(index);
+                };
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin(index);
+            }
         }
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
-        // it any more. Check COM pointer equality before cloning `buffer` so
-        // repeated writes to the same slot skip atomic `AddRef`/`Release`.
-        if let Some(slot_mutex) = self.kept.get(index as usize) {
-            let target_raw = holds.then(|| buffer.as_raw());
-            let old = {
-                let mut slot = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if slot.as_ref().map(Interface::as_raw) == target_raw {
-                    None
-                } else {
-                    std::mem::replace(&mut *slot, holds.then(|| buffer.clone()))
-                }
-            };
-            if let Some(old) = old {
-                let raw = old.as_raw();
-                if !retired.iter().any(|r| r.as_raw() == raw) {
-                    retired.push(old);
-                }
-            }
-        }
+        // it any more.
+        self.keep_ref_batched(index, holds.then_some(buffer), retired);
     }
 
     /// Batched CBV writer for `descriptor::constant_slots`: when raw buffer twins
-    /// are inactive (`self.twins.is_empty()`) and a thread-local 64-slot CPU
-    /// staging slice is available, stages up to 64 CBVs and copies them into the
+    /// are inactive (`self.twins.is_empty()`) and a thread-local CPU staging
+    /// slice is available, stages up to 256 CBVs and copies them into the
     /// shader-visible heap in a single coalesced `CopyDescriptors` /
     /// `CopyDescriptorsSimple` call.
     #[allow(clippy::too_many_arguments)]
@@ -380,30 +465,30 @@ impl HostHeap {
         stage_batch: Option<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, usize)>,
         stage0: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
         stage1: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-        slots: &[(u32, u64, u32)],
+        slots: &[(usize, u32, u64, u32)],
         buffer: &ID3D12Resource,
         buffer_gpu: u64,
         retired: &mut Vec<ID3D12Resource>,
     ) {
         if !self.twins.is_empty() || stage_batch.is_none() {
-            for &(index, gpu, size) in slots {
+            for &(_, index, gpu, size) in slots {
                 self.constant_at_prepared(host, stage0, stage1, index, buffer, buffer_gpu, gpu, size, retired);
             }
             return;
         }
-        use windows::core::Interface;
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
-        let target_raw = holds.then(|| buffer.as_raw());
+        let kept_target = holds.then_some(buffer);
         let (stage_base, stage_step, batch_cap) = stage_batch.unwrap();
-        let chunk_max = batch_cap.min(64);
-        let mut dst_starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
-        let mut dst_sizes = [0u32; 64];
+        const MAX_BATCH: usize = 256;
+        let chunk_max = batch_cap.min(MAX_BATCH);
+        let mut dst_starts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); MAX_BATCH];
+        let mut dst_sizes = [0u32; MAX_BATCH];
 
         for chunk in slots.chunks(chunk_max) {
             let mut ranges = 0usize;
             let mut prev_end = u32::MAX;
-            for (k, &(index, gpu, size)) in chunk.iter().enumerate() {
+            for (k, &(_, index, gpu, size)) in chunk.iter().enumerate() {
                 let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                     BufferLocation: gpu,
                     SizeInBytes: constant_bytes(size),
@@ -447,24 +532,9 @@ impl HostHeap {
                     );
                 }
             }
-            for &(index, _, _) in chunk {
+            for &(_, index, _, _) in chunk {
                 self.write_stride(index, 0);
-                if let Some(slot_mutex) = self.kept.get(index as usize) {
-                    let old = {
-                        let mut slot = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot.as_ref().map(Interface::as_raw) == target_raw {
-                            None
-                        } else {
-                            std::mem::replace(&mut *slot, holds.then(|| buffer.clone()))
-                        }
-                    };
-                    if let Some(old) = old {
-                        let raw = old.as_raw();
-                        if !retired.iter().any(|r| r.as_raw() == raw) {
-                            retired.push(old);
-                        }
-                    }
-                }
+                self.keep_ref_batched(index, kept_target, retired);
             }
         }
     }
@@ -613,6 +683,36 @@ impl HostHeap {
         out
     }
 
+    /// Fast lock-free read of the last mirrored record key in slot `index` (0 if none).
+    #[inline]
+    pub(crate) fn quick_key(&self, index: u32) -> u64 {
+        if !quick_mirror() {
+            return 0;
+        }
+        self.quick
+            .get(index as usize)
+            .map_or(0, |k| k.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Mirrors a newly recorded view whose `[tag, i, generation]` words and
+    /// [`View`] are already in hand, avoiding a title-memory re-read and a
+    /// redundant `view_at` lookup/clone.
+    pub(crate) fn mirror_known(&self, index: u32, handle: u64, record: [u32; 3], view: &View) {
+        let _ = self.mirror_record_core(index, handle, record, false, Some(view), false, None);
+    }
+
+    /// Mirrors slot `index` from title memory at `handle` (`for_draw = false`),
+    /// discarding the view return value so already-mirrored slots avoid cloning
+    /// `View`, and batching replaced resources into `retired`.
+    pub(crate) fn mirror_discard(&self, index: u32, handle: u64, retired: &mut Vec<ID3D12Resource>) {
+        if index >= self.count {
+            return;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let _ = self.mirror_record_core(index, handle, record, false, None, false, Some(retired));
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
@@ -640,11 +740,12 @@ impl HostHeap {
     /// Same as [`HostHeap::mirror`], using an already-read `[tag, i, generation]`
     /// descriptor header (avoids re-reading title memory during `sync_heaps`).
     pub(crate) fn mirror_record(&self, index: u32, handle: u64, record: [u32; 3], for_draw: bool) -> Option<View> {
-        self.mirror_record_inner(index, handle, record, for_draw, None)
+        self.mirror_record_core(index, handle, record, for_draw, None, true, None)
     }
 
     /// Batched variant of [`HostHeap::mirror_record`] accumulating replaced
-    /// resources into `retired` to avoid locking `RETIRED` per slot.
+    /// resources into `retired` to avoid locking `RETIRED` per slot and
+    /// skipping the unused `View` clone on hit.
     pub(crate) fn mirror_record_batched(
         &self,
         index: u32,
@@ -652,16 +753,19 @@ impl HostHeap {
         record: [u32; 3],
         for_draw: bool,
         retired: &mut Vec<ID3D12Resource>,
-    ) -> Option<View> {
-        self.mirror_record_inner(index, handle, record, for_draw, Some(retired))
+    ) {
+        let _ = self.mirror_record_core(index, handle, record, for_draw, None, false, Some(retired));
     }
 
-    fn mirror_record_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_record_core(
         &self,
         index: u32,
         handle: u64,
         [tag, i, generation]: [u32; 3],
         for_draw: bool,
+        known_view: Option<&View>,
+        need_view: bool,
         retired: Option<&mut Vec<ID3D12Resource>>,
     ) -> Option<View> {
         if index >= self.count {
@@ -676,14 +780,28 @@ impl HostHeap {
         if tag == VIEW_TAG
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
-            && let Some(view) = view_at(i, generation)
         {
-            return Some(view);
+            if !need_view {
+                if known_view.is_some() || view_alive(i, generation) {
+                    return None;
+                }
+            } else if let Some(view) = known_view {
+                return Some(view.clone());
+            } else if let Some(view) = view_at(i, generation) {
+                return Some(view);
+            }
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let Some(view) = view else {
+        if !need_view && tag == VIEW_TAG && shown == key && (known_view.is_some() || view_alive(i, generation)) {
+            return None;
+        }
+        let owned_view = if known_view.is_some() {
+            None
+        } else {
+            (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
+        };
+        let Some(view) = known_view.or(owned_view.as_ref()) else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if shown != 0 {
@@ -703,7 +821,7 @@ impl HostHeap {
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer(index, Some(&view), for_draw);
+            let stale = self.note_buffer(index, Some(view), for_draw);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -722,14 +840,15 @@ impl HostHeap {
             // time it got sharper.
             if later
                 && keep_views()
+                && shown != 0
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
             {
-                let kin = kin(&old, &view);
+                let kin = kin(&old, view);
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    return if need_view { owned_view.or_else(|| known_view.cloned()) } else { None };
                 }
                 // And of another texture that can stand for it
                 // ([`keep_shown`]): black, then grey for a frame or two is
@@ -740,7 +859,7 @@ impl HostHeap {
                     if kept {
                         drop(held);
                         self.unmake_stale(index, stale);
-                        return Some(view);
+                        return if need_view { owned_view.or_else(|| known_view.cloned()) } else { None };
                     }
                 }
             }
@@ -749,25 +868,26 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned(view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
-            if kept.is_some() || !self.sampler {
+            if kept.is_none() {
+                self.write_null_for(index, view);
+            } else {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
+            if self.has_raw_twins() {
+                self.twin_made(index, kept.is_some() && twinned(view));
+            }
             match retired {
                 Some(buf) => self.keep_batched(index, kept.flatten(), buf),
                 None => self.keep(index, kept.flatten()),
             }
-            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
+            self.note_tlas_slot(index, if later { None } else { tlas_view_va(view) });
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
-        Some(view)
+        if need_view { owned_view.or_else(|| known_view.cloned()) } else { None }
     }
 
     /// Tracks or removes a slot holding a `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`
@@ -776,7 +896,7 @@ impl HostHeap {
         if let Some(va) = console_va {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
             slots.insert(index, va);
-            self.in_tlas.put(index);
+            self.in_tlas.put_locked(index);
             self.has_tlas_slots.store(true, std::sync::atomic::Ordering::Release);
         } else if self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) && self.in_tlas.contains(index) {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());

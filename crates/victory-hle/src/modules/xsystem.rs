@@ -172,12 +172,19 @@ mod device_type {
         if text.is_null() {
             return false;
         }
-        // SAFETY: the title passes a NUL-terminated string.
-        let text = unsafe {
-            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-            String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
-        };
-        text.eq_ignore_ascii_case(expected)
+        debug_assert!(expected.is_ascii());
+        // SAFETY: the title passes a NUL-terminated UTF-16 string.
+        unsafe {
+            let mut i = 0;
+            for &b in expected.as_bytes() {
+                let u = *text.add(i);
+                if u == 0 || u > 0x7f || !(u as u8).eq_ignore_ascii_case(&b) {
+                    return false;
+                }
+                i += 1;
+            }
+            *text.add(i) == 0
+        }
     }
 
     /// Opens our key for its path; the key has no subkeys. `None`: not

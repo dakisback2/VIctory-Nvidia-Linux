@@ -816,25 +816,28 @@ impl Shown {
         }
     }
 
-    /// Where the title sees the page at `slice`: addresses and bytes.
-    fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
-        let section = Arc::as_ptr(&slice.section) as usize;
-        let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
-        for &(base, len, of, index) in &self.long {
-            if of == section && (index..index + len / PAGE).contains(&slice.index) {
-                out.push((base + (slice.index - index) * PAGE, PAGE));
+    /// Appends `(at + lo, hi - lo)` for every address showing `(section, index)`.
+    fn push_at(&self, section: usize, index: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+        let bytes = hi - lo;
+        if let Some(addrs) = self.pages.get(&(section, index)) {
+            for &at in addrs {
+                out.push((at + lo, bytes));
             }
         }
+        for &(base, len, of, first_index) in &self.long {
+            if of == section && (first_index..first_index + len / PAGE).contains(&index) {
+                out.push((base + (index - first_index) * PAGE + lo, bytes));
+            }
+        }
+    }
+
+    /// Where the title sees the page at `slice`: addresses and bytes.
+    #[cfg(feature = "diagnostics")]
+    fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        self.push_at(Arc::as_ptr(&slice.section) as usize, slice.index, 0, PAGE, &mut out);
         out
     }
-}
-
-/// See [`pages_written`].
-pub(crate) fn stream_notice() -> bool {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_STREAM_NOTICE").is_none_or(|v| v != "0"));
-    *ON
 }
 
 /// The views, changed by the title's mapping calls; held for as long as
@@ -1183,21 +1186,35 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
         return Vec::new();
     };
-    let slices: Vec<Option<Slice>> = {
+    // Keep unique `Arc<Section>`s alive across the `SHOWN` lookup without
+    // per-page atomic refcount churn (a 4 MiB texture typically touches 1 section).
+    let mut kept: Vec<Arc<Section>> = Vec::new();
+    let mut refs: Vec<Option<(usize, usize)>> = Vec::with_capacity(touched.len());
+    {
         let table = page_table();
-        touched.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
+        for page in touched {
+            let entry = table.pages.get(page).map(|slice| {
+                let section = Arc::as_ptr(&slice.section) as usize;
+                if !kept.iter().any(|s| Arc::as_ptr(s) as usize == section) {
+                    kept.push(slice.section.clone());
+                }
+                (section, slice.index)
+            });
+            refs.push(entry);
+        }
+    }
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(refs.len());
     {
         let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-        for (i, slice) in slices.iter().enumerate() {
-            let Some(slice) = slice else { continue };
+        for (i, entry) in refs.iter().enumerate() {
+            let Some((section, index)) = *entry else { continue };
             // The bytes of this page that the write covers.
             let lo = if i == 0 { offset % PAGE } else { 0 };
             let hi = (end - (first + i) * PAGE).min(PAGE);
-            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            shown.push_at(section, index, lo, hi, &mut pieces);
         }
     }
+    drop(kept);
     pieces.sort_unstable();
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (at, bytes) in pieces {
@@ -1214,18 +1231,15 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// sees them, so that what it copied there before they arrived (a texture
 /// uploaded when its view was written holds whatever the pages held then)
 /// is copied again. Call when the bytes are there.
-/// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
-/// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
+/// Routes through `victory_gpu::title_memory_written` (which notes exact 4 KiB
+/// written parts in `watch::JOURNAL` without opening `PAGE_READONLY` guards,
+/// respecting `VICTORY_STREAM_NOTICE` and `VICTORY_PAGE_WRITES`).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
-        if stream_notice() {
-            victory_gpu::kernel_will_write(at, bytes);
-        } else {
-            victory_gpu::title_memory_written(at, bytes, true);
-        }
+        victory_gpu::title_memory_written(at, bytes, true);
     }
 }
 
@@ -2319,12 +2333,28 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
+    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SEEN_64M: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+    let log_now = asked.is_multiple_of(1024);
+    // Modest baseline for the title's PE image, CRT, and thread stacks; clamped
+    // to actual process commit so isolated unit tests report accurate small values.
+    // Once process commit reaches 64 MiB, skip redundant wineserver RPCs except on
+    // periodic diagnostic logs.
+    let (baseline, proc_usage) = if !log_now && SEEN_64M.load(Ordering::Relaxed) {
+        (64 * MIB, 64 * MIB)
+    } else {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        if counters.PagefileUsage >= 64 * MIB {
+            SEEN_64M.store(true, Ordering::Relaxed);
+        }
+        (counters.PagefileUsage.clamp(1, 64 * MIB), counters.PagefileUsage)
     };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
     let phys_pages = ALLOC_PHYS_PAGES.load(Ordering::Relaxed);
@@ -2332,9 +2362,6 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let virt_bytes = VIRTUAL_COMMIT_BYTES.load(Ordering::Relaxed);
     let virt_gpu_bytes = VIRTUAL_GPU_BYTES.load(Ordering::Relaxed);
     let heap_bytes = XMEM_HEAP_BYTES.load(Ordering::Relaxed);
-    // Modest baseline for the title's PE image, CRT, and thread stacks; clamped
-    // to actual process commit so isolated unit tests report accurate small values.
-    let baseline = counters.PagefileUsage.clamp(1, 64 * MIB);
     let title_used = baseline
         .saturating_add(phys_bytes)
         .saturating_add(virt_bytes)
@@ -2351,9 +2378,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
         gpu_optimal_used,
         ..Default::default()
     };
-    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    if log_now {
         tracing::info!(
             asked = asked + 1,
             which = _which,
@@ -2363,7 +2388,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             phys_mb = phys_bytes >> 20,
             virt_mb = virt_bytes >> 20,
             heap_mb = heap_bytes >> 20,
-            proc_mb = counters.PagefileUsage >> 20,
+            proc_mb = proc_usage >> 20,
             "the title asks how much memory it uses"
         );
     }

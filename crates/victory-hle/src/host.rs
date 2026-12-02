@@ -14,46 +14,58 @@ pub struct HostPolicy {
     pub allow: Vec<String>,
 }
 
+const DEFAULT_ALLOW: &[&str] = &[
+    "api-ms-win-core-*",
+    "api-ms-win-eventing-*",
+    "api-ms-win-security-*",
+    "api-ms-win-crt-*",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "ntdll.dll",
+    "ucrtbase.dll",
+    "vcruntime140*",
+    "msvcp140*",
+    // Off-machine traffic is refused in `modules::net`.
+    "ws2_32.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "ncrypt.dll",
+    "winhttp.dll",
+    "sspicli.dll",
+    "cabinet.dll",
+    "avrt.dll",
+    // Window, message and shell APIs: the host's desktop window
+    // stands in for the console's single core window.
+    "ext-ms-win-rtcore-ntuser-*",
+    "api-ms-win-shcore-*",
+    "msvcp_win.dll",
+    "ole32.dll",
+    "advapi32.dll",
+    "iphlpapi.dll",
+    // The title's crash handler writes minidumps with it (loaded by name).
+    "dbghelp.dll",
+    // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create
+    // on both); Media Foundation reads local media files.
+    "xaudio2_9.dll",
+    "mfplat.dll",
+    "mfreadwrite.dll",
+];
+
+fn matches_pattern(dll: &str, pattern: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => {
+            dll.len() >= prefix.len()
+                && dll.is_char_boundary(prefix.len())
+                && dll[..prefix.len()].eq_ignore_ascii_case(prefix)
+        }
+        None => dll.eq_ignore_ascii_case(pattern),
+    }
+}
+
 impl Default for HostPolicy {
     fn default() -> Self {
-        let allow = [
-            "api-ms-win-core-*",
-            "api-ms-win-eventing-*",
-            "api-ms-win-security-*",
-            "api-ms-win-crt-*",
-            "kernel32.dll",
-            "kernelbase.dll",
-            "ntdll.dll",
-            "ucrtbase.dll",
-            "vcruntime140*",
-            "msvcp140*",
-            // Off-machine traffic is refused in `modules::net`.
-            "ws2_32.dll",
-            "bcrypt.dll",
-            "crypt32.dll",
-            "ncrypt.dll",
-            "winhttp.dll",
-            "sspicli.dll",
-            "cabinet.dll",
-            "avrt.dll",
-            // Window, message and shell APIs: the host's desktop window
-            // stands in for the console's single core window.
-            "ext-ms-win-rtcore-ntuser-*",
-            "api-ms-win-shcore-*",
-            "msvcp_win.dll",
-            "ole32.dll",
-            "advapi32.dll",
-            "iphlpapi.dll",
-            // The title's crash handler writes minidumps with it (loaded by name).
-            "dbghelp.dll",
-            // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create
-            // on both); Media Foundation reads local media files.
-            "xaudio2_9.dll",
-            "mfplat.dll",
-            "mfreadwrite.dll",
-        ];
         HostPolicy {
-            allow: allow.iter().map(|s| s.to_string()).collect(),
+            allow: DEFAULT_ALLOW.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
 }
@@ -64,14 +76,15 @@ impl HostPolicy {
         HostPolicy { allow: Vec::new() }
     }
 
+    /// Zero-allocation check against the default allowlist.
+    pub(crate) fn default_allows(dll: &str) -> bool {
+        DEFAULT_ALLOW.iter().any(|pattern| matches_pattern(dll, pattern))
+    }
+
     pub fn allows(&self, dll: &str) -> bool {
-        let dll = dll.to_ascii_lowercase();
         self.allow
             .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
-            })
+            .any(|pattern| matches_pattern(dll, pattern))
     }
 
     pub(crate) fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Option<usize> {
@@ -95,9 +108,10 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
 
 #[cfg(windows)]
 mod imp {
+    use std::borrow::Cow;
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{LazyLock, RwLock};
 
     use victory_pe::ImportSymbol;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -105,7 +119,7 @@ mod imp {
     };
 
     /// Module handles by lower-case DLL name (stored as usize: Send + Sync).
-    static MODULES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+    static MODULES: LazyLock<RwLock<HashMap<String, usize>>> = LazyLock::new(Default::default);
 
     pub(super) fn resolve(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
         let module = module(dll)?;
@@ -122,13 +136,20 @@ mod imp {
     }
 
     fn module(dll: &str) -> Option<usize> {
-        let key = dll.to_ascii_lowercase();
-        let cache = || MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        let cached = cache().get(&key).copied();
-        if cached.is_some() {
-            return cached;
+        let key: Cow<'_, str> = if dll.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(dll.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(dll)
+        };
+        if let Some(cached) = MODULES
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key.as_ref())
+            .copied()
+        {
+            return Some(cached);
         }
-        let name = CString::new(key.as_str()).ok()?;
+        let name = CString::new(key.as_ref()).ok()?;
         // Not under the cache's lock: loading takes the OS loader lock, and
         // title code that runs under that one (a DLL's thread attach, a TLS
         // callback) may look a function up here.
@@ -142,7 +163,13 @@ mod imp {
             )
         } as usize;
         // A thread that loaded it meanwhile got the same module, which stays loaded.
-        (handle != 0).then(|| *cache().entry(key).or_insert(handle))
+        (handle != 0).then(|| {
+            *MODULES
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key.into_owned())
+                .or_insert(handle)
+        })
     }
 
     #[cfg(test)]

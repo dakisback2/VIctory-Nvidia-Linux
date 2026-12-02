@@ -650,6 +650,70 @@ fn v_med3_f32_matches_rdna2_with_nan() {
     });
 }
 
+#[test]
+fn v_med3_f32_const_bounds_match_rdna2_with_nan() {
+    let nan = f32::NAN.to_bits();
+    let f = f32::to_bits;
+    // 1. `v_med3_f32 v0, v1, 0.0, 1.0` -> `Saturate(x)` fast path (RDNA2 inline 128=0, 242=1.0).
+    let sat_shader = build_valu_cs(&vop3(0x157, 0, vgpr(1), 128, 242));
+    let sat_cases: &[(u32, f32)] = &[
+        (f(-5.0), 0.0),
+        (0x8000_0000, 0.0),
+        (f(0.0), 0.0),
+        (f(0.25), 0.25),
+        (f(1.0), 1.0),
+        (f(5.0), 1.0),
+        (f(f32::NEG_INFINITY), 0.0),
+        (f(f32::INFINITY), 1.0),
+        (nan, 0.0),
+    ];
+    let sat_inputs: Vec<[u32; 4]> = sat_cases.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
+    run_cases(&sat_shader, &sat_inputs, |backend, i, inp, got| {
+        let got_f = f32::from_bits(got);
+        let want = sat_cases[i].1;
+        assert_eq!(
+            got_f, want,
+            "{backend}: v_med3_f32({:?}, 0.0, 1.0) = {got_f} ({got:#010x}), want {want}",
+            f32::from_bits(inp[0]),
+        );
+    });
+
+    // 2. `v_med3_f32 v0, v1, 4.0, -2.0` (reversed order) -> `FMin(FMax(x, -2.0), 4.0)` (246=4.0, 245=-2.0).
+    let clamp_shader = build_valu_cs(&vop3(0x157, 0, vgpr(1), 246, 245));
+    let clamp_cases: &[(u32, f32)] = &[
+        (f(-10.0), -2.0),
+        (f(-2.0), -2.0),
+        (f(1.5), 1.5),
+        (f(4.0), 4.0),
+        (f(10.0), 4.0),
+        (f(f32::NEG_INFINITY), -2.0),
+        (f(f32::INFINITY), 4.0),
+        (nan, -2.0),
+    ];
+    let clamp_inputs: Vec<[u32; 4]> = clamp_cases.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
+    run_cases(&clamp_shader, &clamp_inputs, |backend, i, inp, got| {
+        let got_f = f32::from_bits(got);
+        let want = clamp_cases[i].1;
+        assert_eq!(
+            got_f, want,
+            "{backend}: v_med3_f32({:?}, 4.0, -2.0) = {got_f} ({got:#010x}), want {want}",
+            f32::from_bits(inp[0]),
+        );
+    });
+
+    // 3. `v_med3_f32 v0, v1, 2.0, 2.0` -> constant `2.0` (even for NaN/Inf; 244=2.0).
+    let eq_shader = build_valu_cs(&vop3(0x157, 0, vgpr(1), 244, 244));
+    let eq_inputs = [[f(-1.0), 0, 0, 0], [f(5.0), 0, 0, 0], [nan, 0, 0, 0]];
+    run_cases(&eq_shader, &eq_inputs, |backend, _, inp, got| {
+        assert_eq!(
+            got,
+            f(2.0),
+            "{backend}: v_med3_f32({:?}, 2.0, 2.0) = {got:#010x}, want 2.0",
+            f32::from_bits(inp[0]),
+        );
+    });
+}
+
 /// `v_div_fixup_f32 q, den, num` gives the special cases in the ISA's order.
 /// A NaN quotient is what `v_div_scale_f32` leaves for 0/x and x/Inf, so it
 /// ranks below signed zero there and is a signed Inf (an overflow) only when

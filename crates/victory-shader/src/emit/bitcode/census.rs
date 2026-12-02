@@ -67,11 +67,21 @@ pub fn enabled() -> bool {
 /// this thread wrote it since the last call (which forgets the others).
 pub fn take(dxil: &[u8]) -> Option<Census> {
     let written = WRITTEN.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
+    // Search every `BC\xC0\xDE` magic occurrence: offset 2 (`"BC"` from `"DXBC"`
+    // plus the first two bytes of the MD5 digest) can spuriously match `0xC0 0xDE`.
+    let starts: Vec<usize> = dxil
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"BC\xC0\xDE").then_some(i))
+        .collect();
     written
         .into_iter()
         .rev()
-        .find(|(len, hash, _)| dxil.get(at..at + len).is_some_and(|b| fnv(b) == *hash))
+        .find(|(len, hash, _)| {
+            starts
+                .iter()
+                .any(|&at| dxil.get(at..at + len).is_some_and(|b| fnv(b) == *hash))
+        })
         .map(|w| w.2)
 }
 

@@ -424,6 +424,7 @@ pub(super) fn twin_texture(
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
+    super::host::track_committed_texture(&texture);
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -485,6 +486,7 @@ pub(super) fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
+            super::host::track_committed_texture(&texture);
             std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
         })
     } else {

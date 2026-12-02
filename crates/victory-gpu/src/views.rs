@@ -7,14 +7,70 @@
 //! `crate::host` query committed view coverage without expensive `VirtualQuery`
 //! walks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 use windows_sys::Win32::System::Memory as mem;
 
+use crate::watch::{Bits, PageHash};
+
 /// The console's 64 KiB physical page unit.
 const K64: usize = 64 << 10;
+
+/// Addresses currently showing a given physical 64 KiB page `(section, offset)`.
+/// Inline for the ~99% single-view case (zero heap allocation).
+enum ShownAt {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl ShownAt {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            ShownAt::One(_) => 1,
+            ShownAt::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            ShownAt::One(addr) => std::slice::from_ref(addr),
+            ShownAt::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn push(&mut self, addr: usize) {
+        match self {
+            ShownAt::One(first) => {
+                let prev = *first;
+                *self = ShownAt::Many(vec![prev, addr]);
+            }
+            ShownAt::Many(v) => v.push(addr),
+        }
+    }
+
+    /// Removes all occurrences of `addr`, returning `true` when empty.
+    fn remove(&mut self, addr: usize) -> bool {
+        match self {
+            ShownAt::One(only) => *only == addr,
+            ShownAt::Many(v) => {
+                v.retain(|&shown| shown != addr);
+                if v.is_empty() {
+                    return true;
+                }
+                if v.len() == 1 {
+                    let only = v[0];
+                    *self = ShownAt::One(only);
+                }
+                false
+            }
+        }
+    }
+}
 
 /// Owned whole-section mapping returned by [`beside`] behind an [`Arc`] guard
 /// so concurrent writers (even with `VICTORY_LAND_ANYTIME=1` when `MAPPING` is
@@ -58,7 +114,7 @@ struct Views {
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
     /// (`crate::watch` guards them all).
-    pages: BTreeMap<(usize, u64), Vec<usize>>,
+    pages: HashMap<(usize, u64), ShownAt, BuildHasherDefault<PageHash>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
     /// Sections by handle: bytes.
@@ -72,11 +128,23 @@ struct Views {
 /// runtime maps or unmaps.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
-    pages: BTreeMap::new(),
+    pages: HashMap::with_hasher(BuildHasherDefault::new()),
     pages_twice: 0,
     sections: Vec::new(),
     whole: Vec::new(),
 });
+
+/// Lock-free per-64 KiB-block bitmap of VA blocks currently covered by any
+/// physical-page view in `Views::views`. Lets `beside`, `shown_bytes`,
+/// `shown_runs`, `pages_of`, and `watch::guards` reject non-view addresses
+/// without acquiring `VIEWS.read()` or calling `VirtualQuery`.
+static MAPPED_VIEWS: Bits = Bits::new();
+
+/// Lock-free per-64 KiB-block bitmap of VA blocks whose underlying physical
+/// page is currently mapped in `2..=MANY_VIEWS` views. Lets `shown_elsewhere`
+/// and `shown_elsewhere_spans` skip `VIEWS.read()` on unaliased blocks even
+/// when other physical pages elsewhere in the process are aliased.
+static ALIASED_BLOCKS: Bits = Bits::new();
 
 /// Lock-free mirror of `Views::pages_twice` so `shown_elsewhere` avoids taking
 /// `VIEWS.read()` whenever no physical page is mapped in multiple views.
@@ -142,18 +210,40 @@ pub fn title_memory_section_gone(section: usize) {
 }
 
 fn insert_view(v: &mut Views, at: usize, len: usize, section: usize, offset: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
     v.views.insert(at, (len, section, offset));
     let mut aliased = false;
+    let max_alias = crate::watch::MANY_VIEWS;
     for k in 0..len.div_ceil(K64) {
-        let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-        shown.push(at + k * K64);
-        if shown.len() >= 2 {
-            aliased = true;
-            if shown.len() == 2 {
-                v.pages_twice += 1;
+        let page_addr = at + k * K64;
+        let key = (section, offset + (k * K64) as u64);
+        match v.pages.get_mut(&key) {
+            None => {
+                v.pages.insert(key, ShownAt::One(page_addr));
+            }
+            Some(shown) => {
+                let before = shown.len();
+                shown.push(page_addr);
+                let after = shown.len();
+                aliased = true;
+                if before == 1 && after == 2 {
+                    v.pages_twice += 1;
+                    for &addr in shown.as_slice() {
+                        ALIASED_BLOCKS.set(addr / K64);
+                    }
+                } else if after <= max_alias {
+                    ALIASED_BLOCKS.set(page_addr / K64);
+                } else if before == max_alias && after == max_alias + 1 {
+                    for &addr in shown.as_slice() {
+                        ALIASED_BLOCKS.clear(addr / K64);
+                    }
+                }
             }
         }
     }
+    MAPPED_VIEWS.set_range(at / K64, at.saturating_add(len).div_ceil(K64));
     aliased
 }
 
@@ -173,19 +263,30 @@ fn remove_views_in(v: &mut Views, at: usize, len: usize) {
     if tail_start < end {
         gone.extend(v.views.range(tail_start..end).map(|(base, _)| *base));
     }
+    let max_alias = crate::watch::MANY_VIEWS;
     for base in gone {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
+        MAPPED_VIEWS.clear_range(base / K64, base.saturating_add(bytes).div_ceil(K64));
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
+            let page = base + k * K64;
+            ALIASED_BLOCKS.clear(page / K64);
             if let Some(pages) = v.pages.get_mut(&key) {
-                let page = base + k * K64;
                 let before = pages.len();
-                pages.retain(|&shown| shown != page);
-                let after = pages.len();
-                if after == 0 {
+                let empty = pages.remove(page);
+                let after = if empty { 0 } else { pages.len() };
+                if empty {
                     v.pages.remove(&key);
+                } else if before >= 2 && after == 1 {
+                    for &addr in pages.as_slice() {
+                        ALIASED_BLOCKS.clear(addr / K64);
+                    }
+                } else if before > max_alias && (2..=max_alias).contains(&after) {
+                    for &addr in pages.as_slice() {
+                        ALIASED_BLOCKS.set(addr / K64);
+                    }
                 }
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
@@ -267,11 +368,76 @@ pub(crate) fn views_gone_batch(ranges: &[(usize, usize)]) {
     VIEWS_COUNT.store(v.views.len() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Lock-free check whether any 64 KiB block overlapping `[at, at + len)` is
+/// currently covered by a registered physical-page view.
+#[inline]
+pub(crate) fn is_mapped_view(at: usize, len: usize) -> bool {
+    len > 0 && MAPPED_VIEWS.any(at / K64, at.saturating_add(len).div_ceil(K64))
+}
+
+/// Lock-free `(any_mapped, all_mapped)` summary for 64 KiB block range `[first, last)`.
+#[inline]
+pub(crate) fn mapped_blocks_state(first: usize, last: usize) -> (bool, bool) {
+    if first >= last {
+        return (false, false);
+    }
+    if MAPPED_VIEWS.all(first, last) {
+        (true, true)
+    } else {
+        (MAPPED_VIEWS.any(first, last), false)
+    }
+}
+
+/// Lock-free extraction of contiguous mapped 64 KiB block runs `[a, b)` inside
+/// `[first, last)` from [`MAPPED_VIEWS`], skipping unallocated 4 GiB pieces in
+/// O(1) and scanning 64 blocks per word.
+pub(crate) fn mapped_runs_in_blocks(first: usize, last: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let last = last.min(Bits::MAX_BLOCKS);
+    if first >= last {
+        return runs;
+    }
+    let mut block = first;
+    while block < last {
+        if !MAPPED_VIEWS.piece_present(block) {
+            block = ((block / Bits::PIECE_BLOCKS) + 1)
+                .saturating_mul(Bits::PIECE_BLOCKS)
+                .min(last);
+            continue;
+        }
+        let word = block / 64;
+        let until = ((word + 1) * 64).min(last);
+        let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+        let mut bits = MAPPED_VIEWS.word_load(word) & mask;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            let shifted = bits >> tz;
+            let len = (!shifted).trailing_zeros() as usize;
+            let run_start = word * 64 + tz;
+            let run_end = run_start + len;
+            if tz + len >= 64 {
+                bits = 0;
+            } else {
+                bits &= u64::MAX << (tz + len);
+            }
+            match runs.last_mut() {
+                Some((_, prev_end)) if *prev_end == run_start => *prev_end = run_end,
+                _ => runs.push((run_start, run_end)),
+            }
+        }
+        block = until;
+    }
+    runs
+}
+
 /// The 64 KiB pages of `[start, end)` that the title shows at other
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).
 pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
-    if start >= end || PAGES_TWICE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if start >= end
+        || PAGES_TWICE.load(std::sync::atomic::Ordering::Acquire) == 0
+        || !ALIASED_BLOCKS.any(start / K64, end.div_ceil(K64))
+    {
         return Vec::new();
     }
     shown_elsewhere_spans(&[(start, end)])
@@ -283,6 +449,12 @@ pub(crate) fn shown_elsewhere_spans(spans: &[(usize, usize)]) -> Vec<(usize, Vec
     if spans.is_empty() || PAGES_TWICE.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return Vec::new();
     }
+    if !spans
+        .iter()
+        .any(|&(s, e)| s < e && ALIASED_BLOCKS.any(s / K64, e.div_ceil(K64)))
+    {
+        return Vec::new();
+    }
     let v = views();
     let mut out = Vec::new();
     if v.pages_twice == 0 {
@@ -290,7 +462,7 @@ pub(crate) fn shown_elsewhere_spans(spans: &[(usize, usize)]) -> Vec<(usize, Vec
     }
     let mut last_page = usize::MAX;
     for &(start, end) in spans {
-        if start >= end {
+        if start >= end || !ALIASED_BLOCKS.any(start / K64, end.div_ceil(K64)) {
             continue;
         }
         let first = v
@@ -301,8 +473,16 @@ pub(crate) fn shown_elsewhere_spans(spans: &[(usize, usize)]) -> Vec<(usize, Vec
             .map(|(base, _)| *base);
         for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
             let from = start.max(base) & !(K64 - 1);
-            for page in (from..end.min(base + bytes)).step_by(K64) {
+            let to = end.min(base + bytes);
+            if !ALIASED_BLOCKS.any(from / K64, to.div_ceil(K64)) {
+                continue;
+            }
+            for page in (from..to).step_by(K64) {
                 if page == last_page {
+                    continue;
+                }
+                let blk = page / K64;
+                if !ALIASED_BLOCKS.any(blk, blk + 1) {
                     continue;
                 }
                 let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
@@ -310,7 +490,10 @@ pub(crate) fn shown_elsewhere_spans(spans: &[(usize, usize)]) -> Vec<(usize, Vec
                 };
                 if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
                     last_page = page;
-                    out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+                    out.push((
+                        page,
+                        shown.as_slice().iter().copied().filter(|&at| at != page).collect(),
+                    ));
                 }
             }
         }
@@ -321,6 +504,10 @@ pub(crate) fn shown_elsewhere_spans(spans: &[(usize, usize)]) -> Vec<(usize, Vec
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
+    let blk = page / K64;
+    if !MAPPED_VIEWS.any(blk, blk + 1) {
+        return Vec::new();
+    }
     let v = views();
     let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
         return Vec::new();
@@ -329,7 +516,9 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     if within >= bytes || !within.is_multiple_of(K64) {
         return Vec::new();
     }
-    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+    v.pages
+        .get(&(section, offset + within as u64))
+        .map_or_else(Vec::new, |s| s.as_slice().to_vec())
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
@@ -347,7 +536,7 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
         if let Some(shown) = v.pages.get(&(section, at))
             && shown.len() <= crate::watch::MANY_VIEWS
         {
-            pages.extend(shown.iter().copied());
+            pages.extend_from_slice(shown.as_slice());
         }
         match at.checked_add(K64 as u64) {
             Some(next) => at = next,
@@ -371,6 +560,9 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
 /// kind). The runtime's own record of what it mapped: no question to the
 /// host.
 pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
+    if len == 0 || !MAPPED_VIEWS.any(at / K64, at.saturating_add(len).div_ceil(K64)) {
+        return None;
+    }
     let end = at.saturating_add(len);
     let v = views();
     let first = v.views.range(..=at).next_back();
@@ -390,6 +582,9 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
 /// that touch as one: (address, bytes). Empty: nothing, or memory of another
 /// kind.
 pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 || !MAPPED_VIEWS.any(at / K64, at.saturating_add(len).div_ceil(K64)) {
+        return Vec::new();
+    }
     let end = at.saturating_add(len);
     let v = views();
     let first = v.views.range(..=at).next_back();
@@ -423,7 +618,7 @@ enum Cover {
 }
 
 fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Cover {
-    let end = at + len.max(1);
+    let end = at.saturating_add(len.max(1));
     let Some((&base, &(bytes, section, offset))) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
         return Cover::None;
     };
@@ -478,6 +673,11 @@ pub fn title_memory_section_window(section: usize) -> Option<SectionWindow> {
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<(usize, Arc<WholeView>)> {
+    let first = at / K64;
+    let last = at.saturating_add(len.max(1)).div_ceil(K64);
+    if !MAPPED_VIEWS.all(first, last) {
+        return None;
+    }
     let known = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
@@ -571,5 +771,51 @@ mod tests {
         // Zero-length `views_gone` must be a safe no-op (never panic in BTreeMap::range).
         views_gone(at, 0);
         views_gone(usize::MAX, 0);
+    }
+
+    #[test]
+    fn lock_free_mapped_and_aliased_bitmaps_stay_exact() {
+        let base = 0x7_8000_0000usize;
+        let first_blk = base / K64;
+        assert!(!is_mapped_view(base, 8 * K64));
+        assert_eq!(mapped_blocks_state(first_blk, first_blk + 8), (false, false));
+        assert!(mapped_runs_in_blocks(first_blk, first_blk + 8).is_empty());
+
+        // Single view: mapped, not aliased.
+        title_memory_view(base, 2 * K64, 91, 0);
+        title_memory_view(base + 4 * K64, 2 * K64, 91, 2 * K64 as u64);
+        assert!(is_mapped_view(base, 8 * K64));
+        assert_eq!(mapped_blocks_state(first_blk, first_blk + 2), (true, true));
+        assert_eq!(mapped_blocks_state(first_blk, first_blk + 6), (true, false));
+        assert_eq!(
+            mapped_runs_in_blocks(first_blk, first_blk + 8),
+            vec![(first_blk, first_blk + 2), (first_blk + 4, first_blk + 6)]
+        );
+        assert!(shown_elsewhere(base, base + 6 * K64).is_empty());
+        assert!(!ALIASED_BLOCKS.any(first_blk, first_blk + 6));
+
+        // Alias page 0 at `base + 7 * K64`: both blocks become aliased.
+        title_memory_view(base + 7 * K64, K64, 91, 0);
+        assert!(ALIASED_BLOCKS.any(first_blk, first_blk + 1));
+        assert!(!ALIASED_BLOCKS.any(first_blk + 1, first_blk + 2));
+        assert!(ALIASED_BLOCKS.any(first_blk + 7, first_blk + 8));
+        assert_eq!(
+            shown_elsewhere(base, base + 2 * K64),
+            vec![(base, vec![base + 7 * K64])]
+        );
+
+        // Removing the alias clears `ALIASED_BLOCKS` on both views.
+        views_gone(base + 7 * K64, K64);
+        assert!(!ALIASED_BLOCKS.any(first_blk, first_blk + 8));
+        assert!(shown_elsewhere(base, base + 8 * K64).is_empty());
+
+        // Clean up remaining views.
+        views_gone(base, 8 * K64);
+        assert!(!is_mapped_view(base, 8 * K64));
+        assert!(mapped_runs_in_blocks(first_blk, first_blk + 8).is_empty());
+        // Saturated / unclamped ranges must clamp cleanly without hanging or overflowing.
+        assert!(mapped_runs_in_blocks(Bits::MAX_BLOCKS, usize::MAX).is_empty());
+        let all = mapped_runs_in_blocks(0, usize::MAX);
+        assert!(all.iter().all(|&(a, b)| a < b && b <= Bits::MAX_BLOCKS));
     }
 }

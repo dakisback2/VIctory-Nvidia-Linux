@@ -238,10 +238,12 @@ fn display_size() -> (u32, u32) {
     size
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+/// Refresh rates exposed to the title (60, 120, and 240 Hz at the configured
+/// display size so high-refresh displays and 120+ Hz frame intervals are
+/// visible to the title).
+const REFRESH_RATES: [[u32; 2]; 3] = [[60, 1], [120, 1], [240, 1]];
+
+/// The console's mode list: configured display size at 60, 120, and 240 Hz.
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -253,26 +255,29 @@ extern "system" fn modes(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
+    let n = REFRESH_RATES.len() as u32;
     if out.is_null() {
-        *count = 1;
+        *count = n;
         return S_OK;
     }
-    if *count < 1 {
+    if *count < n {
         return MORE_DATA;
     }
-    *count = 1;
+    *count = n;
     let (width, height) = display_size();
-    let mode = Mode {
-        width,
-        height,
-        refresh: [60, 1],
-        format: 0,
-        scanlines: 1, // progressive
-        scaling: 0,
-        flags: 0,
-    };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
+    for (i, &refresh) in REFRESH_RATES.iter().enumerate() {
+        let mode = Mode {
+            width,
+            height,
+            refresh,
+            format: 0,
+            scanlines: 1, // progressive
+            scaling: 0,
+            flags: 0,
+        };
+        // SAFETY: checked non-null; caller supplied room for `*count >= n` modes.
+        unsafe { out.add(i).write(mode) };
+    }
     S_OK
 }
 
@@ -349,5 +354,31 @@ mod tests {
             assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
             assert!(out.is_null(), "{method} left a stale output pointer");
         }
+    }
+
+    #[test]
+    fn output_modes_expose_60_120_240hz() {
+        let mut count = 0u32;
+        assert_eq!(modes(&OUTPUT_OBJECT, 0, 0, &mut count, std::ptr::null_mut()), S_OK);
+        assert_eq!(count, 3);
+        let mut buf = [const { std::mem::MaybeUninit::<Mode>::uninit() }; 3];
+        let mut small = 1u32;
+        assert_eq!(
+            modes(&OUTPUT_OBJECT, 0, 0, &mut small, buf[0].as_mut_ptr()),
+            MORE_DATA
+        );
+        assert_eq!(
+            modes(&OUTPUT_OBJECT, 0, 0, &mut count, buf[0].as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!(count, 3);
+        let rates: Vec<[u32; 2]> = buf
+            .iter()
+            .map(|m| {
+                // SAFETY: initialized by `modes` above.
+                unsafe { m.assume_init_ref().refresh }
+            })
+            .collect();
+        assert_eq!(rates, vec![[60, 1], [120, 1], [240, 1]]);
     }
 }

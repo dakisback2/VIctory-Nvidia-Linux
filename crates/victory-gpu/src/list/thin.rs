@@ -38,7 +38,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+const CHUNK: usize = 2048;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -441,7 +441,6 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    let mut promoted = false;
     let recordings: Arc<[Arc<Recording>]> = lists
         .iter()
         .filter(|l| !l.is_null())
@@ -453,13 +452,21 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             }
             front.close();
             front.submitted = true;
-            let rec = front.recording.clone()?;
-            if held(&READY).promote(&rec) {
-                promoted = true;
-            }
-            Some(rec)
+            front.recording.clone()
         })
         .collect();
+    let promoted = if !recordings.is_empty() {
+        let mut ready = held(&READY);
+        let mut any = false;
+        for rec in recordings.iter() {
+            if ready.promote(rec) {
+                any = true;
+            }
+        }
+        any
+    } else {
+        false
+    };
     if promoted {
         WORK.notify_all();
     }

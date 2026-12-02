@@ -24,19 +24,21 @@ pub(crate) fn light() -> bool {
 
 /// A bit per block of the address space, in pieces made when first needed
 /// and never let go.
-pub(super) struct Bits(pub(super) [std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
+pub(crate) struct Bits(pub(super) [std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
 
 /// The bits of 4 GiB.
 pub(super) type BitsPiece = [std::sync::atomic::AtomicU64; Bits::WORDS];
 
 impl Bits {
     pub(super) const WORDS: usize = 1 << 10;
+    /// 64 KiB blocks covered by a single allocated piece (4 GiB).
+    pub(crate) const PIECE_BLOCKS: usize = Self::WORDS * 64;
     /// 128 TiB, what a process has.
     pub(super) const PIECES: usize = 1 << 15;
     /// Total 64 KiB blocks addressable in a 128 TiB user space (`2^31`).
-    pub(super) const MAX_BLOCKS: usize = Self::PIECES * Self::WORDS * 64;
+    pub(crate) const MAX_BLOCKS: usize = Self::PIECES * Self::PIECE_BLOCKS;
 
-    pub(super) const fn new() -> Bits {
+    pub(crate) const fn new() -> Bits {
         Bits([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES])
     }
 
@@ -46,7 +48,13 @@ impl Bits {
         unsafe { piece.as_ref() }
     }
 
-    pub(super) fn set(&self, block: usize) {
+    /// Whether the 4 GiB piece holding `block` has been allocated (O(1) skip for empty pieces).
+    #[inline]
+    pub(crate) fn piece_present(&self, block: usize) -> bool {
+        self.piece(block / 64).is_some()
+    }
+
+    pub(crate) fn set(&self, block: usize) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
         let word = block / 64;
         let Some(place) = self.0.get(word / Bits::WORDS) else {
@@ -65,7 +73,7 @@ impl Bits {
         }
     }
 
-    pub(super) fn clear(&self, block: usize) {
+    pub(crate) fn clear(&self, block: usize) {
         let word = block / 64;
         if let Some(piece) = self.piece(word) {
             // Ahead of the protection's change, and seen by whoever the
@@ -74,7 +82,7 @@ impl Bits {
         }
     }
 
-    pub(super) fn set_range(&self, first: usize, last: usize) {
+    pub(crate) fn set_range(&self, first: usize, last: usize) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
         let last = last.min(Self::MAX_BLOCKS);
         let mut block = first;
@@ -100,7 +108,7 @@ impl Bits {
         }
     }
 
-    pub(super) fn clear_range(&self, first: usize, last: usize) {
+    pub(crate) fn clear_range(&self, first: usize, last: usize) {
         let last = last.min(Self::MAX_BLOCKS);
         let mut block = first;
         while block < last {
@@ -117,8 +125,15 @@ impl Bits {
         }
     }
 
+    /// Loads the 64-block word at `word` (`Acquire`), returning 0 if unallocated.
+    #[inline]
+    pub(crate) fn word_load(&self, word: usize) -> u64 {
+        self.piece(word)
+            .map_or(0, |piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Whether a bit of `[first, last)` is set.
-    pub(super) fn any(&self, first: usize, last: usize) -> bool {
+    pub(crate) fn any(&self, first: usize, last: usize) -> bool {
         let last = last.min(Self::MAX_BLOCKS);
         let mut block = first;
         while block < last {
@@ -140,7 +155,7 @@ impl Bits {
     }
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
-    pub(super) fn all(&self, first: usize, last: usize) -> bool {
+    pub(crate) fn all(&self, first: usize, last: usize) -> bool {
         let last = last.min(Self::MAX_BLOCKS);
         let mut block = first;
         while block < last {
@@ -360,21 +375,16 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let mut set = GuardSet::lock(shards_in(first, last));
     set.for_stripes_mut(first, last, |a, b, g| {
         g.placeholders.remove_all(a..b);
-    });
-    PLACEHOLDERS.clear_range(first, last);
-    VIEW_BLOCKS.clear_range(first, last);
-    NON_WATCHED.clear_range(first, last);
-    clear_reservations(first, last);
-    if !known_holes() {
-        return;
-    }
-    set.for_stripes_mut(first, last, |a, b, g| {
         let blocks: Vec<usize> = g.held.range(a..b).collect();
         for block in blocks {
             g.held.remove(block);
             PUBLISHED.clear(block);
         }
     });
+    PLACEHOLDERS.clear_range(first, last);
+    VIEW_BLOCKS.clear_range(first, last);
+    NON_WATCHED.clear_range(first, last);
+    clear_reservations(first, last);
 }
 
 /// Once a frame: a fraction of the known holes are looked at (one guard shard
@@ -808,9 +818,11 @@ impl Guards {
     }
 
     /// Whether `block` is left open for now: the title has just written it.
-    /// Blocks that re-fault repeatedly within a single frame back off up to
-    /// `5 * rest` (15 ms at the default 3 ms) to avoid thrashing `VirtualProtect`
-    /// and VEH faults while still re-guarding promptly once writes stop.
+    /// Blocks that re-fault within a single intra-frame burst (< 8 ms since
+    /// previous open) back off to `2 * rest` (6 ms at the default 3 ms) to
+    /// avoid thrashing `VirtualProtect` and VEH faults without trapping
+    /// once-per-frame blocks open across 60–240 FPS frames (which amplified
+    /// descriptor scans and PCIe uploads).
     pub(super) fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
         if rest.is_zero() {
             return false;
@@ -820,8 +832,7 @@ impl Guards {
         };
         let window = match streak {
             0 => rest,
-            1 => rest.saturating_mul(3),
-            _ => rest.saturating_mul(5),
+            _ => rest.saturating_mul(2),
         };
         at.elapsed() < window
     }
@@ -831,7 +842,7 @@ impl Guards {
         const MANY: usize = 1 << 13;
         let now = std::time::Instant::now();
         if self.opened.len() >= MANY {
-            self.opened.retain(|_, (at, _)| now.saturating_duration_since(*at).as_millis() < 60);
+            self.opened.retain(|_, (at, _)| now.saturating_duration_since(*at).as_millis() < 30);
             if self.opened.len() >= MANY {
                 self.opened.clear();
             }
@@ -839,8 +850,8 @@ impl Guards {
         let streak = self
             .opened
             .get(&block)
-            .filter(|(prev, _)| now.saturating_duration_since(*prev).as_millis() < 25)
-            .map_or(0, |&(_, s)| s.saturating_add(1).min(2));
+            .filter(|(prev, _)| now.saturating_duration_since(*prev).as_millis() < 8)
+            .map_or(0, |&(_, s)| s.saturating_add(1).min(1));
         self.opened.insert(block, (now, streak));
     }
 }
@@ -1004,7 +1015,7 @@ pub(super) static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr:
 
 /// A page's number, spread.
 #[derive(Default)]
-pub(super) struct PageHash(pub(super) u64);
+pub(crate) struct PageHash(pub(super) u64);
 
 impl std::hash::Hasher for PageHash {
     fn finish(&self) -> u64 {

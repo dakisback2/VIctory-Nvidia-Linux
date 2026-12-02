@@ -66,7 +66,7 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
@@ -167,6 +167,10 @@ struct Memory {
     packed_sweep: usize,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
+    /// Arena page slots freed by [`Memory::gone`], held for [`YOUNG`] frames
+    /// before returning to `free` so in-flight GPU submissions cannot read
+    /// overwritten data.
+    retiring: VecDeque<(u64, usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -225,9 +229,16 @@ impl Memory {
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        let Some(directory) = crate::shadow::by_address(entries as u64, bytes) else {
+            crate::upload::unreserve(entries);
+            return None;
+        };
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        let Some((faults, data)) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4) else {
+            drop(directory);
+            crate::upload::unreserve(entries);
+            return None;
+        };
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
@@ -248,6 +259,7 @@ impl Memory {
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
+            retiring: VecDeque::new(),
             open: Default::default(),
             faulted: 0,
             heaps: HashMap::new(),
@@ -287,7 +299,7 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
+        let ours = is_committed(at, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
             self.refused.insert(page);
@@ -394,6 +406,7 @@ impl Memory {
             return false;
         };
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+            crate::upload::unreserve(at);
             return false;
         };
         self.arenas.push((n, at));
@@ -409,18 +422,32 @@ impl Memory {
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
 
+    /// Returns retired arena slots whose in-flight GPU submissions have
+    /// completed (`YOUNG` frames elapsed) back to `self.free`.
+    fn reclaim_retired(&mut self, frame: u64) {
+        while let Some(&(retired_at, copy, at)) = self.retiring.front() {
+            if frame < retired_at.saturating_add(YOUNG) {
+                break;
+            }
+            self.retiring.pop_front();
+            self.free.push((copy, at));
+        }
+    }
+
     /// The packed structure at `address` is gone: the pages it alone had are
-    /// given back.
+    /// retired and returned to `free` after in-flight GPU work completes.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
+                let (copy, at) = (held.copy, held.at);
+                self.retiring.push_back((self.frame, copy, at));
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
+                crate::watch::wrote(self.entry(page) as usize, 8);
             }
         }
         self.stats.gone += 1;
@@ -429,7 +456,7 @@ impl Memory {
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
         let mut header = [0u8; 8];
-        crate::texture::committed(address as *const u8, 8) && {
+        is_committed(address as usize, 8) && {
             crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
             self.packed.get(&address).is_some_and(|p| p.header == u64::from_le_bytes(header))
         }
@@ -564,7 +591,7 @@ impl Memory {
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
         let page = address / PAGE;
-        if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+        if !is_committed((page * PAGE) as usize, PAGE as usize) {
             return;
         }
         let Some((len, header)) = self.packed_at(address) else {
@@ -616,7 +643,7 @@ impl Memory {
     fn place(&mut self, page: u64) -> bool {
         if page < 0x1_0000
             || page >= u64::from(MEMORY_PAGES) - 1
-            || !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize)
+            || !is_committed((page * PAGE) as usize, PAGE as usize)
             || crate::shadow::in_buffer(page * PAGE, PAGE).is_some()
         {
             return false;
@@ -842,6 +869,13 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
     asked
 }
 
+/// Fast-path committed check using `views::shown_bytes` before falling back to
+/// `VirtualQuery` (`texture::committed`).
+#[inline]
+fn is_committed(at: usize, len: usize) -> bool {
+    crate::views::shown_bytes(at, len) == Some(len as u64) || crate::texture::committed(at as *const u8, len)
+}
+
 /// [`fill`] of a page stores by address do not reach.
 fn close(entry: *mut u32, n: usize, offset: u64) {
     fill(entry, n | MEMORY_READ_ONLY as usize, offset);
@@ -912,6 +946,7 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.reclaim_retired(frame);
         m.take_faults();
         m.look_again();
         m.report();
@@ -926,7 +961,7 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() + m.retiring.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.

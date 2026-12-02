@@ -17,11 +17,27 @@ pub(crate) enum AmbientMode {
     Constant(f32),
 }
 
+/// Frame-pacing override (`VICTORY_FPS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FramePace {
+    /// Obey the frame interval the title sets via `SetFrameIntervalX` (`0` / `native`).
+    Native,
+    /// Unlock slower console caps (e.g. 30 Hz) up to at least `fps` Hz without slowing down
+    /// titles that already request a higher refresh rate (production default: `AtLeast(240)`).
+    AtLeast(u32),
+    /// Pace explicitly at `fps` Hz regardless of what the title requested (`1..=1000`).
+    Target(u32),
+    /// Do not sleep on frame-event waits (`uncapped` / `unlimited` / `off`).
+    Uncapped,
+}
+
 /// Parsed, immutable runtime configuration for `victory-gpu`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GpuConfig {
     /// Display mode reported to the title via DXGI (`VICTORY_DISPLAY_MODE`, default `2560x1440`).
     pub(crate) display_mode: (u32, u32),
+    /// Frame-pacing target (`VICTORY_FPS`, default `AtLeast(240)` in non-test, `Native` in tests).
+    pub(crate) frame_pace: FramePace,
     /// Whether hardware DXR 1.1 RT refit is enabled (`VICTORY_HW_RT_REFIT`, default `true`).
     #[cfg(windows)]
     pub(crate) hw_rt_refit: bool,
@@ -62,10 +78,10 @@ pub(crate) struct GpuConfig {
     /// Coalesce contiguous recorded title buffer copies (`VICTORY_JOIN_COPIES`, default `true`).
     #[cfg(windows)]
     pub(crate) join_copies: bool,
-    /// Max queued submission parts joined into one preparation (`VICTORY_JOIN_PARTS`, default `8`).
+    /// Max queued submission parts joined into one preparation (`VICTORY_JOIN_PARTS`, default `12`).
     #[cfg(windows)]
     pub(crate) join_parts: usize,
-    /// Max lists joined into one preparation (`VICTORY_JOIN_LISTS`, default `48`).
+    /// Max lists joined into one preparation (`VICTORY_JOIN_LISTS`, default `64`).
     #[cfg(windows)]
     pub(crate) join_lists: usize,
     /// Card-side submission-step stage (`VICTORY_CARD_STEPS`: `0`/`1`/`2`; default `2` in non-test).
@@ -80,7 +96,7 @@ pub(crate) struct GpuConfig {
     /// Record command-list calls into thin streams translated by worker threads (`VICTORY_THIN`, default `true` in non-test).
     #[cfg(windows)]
     pub(crate) thin: bool,
-    /// Number of thin-list translation worker threads (`VICTORY_THIN_THREADS`, default `8`, clamped `1..=32`).
+    /// Number of thin-list translation worker threads (`VICTORY_THIN_THREADS`, default up to `24` on high-core hosts, clamped `1..=32`).
     #[cfg(windows)]
     pub(crate) thin_threads: usize,
     /// Clamp indirect arguments in windows (`VICTORY_INDIRECT_WINDOW`, default `true`).
@@ -133,6 +149,7 @@ impl GpuConfig {
         );
         Self {
             display_mode: parse_display_mode(env("VICTORY_DISPLAY_MODE").as_deref()),
+            frame_pace: parse_frame_pace(env("VICTORY_FPS").as_deref(), prod),
             #[cfg(windows)]
             hw_rt_refit: parse_bool(env("VICTORY_HW_RT_REFIT").as_deref(), true),
             #[cfg(windows)]
@@ -160,9 +177,9 @@ impl GpuConfig {
             #[cfg(windows)]
             join_copies: parse_bool(env("VICTORY_JOIN_COPIES").as_deref(), true),
             #[cfg(windows)]
-            join_parts: parse_usize(env("VICTORY_JOIN_PARTS").as_deref(), 8).max(1),
+            join_parts: parse_usize(env("VICTORY_JOIN_PARTS").as_deref(), 12).max(1),
             #[cfg(windows)]
-            join_lists: parse_usize(env("VICTORY_JOIN_LISTS").as_deref(), 48).max(1),
+            join_lists: parse_usize(env("VICTORY_JOIN_LISTS").as_deref(), 64).max(1),
             #[cfg(windows)]
             card_steps: parse_card_steps(env("VICTORY_CARD_STEPS").as_deref(), prod),
             #[cfg(windows)]
@@ -174,7 +191,7 @@ impl GpuConfig {
             #[cfg(windows)]
             thin_threads: parse_usize(
                 env("VICTORY_THIN_THREADS").as_deref(),
-                std::thread::available_parallelism().map_or(8, |n| (n.get() / 3).clamp(8, 16)),
+                std::thread::available_parallelism().map_or(8, |n| (n.get() / 2).clamp(8, 24)),
             )
             .clamp(1, 32),
             #[cfg(windows)]
@@ -214,6 +231,35 @@ pub(crate) fn parse_display_mode(raw: Option<&str>) -> (u32, u32) {
     match asked {
         Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
         _ => (2560, 1440),
+    }
+}
+
+/// Parses `VICTORY_FPS`:
+/// - `0` or `native` -> obey title's `SetFrameIntervalX` interval.
+/// - `uncapped` / `unlimited` / `off` -> no frame-event sleep.
+/// - `1..=1000` -> explicit target frame rate in Hz.
+/// - Unset / invalid -> `AtLeast(240)` in production, `Native` in unit tests.
+pub(crate) fn parse_frame_pace(raw: Option<&str>, prod: bool) -> FramePace {
+    let default = if prod {
+        FramePace::AtLeast(240)
+    } else {
+        FramePace::Native
+    };
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    if raw.eq_ignore_ascii_case("native") || raw == "0" {
+        return FramePace::Native;
+    }
+    if raw.eq_ignore_ascii_case("uncapped")
+        || raw.eq_ignore_ascii_case("unlimited")
+        || raw.eq_ignore_ascii_case("off")
+    {
+        return FramePace::Uncapped;
+    }
+    match raw.parse::<u32>() {
+        Ok(fps) if (1..=1000).contains(&fps) => FramePace::Target(fps),
+        _ => default,
     }
 }
 
@@ -361,5 +407,22 @@ mod tests {
         assert_eq!(parse_multiple(None, 1.5), 1.5);
         assert_eq!(parse_multiple(Some("0"), 1.5), 0.0);
         assert_eq!(parse_shade(Some("0.5, 1.2")), [0.5, 1.2]);
+    }
+
+    #[test]
+    fn frame_pace_parses_defaults_and_overrides() {
+        assert_eq!(parse_frame_pace(None, true), FramePace::AtLeast(240));
+        assert_eq!(parse_frame_pace(None, false), FramePace::Native);
+        assert_eq!(parse_frame_pace(Some("0"), true), FramePace::Native);
+        assert_eq!(parse_frame_pace(Some("native"), true), FramePace::Native);
+        assert_eq!(parse_frame_pace(Some("60"), true), FramePace::Target(60));
+        assert_eq!(parse_frame_pace(Some("30"), true), FramePace::Target(30));
+        assert_eq!(parse_frame_pace(Some("120"), false), FramePace::Target(120));
+        assert_eq!(parse_frame_pace(Some("240"), true), FramePace::Target(240));
+        assert_eq!(parse_frame_pace(Some("uncapped"), true), FramePace::Uncapped);
+        assert_eq!(parse_frame_pace(Some("UNLIMITED"), true), FramePace::Uncapped);
+        assert_eq!(parse_frame_pace(Some("off"), true), FramePace::Uncapped);
+        assert_eq!(parse_frame_pace(Some("bad"), true), FramePace::AtLeast(240));
+        assert_eq!(parse_frame_pace(Some("5000"), true), FramePace::AtLeast(240));
     }
 }

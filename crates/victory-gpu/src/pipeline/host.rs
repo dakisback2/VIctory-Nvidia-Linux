@@ -5,14 +5,16 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::fmt::Write as _;
+use std::sync::{Arc, RwLock};
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
 use crate::host::host;
@@ -257,34 +259,67 @@ impl GraphicsState {
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
-        let inputs: Vec<String> = self
-            .inputs
-            .iter()
-            .zip(&self.names)
-            .map(|(e, name)| {
-                format!(
-                    "{name:?} {} {} {} {} {} {}",
-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
-                )
-            })
-            .collect();
+        let mut out = String::new();
+        let _ = self.write_description(&mut out);
+        out
+    }
+
+    /// Streams the exact same text as [`GraphicsState::describe`] into `out`,
+    /// letting [`super::make::Pending::new`] hash pipeline keys directly into
+    /// a `blake3::Hasher` without intermediate heap allocations.
+    pub(crate) fn write_description(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let bounds = if self.depth_bounds {
             " depth-bounds"
         } else {
             ""
         };
-        format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
-            self.blend,
-            self.sample_mask,
-            self.rasterizer,
-            self.depth,
+        write!(
+            out,
+            "{:?} {} {:?} {:?}{bounds} [",
+            self.blend, self.sample_mask, self.rasterizer, self.depth,
+        )?;
+        if !self.inputs.is_empty() {
+            let mut elem = String::new();
+            for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
+                if i > 0 {
+                    out.write_str(", ")?;
+                }
+                elem.clear();
+                write!(
+                    elem,
+                    "{name:?} {} {} {} {} {} {}",
+                    e.SemanticIndex,
+                    e.Format.0,
+                    e.InputSlot,
+                    e.AlignedByteOffset,
+                    e.InputSlotClass.0,
+                    e.InstanceDataStepRate
+                )?;
+                write!(out, "{elem:?}")?;
+            }
+        }
+        write!(
+            out,
+            "] {} {} {:?} {} {:?}",
             self.strip_cut.0,
             self.topology.0,
             self.targets,
             self.depth_format.0,
             self.samples
         )
+    }
+
+    /// Hashes [`GraphicsState::describe`] directly into `hasher` without
+    /// allocating a full formatted string.
+    pub(crate) fn hash_description(&self, hasher: &mut blake3::Hasher) {
+        struct HashWriter<'a>(&'a mut blake3::Hasher);
+        impl std::fmt::Write for HashWriter<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0.update(s.as_bytes());
+                Ok(())
+            }
+        }
+        let _ = self.write_description(&mut HashWriter(hasher));
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -604,14 +639,22 @@ impl HostPipeline {
                 return None;
             }
         };
+        let dxil = |i: usize| -> &[u8] {
+            stages
+                .get(i)
+                .and_then(|(s, _)| s.translated())
+                .map_or(&[], |t| &t.host.dxil)
+        };
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            let bytes = dxil(i);
+            if bytes.is_empty() {
+                D3D12_SHADER_BYTECODE::default()
+            } else {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                }
+            }
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -620,7 +663,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[dxil(0)], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -689,7 +732,7 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0), dxil(1)],
                 &state,
             );
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
@@ -769,13 +812,13 @@ impl HostPipeline {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[dxil(0), dxil(1), &gs[..]],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0), dxil(1)],
                 &state,
             ),
         };
@@ -1028,14 +1071,18 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
-}
+struct CachedRootSignature(ID3D12RootSignature);
+// SAFETY: `ID3D12RootSignature` is immutable and free-threaded.
+unsafe impl Send for CachedRootSignature {}
+// SAFETY: as above.
+unsafe impl Sync for CachedRootSignature {}
+
+/// Deduplicates identical serialized root signatures on the singleton host
+/// device so pipelines with the same root layout share one COM object and
+/// `draw::State::bind` skips redundant `SetGraphicsRootSignature` /
+/// `SetComputeRootSignature` calls (and vkd3d-proton descriptor invalidations)
+/// across consecutive draws.
+static ROOT_SIGNATURES: RwLock<Option<HashMap<Vec<u8>, CachedRootSignature>>> = RwLock::new(None);
 
 fn root_signature(
     device: &ID3D12Device,
@@ -1064,7 +1111,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let bytes = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1078,10 +1125,28 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+    };
+    let is_host_device = host().is_some_and(|h| h.device.as_raw() == device.as_raw());
+    if is_host_device {
+        let map = ROOT_SIGNATURES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = map.as_ref().and_then(|m| m.get(&bytes)) {
+            return Ok((cached.0.clone(), bytes));
+        }
     }
+    // SAFETY: `bytes` is a valid serialized root signature blob.
+    let created: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bytes)? };
+    if is_host_device {
+        let mut map = ROOT_SIGNATURES.write().unwrap_or_else(|e| e.into_inner());
+        let root = map
+            .get_or_insert_with(HashMap::new)
+            .entry(bytes.clone())
+            .or_insert_with(|| CachedRootSignature(created))
+            .0
+            .clone();
+        return Ok((root, bytes));
+    }
+    Ok((created, bytes))
 }
 
 #[cfg(test)]
@@ -1540,5 +1605,54 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// Streaming `hash_description` must match `blake3::hash(describe().as_bytes())`
+    /// byte-for-byte so on-disk `early-pipelines.txt` / `known-pipelines.bin` keys
+    /// remain 100% compatible.
+    #[test]
+    fn hash_description_matches_describe_exactly() {
+        let mut g_empty = GraphicsState::default();
+        g_empty.targets.NumRenderTargets = 2;
+        g_empty.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g_empty.targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let mut h = blake3::Hasher::new();
+        g_empty.hash_description(&mut h);
+        assert_eq!(h.finalize(), blake3::hash(g_empty.describe().as_bytes()));
+
+        let mut g_inputs = GraphicsState { depth_bounds: true, sample_mask: 0x1234, ..Default::default() };
+        g_inputs.names = vec![CString::new("POSITION").unwrap(), CString::new("TEXCOORD").unwrap()];
+        g_inputs.inputs = vec![
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(g_inputs.names[0].as_ptr().cast()),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                InputSlot: 0,
+                AlignedByteOffset: 0,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(g_inputs.names[1].as_ptr().cast()),
+                SemanticIndex: 1,
+                Format: DXGI_FORMAT_R16G16_FLOAT,
+                InputSlot: 1,
+                AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                InstanceDataStepRate: 1,
+            },
+        ];
+        let mut h2 = blake3::Hasher::new();
+        g_inputs.hash_description(&mut h2);
+        assert_eq!(h2.finalize(), blake3::hash(g_inputs.describe().as_bytes()));
+    }
+
+    #[test]
+    fn identical_root_signatures_are_deduplicated() {
+        let Some(host) = host() else { return };
+        let (a, blob_a) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (b, blob_b) = root_signature(&host.device, &[], &[], false).unwrap();
+        assert_eq!(blob_a, blob_b);
+        assert_eq!(a.as_raw(), b.as_raw());
     }
 }

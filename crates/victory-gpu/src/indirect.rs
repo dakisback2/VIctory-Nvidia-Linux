@@ -77,8 +77,11 @@ static const uint GROUPS = 1u << 20;
 // crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
-groupshared uint largest_asked;
-groupshared uint all_asked;
+groupshared uint asked_arr[64];
+groupshared uint fast_all_fit;
+uint add_sat_budget(uint a, uint b) {
+    return (a > BUDGET || b > BUDGET || (BUDGET + 1u - a) <= b) ? (BUDGET + 1u) : (a + b);
+}
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -96,10 +99,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-    }
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = src_args.Load2(src_at);
@@ -143,76 +142,111 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         groups = g;
     }
     costs[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
-        // Diagnostics, in the budget buffer's next words (below): the
-        // largest group count a mesh record asked for, and the groups
-        // asked in all.
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+    if (kind > 2) {
+        asked_arr[gi] = asked;
     }
+    GroupMemoryBarrierWithGroupSync();
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest
-        // (`rest`).
-        // Only the group's own records are walked (one, clamped alone).
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
+    if (gi == 0) {
+        uint all_ok = 0u;
+        if (n > 0) {
+            uint total_cost = 0u;
+            uint biggest = 0u;
+            uint m_max = 0u;
+            uint m_sum = 0u;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                total_cost = add_sat_budget(total_cost, c);
+                biggest = max(biggest, c);
+                if (kind > 2) {
+                    uint a = asked_arr[j];
+                    m_max = max(m_max, a);
+                    m_sum += min(a, 1u << 24);
                 }
             }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        uint refused = 0;
-        uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
+            if (kind > 2 && m_sum > 0u) {
+                uint was;
+                budget.InterlockedMax(4, m_max, was);
+                budget.InterlockedAdd(8, m_sum, was);
             }
-            fits[k] = fit;
+            if (total_cost == 0u) {
+                all_ok = 1u;
+            } else {
+                // `budget[0]` is monotonically non-decreasing from 0, so a plain
+                // load + single CAS succeeds in 1 atomic in the common case and
+                // returns the exact coherent value in `prev` on contention.
+                uint before = budget.Load(0);
+                for (uint attempt = 0u; attempt < 2u; attempt++) {
+                    if (before < BUDGET && total_cost <= BUDGET - before) {
+                        uint prev;
+                        budget.InterlockedCompareExchange(0, before, before + total_cost, prev);
+                        if (prev == before) {
+                            all_ok = 1u;
+                            if (biggest >= (1u << 22)) {
+                                uint told;
+                                budget.InterlockedMax(16, biggest, told);
+                            }
+                            break;
+                        }
+                        before = prev;
+                    } else {
+                        break;
+                    }
+                }
+                if (all_ok == 0u) {
+                    // What the records charge, from `before` on, in lane order: a
+                    // record that does not fit whole runs empty and takes the rest
+                    // (`rest`).
+                    [allow_uav_condition]
+                    while (before < BUDGET) {
+                        uint next = before;
+                        for (uint j = 0; j < n; j++) {
+                            uint c = costs[j];
+                            if (c > 0 && next < BUDGET) {
+                                next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                            }
+                        }
+                        if (next == before) break;
+                        uint prev;
+                        budget.InterlockedCompareExchange(0, before, next, prev);
+                        if (prev == before) break;
+                        before = prev;
+                    }
+                    uint at = before;
+                    uint refused = 0;
+                    for (uint k = 0; k < n; k++) {
+                        uint c = costs[k];
+                        uint fit = 1;
+                        if (c > 0) {
+                            fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                            at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                            refused += 1 - fit;
+                        }
+                        fits[k] = fit;
+                    }
+                    // Diagnostics: the records that run empty for want of budget, and
+                    // the largest cost there was (small ones are not told).
+                    uint told;
+                    if (refused > 0) {
+                        budget.InterlockedAdd(12, refused, told);
+                    }
+                    if (biggest >= (1u << 22)) {
+                        budget.InterlockedMax(16, biggest, told);
+                    }
+                }
+            }
         }
-        // Diagnostics: the records that run empty for want of budget, and
-        // the largest cost there was (small ones are not told).
-        uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
-        }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
-        }
+        fast_all_fit = all_ok;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && kind > 2 && n > 0) {
-        uint was;
-        budget.InterlockedMax(4, largest_asked, was);
-        budget.InterlockedAdd(8, all_asked, was);
-    }
     if (!active) {
         return;
     }
-    bool over = fits[gi] == 0;
+    bool over = (fast_all_fit == 0u) && (fits[gi] == 0u);
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -400,7 +434,7 @@ pub(crate) fn bound_ahead(
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
-/// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
+/// [`record_clamp_as_inner`] into `list`'s scratch buffer `dst`, from the state
 /// the list left it in; afterwards the list knows it is readable as
 /// indirect arguments.
 #[allow(clippy::too_many_arguments)]
@@ -415,10 +449,24 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
+    let need_uav = list.is_uav_dirty();
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "indirect clamp".into());
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_as_inner(
+        c,
+        &list.list,
+        (dst, before),
+        budget,
+        src,
+        count,
+        spec,
+        ahead,
+        need_uav,
+    );
     if recorded {
+        if need_uav {
+            list.note_uav_clean();
+        }
         list.indirect_readable(dst);
     }
     recorded
@@ -429,8 +477,23 @@ fn clamp_into(
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst_before: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_as_inner(c, l, dst_before, budget, src, count, spec, ahead, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_as_inner(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
@@ -439,6 +502,7 @@ fn record_clamp_as(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    need_uav_barrier: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -491,10 +555,14 @@ fn record_clamp_as(
     // it out of `INDIRECT_ARGUMENT` orders this clamp's writes after every
     // earlier execution's reads of the scratch buffer; nothing else writes it.
     let mut first = [
-        uav_barrier(),
+        D3D12_RESOURCE_BARRIER::default(),
         D3D12_RESOURCE_BARRIER::default(),
     ];
-    let mut first_n = 1usize;
+    let mut first_n = 0usize;
+    if need_uav_barrier {
+        first[first_n] = uav_barrier();
+        first_n += 1;
+    }
     if before != D3D12_RESOURCE_STATE_COMMON {
         first[first_n] = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         first_n += 1;
@@ -507,7 +575,9 @@ fn record_clamp_as(
     // SAFETY: open list; live clamp root/PSO and buffers held on the list.
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[..first_n]);
+        if first_n > 0 {
+            l.ResourceBarrier(&first[..first_n]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -3124,6 +3194,108 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(t.place(7, 1024, 1), None, "full");
         assert_eq!(t.place(7, 1024 + 16 * 5, 0), Some(4096 + 5 * u64::from(SLOT)));
         assert_eq!((memory[0], memory[TABLE as usize / 4]), (JOBS, 0xffff_ffff));
+    }
+
+    /// Inline-to-overflow spill preserves the newest non-saturated job slot
+    /// for keys that saturated `TIMES` before spilling past 8 inline jobs.
+    #[test]
+    fn batch_table_inline_to_overflow_dedup_and_saturation() {
+        use batch::{SLOT, TABLE, TIMES, Table, job};
+        let mut memory = vec![0u32; TABLE as usize / 4];
+        let mut sources = [0u64; batch::SOURCES];
+        sources[0] = 42;
+        // SAFETY: `memory` holds `TABLE` bytes and outlives `t`.
+        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 0, sources) };
+        // Saturate slot 0 (`TIMES` executions), then open slot 1 for the same key.
+        for _ in 0..TIMES {
+            assert_eq!(t.place(42, 0, 2), Some(0));
+        }
+        assert_eq!(t.place(42, 0, 2), Some(u64::from(SLOT)));
+        // Fill slots 2..12 to cross `INLINE_JOBS` (8) into the overflow HashMap.
+        for k in 2..12u64 {
+            assert_eq!(t.place(42, k * 16, 2), Some(k * u64::from(SLOT)));
+        }
+        // After spilling, key `(0, 0, 2)` must still map to slot 1 (not saturated slot 0).
+        assert_eq!(t.place(42, 0, 2), Some(u64::from(SLOT)));
+        assert_eq!(memory[0], 12);
+        assert_eq!(memory[4], job(0, 2, TIMES));
+        assert_eq!(memory[8], job(0, 2, 2));
+    }
+
+    /// Small batches (`<= 32` jobs) exercise `batch::SOURCE`'s single-wave
+    /// zero-barrier fast path and its active-wave overflow slow path.
+    #[test]
+    fn warp_batch_single_wave_fast_and_overflow_paths() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile");
+        const COUNT: usize = 8;
+        let (_src, src_ptr, src_gpu) = warp.shared_buffer(4096);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(4096);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst = warp.default_uav(4096);
+
+        // Fast path: 4 draws + 4 mesh dispatches, all within budget.
+        batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu, true);
+        // SAFETY: mapped buffers, nothing running.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            let mut ids = [0u64; batch::SOURCES];
+            ids[0] = 1;
+            let mut table = batch::Table::new(table_ptr, 0, ids);
+            for i in 0..COUNT {
+                if i < 4 {
+                    for (w, word) in [100u32 + i as u32, 2, 0, 0].into_iter().enumerate() {
+                        src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(word);
+                    }
+                    assert_eq!(table.place(1, (i * 32) as u64, 0), Some((i * batch::SLOT as usize) as u64));
+                } else {
+                    for (w, word) in [10u32 + i as u32, 1, 1].into_iter().enumerate() {
+                        src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(word);
+                    }
+                    assert_eq!(table.place(1, (i * 32) as u64, 10), Some((i * batch::SLOT as usize) as u64));
+                }
+            }
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, (COUNT * batch::SLOT as usize) as u64);
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        warp.submit_and_wait();
+        // SAFETY: list finished, mapped buffers.
+        unsafe {
+            for i in 0..4 {
+                assert_eq!(back_ptr.cast::<u32>().add(i * batch::SLOT as usize / 4).read_volatile(), 100 + i as u32);
+            }
+            for i in 4..COUNT {
+                assert_eq!(back_ptr.cast::<u32>().add(i * batch::SLOT as usize / 4).read_volatile(), 10 + i as u32);
+            }
+            assert_eq!(budget_ptr.cast::<u32>().add(1).read_volatile(), 17, "max mesh groups");
+            assert_eq!(budget_ptr.cast::<u32>().add(2).read_volatile(), 14 + 15 + 16 + 17, "sum mesh groups");
+        }
+
+        // Slow path: 4 draws each costing 2^26 vertices -> first 2 fit, last 2 zeroed.
+        batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu, true);
+        // SAFETY: mapped buffers, nothing running.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            let mut ids = [0u64; batch::SOURCES];
+            ids[0] = 1;
+            let mut table = batch::Table::new(table_ptr, 0, ids);
+            for i in 0..4 {
+                for (w, word) in [1u32 << 22, 16, 0, 0].into_iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(word);
+                }
+                assert_eq!(table.place(1, (i * 32) as u64, 0), Some((i * batch::SLOT as usize) as u64));
+            }
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, (4 * batch::SLOT as usize) as u64);
+        }
+        warp.submit_and_wait();
+        let read_slot = |i: usize| unsafe { back_ptr.cast::<u32>().add(i * batch::SLOT as usize / 4).read_volatile() };
+        assert_eq!([read_slot(0), read_slot(1), read_slot(2), read_slot(3)], [1 << 22, 1 << 22, 0, 0]);
+        assert_eq!(unsafe { budget_ptr.cast::<u32>().add(3).read_volatile() }, 2, "2 refused records");
     }
 
     /// A batch clamps records exactly as the clamp of one execution does, of

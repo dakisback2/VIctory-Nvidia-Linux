@@ -660,8 +660,10 @@ fn hwrt_overlap_eviction_and_static_vs_dynamic_meshlet_ib_cache() {
     );
     assert!(mgr.as_map.read().unwrap_or_else(|e| e.into_inner()).contains_key(&inner_va));
 
-    // 2. Fresh non-rehydrate BLAS at `base_va` whose `console_size` spans `inner_va`
-    //    must safely evict the superseded `inner_va` entry.
+    // 2. Fresh non-rehydrate BLAS at `base_va` must NOT falsely evict a closely
+    //    packed neighboring BLAS at `inner_va` (console BLAS footprints can be
+    //    smaller than NVIDIA `ResultDataMaxSizeInBytes`), while exact-VA rebuild
+    //    still replaces cleanly.
     mgr.execute_blas_batch(
         &list,
         &[
@@ -680,13 +682,11 @@ fn hwrt_overlap_eviction_and_static_vs_dynamic_meshlet_ib_cache() {
     );
     {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-        let base_entry = map.get(&base_va).expect("base BLAS inserted");
-        if base_entry.console_size > 256 {
-            assert!(
-                !map.contains_key(&inner_va),
-                "superseded BLAS inside [base_va, base_va + console_size) must be evicted"
-            );
-        }
+        assert!(map.contains_key(&base_va), "base BLAS inserted");
+        assert!(
+            map.contains_key(&inner_va),
+            "neighboring BLAS at base_va + 256 must NOT be falsely range-evicted"
+        );
     }
 
     // 3. Dynamic (ALLOW_UPDATE) meshlet BLAS DOES cache into `decoded_ibs` and

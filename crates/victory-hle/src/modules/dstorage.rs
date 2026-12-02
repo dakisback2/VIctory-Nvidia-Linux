@@ -1675,21 +1675,18 @@ fn into_destination(
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first, and until the
-        // bytes are there.
+        // GPU side's guard on title buffers; open them first, and keep them
+        // unguarded until completion is noted so a concurrent refresh cannot
+        // re-guard in between and trigger an extra VirtualProtect.
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
+        // Notify while `writing` is still held: any texture/copy refreshed
+        // mid-read sees the finished bytes with zero race gap.
+        victory_gpu::title_memory_written(request.destination as usize, len, false);
         drop(writing);
-        // Again now that the bytes are there: a texture looked at in between
-        // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
-        } else {
-            victory_gpu::title_memory_written(request.destination as usize, len, false);
-        }
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -1701,6 +1698,9 @@ fn into_destination(
     // as it is.)
     for _ in 0..3 {
         into_pages(&pages, offset, len, &mut fill)?;
+        if list_unchanged(list, offset, len, &pages) {
+            break;
+        }
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1783,6 +1783,16 @@ fn into_pages(
             Err(E_INVALIDARG)
         }
     })
+}
+
+/// Zero-allocation check whether `list` still matches `pages`.
+fn list_unchanged(list: *const usize, offset: usize, len: usize, pages: &[usize]) -> bool {
+    let count = (offset + len).div_ceil(PAGE);
+    count == pages.len()
+        && (0..count).all(|i| {
+            // SAFETY: same bounds as `read_list` (`pages` was just read from `list`).
+            unsafe { list.add(i).read_volatile() == pages[i] }
+        })
 }
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.

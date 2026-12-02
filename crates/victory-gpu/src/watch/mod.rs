@@ -39,7 +39,7 @@ mod tests;
 pub use bits::{title_memory_allocated, title_memory_placeholder};
 #[cfg(feature = "diagnostics")]
 pub(crate) use bits::asks;
-pub(crate) use bits::{light, look_at_holes};
+pub(crate) use bits::{Bits, PageHash, light, look_at_holes};
 use bits::*;
 pub use fault::{
     kernel_writing, title_memory_freed, title_memory_reading, title_memory_remapped,
@@ -79,11 +79,178 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// 64 pages (4 MiB) of write timestamps, matching `GUARD_SHARDS` stripes.
+/// Keeps `Journal::written` ~64× smaller than per-page `BTreeMap` entries and
+/// lets `nothing_new`, `collect_range`, and `Tracked::take_with_kind` skip
+/// clean or empty 4 MiB stripes without pointer chasing.
+struct WrittenStripe {
+    stamps: [u64; 64],
+    mask: u64,
+    max: u64,
+}
+
+impl WrittenStripe {
+    const fn new() -> Self {
+        WrittenStripe {
+            stamps: [0; 64],
+            mask: 0,
+            max: 0,
+        }
+    }
+}
+
+struct WrittenPages(BTreeMap<usize, WrittenStripe>);
+
+impl WrittenPages {
+    const fn new() -> Self {
+        WrittenPages(BTreeMap::new())
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn insert(&mut self, page: usize, now: u64) -> u64 {
+        let stripe = self.0.entry(page >> 6).or_insert_with(WrittenStripe::new);
+        let idx = page & 63;
+        let before = stripe.stamps[idx];
+        stripe.stamps[idx] = now;
+        stripe.mask |= 1u64 << idx;
+        if now > stripe.max {
+            stripe.max = now;
+        }
+        before
+    }
+
+    fn remove_range(&mut self, first: usize, last: usize) {
+        if first >= last || self.0.is_empty() {
+            return;
+        }
+        let first_stripe = first >> 6;
+        let last_stripe = (last - 1) >> 6;
+        let mut empty: Vec<usize> = Vec::new();
+        for (&stripe_idx, stripe) in self.0.range_mut(first_stripe..=last_stripe) {
+            let base = stripe_idx << 6;
+            let mask = in_word(base, first, last);
+            let cleared = stripe.mask & mask;
+            if cleared == 0 {
+                continue;
+            }
+            stripe.mask &= !mask;
+            if stripe.mask == 0 {
+                empty.push(stripe_idx);
+                continue;
+            }
+            for bit in BitsOf(cleared) {
+                stripe.stamps[bit] = 0;
+            }
+            let mut max = 0u64;
+            for bit in BitsOf(stripe.mask) {
+                max = max.max(stripe.stamps[bit]);
+            }
+            stripe.max = max;
+        }
+        for idx in empty {
+            self.0.remove(&idx);
+        }
+    }
+
+    fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        if first >= last || self.0.is_empty() {
+            return Vec::new();
+        }
+        let first_stripe = first >> 6;
+        let last_stripe = (last - 1) >> 6;
+        let mut out = Vec::new();
+        for (&stripe_idx, stripe) in self.0.range(first_stripe..=last_stripe) {
+            let base = stripe_idx << 6;
+            let bits = stripe.mask & in_word(base, first, last);
+            for bit in BitsOf(bits) {
+                out.push((base + bit, stripe.stamps[bit]));
+            }
+        }
+        out
+    }
+
+    fn all_le(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        if first >= last || self.0.is_empty() {
+            return true;
+        }
+        let first_stripe = first >> 6;
+        let last_stripe = (last - 1) >> 6;
+        for (&stripe_idx, stripe) in self.0.range(first_stripe..=last_stripe) {
+            if ranged != 0 && stripe.max <= ranged {
+                continue;
+            }
+            let base = stripe_idx << 6;
+            let bits = stripe.mask & in_word(base, first, last);
+            for bit in BitsOf(bits) {
+                let page = base + bit;
+                if stripe.stamps[bit] > taken[page - first].max(ranged) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_into_seen(
+        &self,
+        first: usize,
+        last: usize,
+        base_page: usize,
+        from: usize,
+        to: usize,
+        track_start: usize,
+        track_end: usize,
+        seen: &mut [u64],
+        out: &mut Vec<(usize, u64)>,
+    ) {
+        if first >= last || self.0.is_empty() {
+            return;
+        }
+        let first_stripe = first >> 6;
+        let last_stripe = (last - 1) >> 6;
+        for (&stripe_idx, stripe) in self.0.range(first_stripe..=last_stripe) {
+            let base = stripe_idx << 6;
+            let bits = stripe.mask & in_word(base, first, last);
+            for bit in BitsOf(bits) {
+                let page = base + bit;
+                let write = stripe.stamps[bit];
+                let slot = &mut seen[page - base_page];
+                let prev = *slot;
+                if prev >= write || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
+                    continue;
+                }
+                // Keep partial pages dirty: the caller has not taken the rest.
+                if (page * PAGE).max(track_start) >= from && ((page + 1) * PAGE).min(track_end) <= to {
+                    *slot = write;
+                }
+                out.push((page, prev));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&self, page: &usize) -> Option<&u64> {
+        let stripe = self.0.get(&(*page >> 6))?;
+        let idx = *page & 63;
+        ((stripe.mask >> idx) & 1 != 0).then_some(&stripe.stamps[idx])
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, page: &usize) -> bool {
+        self.get(page).is_some()
+    }
+}
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.insert(page, now).unwrap_or(0);
+        let before = self.written.insert(page, now);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -110,6 +277,9 @@ impl Journal {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
     let j = journal();
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
 }
@@ -126,7 +296,8 @@ fn next_asking() -> u64 {
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    base_page: usize,
+    seen: Mutex<Vec<u64>>,
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -146,7 +317,8 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        base_page: first,
+        seen: Mutex::new(vec![0; last - first]),
     })
 }
 
@@ -163,11 +335,7 @@ pub(super) fn forget_journal(first: usize, last: usize, drop_written: bool) {
         return;
     }
     if drop_written {
-        let gone: Vec<usize> = j.written.range(first..last).map(|(&p, _)| p).collect();
-        for p in gone {
-            j.written.remove(&p);
-            j.parts.remove(&p);
-        }
+        j.written.remove_range(first, last);
     }
     if !j.parts.is_empty() {
         if last - first <= j.parts.len() {
@@ -181,8 +349,8 @@ pub(super) fn forget_journal(first: usize, last: usize, drop_written: bool) {
 }
 
 struct Journal {
-    /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    /// Page number → the asking that last found it written, grouped in 4 MiB stripes.
+    written: WrittenPages,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -198,6 +366,10 @@ struct Journal {
     kept: bool,
 }
 
+/// Lock-free mirror of `!JOURNAL.ahead.is_empty()` so callers skip taking
+/// `JOURNAL.read()` to check `ahead` when no batch asking is active.
+static HAS_AHEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -205,7 +377,7 @@ struct Journal {
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    written: BTreeMap::new(),
+    written: WrittenPages::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -298,6 +470,13 @@ fn classify_failed_watch(first: usize, last: usize) {
         MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     if first >= last {
+        return;
+    }
+    let mapped_runs = crate::views::mapped_runs_in_blocks(first, last);
+    if !mapped_runs.is_empty() {
+        for (a, b) in mapped_runs {
+            VIEW_BLOCKS.set_range(a, b);
+        }
         return;
     }
     // SAFETY: plain out struct filled by the OS.
@@ -452,6 +631,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
+    HAS_AHEAD.store(!j.ahead.is_empty(), std::sync::atomic::Ordering::Release);
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -630,9 +810,13 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if !HAS_AHEAD.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
+        HAS_AHEAD.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -796,8 +980,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !asked.is_empty();
-    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = asked;
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+    HAS_AHEAD.store(j.kept, std::sync::atomic::Ordering::Release);
 }
 
 #[cfg(test)]
@@ -816,6 +1001,7 @@ pub(crate) fn ask_once_end() {
         j.kept = false;
         KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
+        HAS_AHEAD.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -823,8 +1009,18 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if !KEPT.load(std::sync::atomic::Ordering::Acquire) || len == 0 {
+        return;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE).min(Bits::MAX_BLOCKS);
+    if first >= last {
+        return;
+    }
+    let end = last.saturating_mul(PAGE);
+    let aliases = elsewhere(at, end.saturating_sub(at));
     let mut j = journal_mut();
-    if !j.kept || len == 0 {
+    if !j.kept {
         return;
     }
     let now = next_asking();
@@ -832,14 +1028,69 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+    for page in first..last {
         j.note(page, WHOLE, now);
     }
-    for (_, others) in elsewhere(at, len) {
+    for (_, others) in aliases {
         for other in others {
             j.note(other / PAGE, WHOLE, now);
         }
     }
+}
+
+/// Notes that `[at, at + len)` (and any aliased views of its physical pages)
+/// was written beside the guards (e.g. DirectStorage via a separate section
+/// window). Records exact 4 KiB sub-page masks in `JOURNAL` without opening
+/// `PAGE_READONLY` guards or acquiring `GUARDS` locks, and returns any aliased
+/// views found so callers can notify placed textures without a second lookup.
+pub(super) fn journal_note_beside(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    let first_block = at / PAGE;
+    let last_block = end.div_ceil(PAGE).min(Bits::MAX_BLOCKS);
+    if first_block >= last_block {
+        return Vec::new();
+    }
+    let clamped_end = end.min(last_block.saturating_mul(PAGE));
+    let first_kp = at / KERNEL_PAGE;
+    let last_kp = clamped_end.div_ceil(KERNEL_PAGE).min(last_block * PARTS);
+    let aliases = elsewhere(at, clamped_end.saturating_sub(at));
+    let mut j = journal_mut();
+    let now = next_asking();
+    if !j.ahead.is_empty() {
+        j.ahead_asked = now;
+    }
+    for block in first_block..last_block {
+        let block_kp = block * PARTS;
+        let lo = first_kp.max(block_kp) - block_kp;
+        let hi = last_kp.min(block_kp + PARTS) - block_kp;
+        let parts = if lo == 0 && hi == PARTS {
+            WHOLE
+        } else {
+            (((1u32 << (hi - lo)) - 1) << lo) as u16
+        };
+        j.note(block, parts, now);
+    }
+    for (block_addr, others) in &aliases {
+        let block = block_addr / PAGE;
+        let block_kp = block * PARTS;
+        let lo = first_kp.max(block_kp).saturating_sub(block_kp).min(PARTS);
+        let hi = last_kp.min(block_kp + PARTS).saturating_sub(block_kp).min(PARTS);
+        if lo >= hi {
+            continue;
+        }
+        let parts = if lo == 0 && hi == PARTS {
+            WHOLE
+        } else {
+            (((1u32 << (hi - lo)) - 1) << lo) as u16
+        };
+        for &other in others {
+            j.note(other / PAGE, parts, now);
+        }
+    }
+    aliases
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -920,12 +1171,15 @@ fn ask_run(
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    if !HAS_AHEAD.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     j.ahead
         .iter()
         .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+        .then(|| (j.ahead_asked, j.written.collect_range(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -937,39 +1191,44 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     writes_with_kind(start, end, guarded).map(|(now, pages, _)| (now, pages))
 }
 
-/// Like [`writes`], additionally reporting whether the range was answered by
-/// view-memory guards (`true`) rather than kernel write-watch (`false`).
-/// Callers that treat write-watched and guarded view memory differently (such
-/// as texture refresh) can query once instead of issuing a failing
-/// `writes(..., false)` before falling back to `writes(..., true)`.
-pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
+/// Ensures `[start, end)` has been asked (from published bits, an active
+/// ahead asking, kernel write-watch, or view guards) and invokes `read` while
+/// holding `JOURNAL` so callers can inspect `j.written` / `j.parts` directly
+/// without intermediate per-page vector allocations.
+fn writes_and<R>(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    read: impl FnOnce(&Journal, u64, bool) -> R,
+) -> Option<R> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
-    // Asked ahead with the submission's other ranges: the journal has it
-    // (always write-watched, since `ask_ahead`/`ask_once` skip view memory).
-    let ahead = |j: &Journal| {
-        j.ahead
-            .iter()
-            .any(|&(a, b)| a <= first && last <= b)
-            .then(|| (j.ahead_asked, of(j), false))
-    };
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
-    }
-    // Read-only since an asking noted it: the bits first, then the journal.
+    // Read-only since an asking noted it: lock-free bits first, then journal.
+    // (`ask_ahead`/`ask_once` skip published ranges, so published never overlaps `j.ahead`.)
     if guarded && published(start, end) {
         #[cfg(feature = "diagnostics")]
         tally(2, 1);
         let j = journal();
-        return Some((next_asking(), of(&j), true));
+        return Some(read(&j, next_asking(), true));
+    }
+    // Asked ahead with the submission's other ranges: the journal has it
+    // (always write-watched, since `ask_ahead`/`ask_once` skip view memory).
+    if HAS_AHEAD.load(std::sync::atomic::Ordering::Acquire) {
+        let j = journal();
+        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            return Some(read(&j, j.ahead_asked, false));
+        }
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    if HAS_AHEAD.load(std::sync::atomic::Ordering::Acquire) {
+        let j = journal();
+        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            return Some(read(&j, j.ahead_asked, false));
+        }
     }
     let mut guards_asked = false;
+    let mut publishable: Vec<usize> = Vec::new();
     // (View memory read-only by our hand, previously guarded view blocks,
     // ordinary non-watched memory, or xmem placeholders: the kernel would
     // refuse `GetWriteWatch`.)
@@ -1013,17 +1272,18 @@ pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Optio
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            let guarded_result = guard_with_publishable(first * PAGE, last * PAGE);
             #[cfg(feature = "diagnostics")]
-            if written.is_some() {
+            if guarded_result.is_some() {
                 slow(guarding.elapsed().as_micros() as u64);
             }
-            match written {
-                Some(pages) => {
+            match guarded_result {
+                Some((written_blocks, pub_blocks)) => {
                     if non_watched_hint {
                         NON_WATCHED.clear_range(first, last);
                     }
-                    pages
+                    publishable = pub_blocks;
+                    written_blocks.into_iter().map(|p| (p, WHOLE)).collect()
                 }
                 None if view_hint => {
                     // Address was reused as ordinary write-watched memory without `title_memory_freed`.
@@ -1037,9 +1297,12 @@ pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Optio
         }
     };
     if pages.is_empty() {
+        if guards_asked && is_light && !publishable.is_empty() {
+            publish(&publishable);
+        }
         // Nothing to note: the others may go on reading.
         let j = journal();
-        return Some((next_asking(), of(&j), guards_asked));
+        return Some(read(&j, next_asking(), guards_asked));
     }
     let answer = {
         let mut j = journal_mut();
@@ -1047,15 +1310,27 @@ pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Optio
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        (now, of(&j), guards_asked)
+        read(&j, now, guards_asked)
     };
-    // Noted: what the guards made clean of it is known by its bits from
+    // Noted: what the guards made clean or held of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
-    if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    if guards_asked && is_light && !publishable.is_empty() {
+        publish(&publishable);
     }
     Some(answer)
+}
+
+/// Like [`writes`], additionally reporting whether the range was answered by
+/// view-memory guards (`true`) rather than kernel write-watch (`false`).
+/// Callers that treat write-watched and guarded view memory differently (such
+/// as texture refresh) can query once instead of issuing a failing
+/// `writes(..., false)` before falling back to `writes(..., true)`.
+pub(crate) fn writes_with_kind(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    writes_and(start, end, guarded, |j, now, is_guarded| {
+        (now, j.written.collect_range(first, last), is_guarded)
+    })
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -1068,20 +1343,21 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
-    let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !HAS_AHEAD.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    if taken.iter().all(|&at| at != 0)
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first])
-    {
+    let j = journal();
+    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return false;
+    }
+    if taken.iter().all(|&at| at != 0) && j.written.all_le(first, last, taken, 0) {
         return true;
     }
     let ranged = ranged();
-    ranged != 0 && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    ranged != 0 && j.written.all_le(first, last, taken, ranged)
 }
 
 impl Tracked {
@@ -1099,44 +1375,60 @@ impl Tracked {
         if from >= to {
             return (Vec::new(), false);
         }
-        let Some((_, pages, is_guarded)) = writes_with_kind(from, to, true) else {
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        let take_parts = crate::toggled!("VICTORY_TAKE_PARTS");
+        let Some((ranges, is_guarded)) = writes_and(from, to, true, |j, _now, is_guarded| {
+            if j.written.is_empty() {
+                return (Vec::new(), is_guarded);
+            }
+            let mut new: Vec<(usize, u64)> = Vec::new();
+            {
+                let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+                j.written.diff_into_seen(
+                    first,
+                    last,
+                    self.base_page,
+                    from,
+                    to,
+                    self.start,
+                    self.end,
+                    &mut seen,
+                    &mut new,
+                );
+            }
+            if new.is_empty() {
+                return (Vec::new(), is_guarded);
+            }
+            // Of a page taken before, the parts written since, where they are
+            // known (`VICTORY_TAKE_PARTS=0`: the page).
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for &(page, last_seen) in &new {
+                let mut parts = if last_seen == 0 || !take_parts {
+                    WHOLE
+                } else {
+                    j.parts_since(page, last_seen)
+                };
+                while parts != 0 {
+                    let first_part = parts.trailing_zeros() as usize;
+                    let past = first_part + (!(parts >> first_part)).trailing_zeros() as usize;
+                    parts &= if past >= PARTS { 0 } else { u16::MAX << past };
+                    let (start, end) = (
+                        (page * PAGE + first_part * KERNEL_PAGE).max(from),
+                        (page * PAGE + past.min(PARTS) * KERNEL_PAGE).min(to),
+                    );
+                    if start >= end {
+                        continue;
+                    }
+                    match ranges.last_mut() {
+                        Some((_, prev_end)) if *prev_end == start => *prev_end = end,
+                        _ => ranges.push((start, end)),
+                    }
+                }
+            }
+            (ranges, is_guarded)
+        }) else {
             return (Vec::new(), false);
         };
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new: Vec<(usize, u64)> = Vec::new();
-        for (page, write) in pages {
-            let last = seen.get(&page).copied();
-            if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
-                continue;
-            }
-            // Keep partial pages dirty: the caller has not taken the rest.
-            if (page * PAGE).max(self.start) >= from
-                && ((page + 1) * PAGE).min(self.end) <= to
-            {
-                seen.insert(page, write);
-            }
-            new.push((page, last.unwrap_or(0)));
-        }
-        // Of a page taken before, the parts written since, where they are
-        // known (`VICTORY_TAKE_PARTS=0`: the page).
-        let parts = if crate::toggled!("VICTORY_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for (&(page, last), &parts) in new.iter().zip(&parts) {
-            let mut parts = if last == 0 { WHOLE } else { parts };
-            while parts != 0 {
-                let first = parts.trailing_zeros() as usize;
-                let past = first + (!(parts >> first)).trailing_zeros() as usize;
-                parts &= if past >= PARTS { 0 } else { u16::MAX << past };
-                let (start, end) = ((page * PAGE + first * KERNEL_PAGE).max(from), (page * PAGE + past.min(PARTS) * KERNEL_PAGE).min(to));
-                if start >= end {
-                    continue;
-                }
-                match ranges.last_mut() {
-                    Some((_, last)) if *last == start => *last = end,
-                    _ => ranges.push((start, end)),
-                }
-            }
-        }
         (ranges, is_guarded)
     }
 }

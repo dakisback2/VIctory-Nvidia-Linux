@@ -19,8 +19,8 @@
 use std::collections::HashMap;
 use std::mem::offset_of;
 #[cfg(windows)]
-use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
+use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, RwLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -60,6 +60,9 @@ pub(crate) struct ComputeHead {
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
+    /// Full 32-byte BLAKE3 hash of `container`.
+    #[cfg(windows)]
+    pub(crate) full_hash: [u8; 32],
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     /// Whether the container's embedded shader name identifies a ped
@@ -68,6 +71,14 @@ pub(crate) struct Shader {
     /// variants get synchronous texture flushing and screen-priority pipeline
     /// wait budgets.
     pub(crate) is_bake: bool,
+    /// Cached compute-shader classifications so pipeline creation avoids
+    /// rescanning containers and reparsing DXIL on duplicate shaders.
+    #[cfg(windows)]
+    pub(crate) is_rt_resolve: bool,
+    #[cfg(windows)]
+    pub(crate) is_activate_rays: bool,
+    #[cfg(windows)]
+    pub(crate) is_builder: bool,
     container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
@@ -83,7 +94,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: RwLock<Option<HashMap<[u8; 32], Arc<Shader>>>> = RwLock::new(None);
 
 /// Whether `bytes` contains the embedded name of a one-shot ped/decoration
 /// texture bake shader (graphics or compute).
@@ -95,6 +106,11 @@ fn is_bake_shader(bytes: &[u8]) -> bool {
         b"DecorationDilate",
     ];
     NAMES.iter().any(|name| bytes.windows(name.len()).any(|w| w == *name))
+}
+
+#[cfg(windows)]
+fn has_name(bytes: &[u8], name: &[u8]) -> bool {
+    bytes.windows(name.len()).any(|w| w == name)
 }
 
 #[cfg(test)]
@@ -110,22 +126,38 @@ fn bake_shader_detection_matches_graphics_and_compute_variants() {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = *full.as_bytes();
+    {
+        let shaders = SHADERS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = shaders.as_ref().and_then(|m| m.get(&key)) {
+            return existing.clone();
+        }
+    }
+    #[cfg(windows)]
+    let compute = stage == "compute";
+    let candidate = Arc::new(Shader {
+        stage,
+        #[cfg(windows)]
+        full_hash: key,
+        hash: full.to_hex()[..16].to_owned(),
+        is_bake: is_bake_shader(bytes),
+        #[cfg(windows)]
+        is_rt_resolve: compute && has_name(bytes, b"CS_RaytracingResolve"),
+        #[cfg(windows)]
+        is_activate_rays: compute && has_name(bytes, b"CS_ScreenProbes_ActivateRays"),
+        #[cfg(windows)]
+        is_builder: compute && is_builder_container(bytes),
+        container: bytes.to_vec(),
+        #[cfg(windows)]
+        ambient: compute.then(|| crate::ambient::role(bytes)).flatten(),
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+    });
+    let mut shaders = SHADERS.write().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                is_bake: is_bake_shader(bytes),
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-            })
-        })
+        .entry(key)
+        .or_insert(candidate)
         .clone()
 }
 
@@ -275,20 +307,22 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     rests: 0,
 });
 
-/// Whether `shaders` are a pipeline of the structure builder.
+/// Whether a compute shader container belongs to the structure builder.
 #[cfg(windows)]
-fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+fn is_builder_container(container: &[u8]) -> bool {
     use victory_shader::{Container, FourCC};
-    let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let Ok(c) = Container::parse(container) else {
         return false;
     };
     c.part(FourCC::DXIL)
         .and_then(|part| victory_shader::native_programs(part.data).ok())
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+}
+
+/// Whether `shaders` are a pipeline of the structure builder.
+#[cfg(windows)]
+fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+    matches!(shaders, [shader] if shader.stage == "compute" && shader.is_builder)
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -307,6 +341,7 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
+#[inline]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
@@ -450,11 +485,23 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
+#[inline]
 pub(crate) fn bound(this: This) {
     if this.is_null() {
         return;
     }
     let p = pipeline(this);
+    // Avoid unconditional atomic `xchg` cache-line invalidation across 16
+    // `victory-thin` workers on every `SetPipelineState` call.
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    bound_first(this, p);
+}
+
+#[cold]
+#[inline(never)]
+fn bound_first(this: This, p: &Pipeline) {
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -468,6 +515,7 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 #[cfg(windows)]
+#[inline]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;

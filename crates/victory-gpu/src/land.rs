@@ -37,7 +37,7 @@ pub(crate) const BLOCK: usize = 64 << 10;
 /// The unit title memory is there or not in.
 const PAGE: usize = 4096;
 /// About this many bytes to a job.
-const JOB: usize = 256 << 10;
+const JOB: usize = 128 << 10;
 
 /// See the file.
 pub(crate) fn on() -> bool {
@@ -53,8 +53,8 @@ fn threads() -> usize {
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
         asked
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 8))
-            .clamp(1, 16)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 3).clamp(2, 16)))
+            .clamp(1, 24)
     })
 }
 
@@ -350,14 +350,14 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes,
-/// card_steps constant slots, send::take, and parallel prelude recording
-/// (`VICTORY_UNDER_THREADS`, up to 8 with this one; zero `VirtualProtect`).
+/// card_steps constant slots, send::take, and snapshot copies
+/// (`VICTORY_UNDER_THREADS`, up to 16 by default on high-core hosts; zero `VirtualProtect`).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let default = std::thread::available_parallelism().map_or(6, |n| (n.get() / 4).clamp(6, 8));
+        let default = std::thread::available_parallelism().map_or(6, |n| (n.get() / 3).clamp(6, 16));
         let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
-        Pool::new("victory-under", threads.clamp(1, 16))
+        Pool::new("victory-under", threads.clamp(1, 24))
     })
     .each(count, f);
 }
@@ -381,22 +381,26 @@ pub(crate) fn each_wide(count: usize, f: &(dyn Fn(usize) + Sync)) {
 pub(crate) fn each_wide_sub(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).clamp(4, 8));
+        let default = std::thread::available_parallelism().map_or(4, |n| (n.get() / 4).clamp(4, 12));
         Pool::new("victory-wide-sub", default)
     })
     .each(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
-/// on this one alone). Those for `records`, the heaps' records copied as
-/// bytes, are others than those for the views picked by index: submissions
-/// wait for the first, lists for the second, and each kept the other waiting.
+/// kept for making descriptors (`VICTORY_VIEW_THREADS`, scales up to 12 for
+/// records and 10 for views on high-core hosts; 1: on this one alone). Those
+/// for `records`, the heaps' records copied as bytes, are others than those
+/// for the views picked by index: submissions wait for the first, lists for
+/// the second, and each kept the other waiting.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let default = std::thread::available_parallelism().map_or(if records { 6usize } else { 4 }, |n| {
+                if records { (n.get() / 4).clamp(6, 12) } else { (n.get() / 4).clamp(4, 10) }
+            });
+            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
@@ -474,6 +478,11 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
 pub(crate) struct Had(Vec<(u64, std::collections::HashMap<(u64, usize), (usize, usize)>)>);
 
 impl Had {
+    /// Whether no earlier fetches are tracked.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Flights from the one behind which `fence` is signalled on are landed
     /// next: what is of no use to them is dropped.
     pub(crate) fn landing(&mut self, fence: u64) {
@@ -523,6 +532,79 @@ fn anytime() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ANYTIME").is_none_or(|v| v != "0"))
 }
 
+/// Per-job landing counters accumulated without shared-cache-line atomics,
+/// then flushed once per job or landing wave.
+#[derive(Default)]
+struct PieceStats {
+    pieces: u64,
+    new_pieces: u64,
+    pages: u64,
+    new_pages: u64,
+    new_blocks: u64,
+    dwords: u64,
+    beside: u64,
+    direct: u64,
+    missing: u64,
+    put_pieces: u64,
+    put_bytes: u64,
+}
+
+impl PieceStats {
+    fn add_assign(&mut self, other: &PieceStats) {
+        self.pieces += other.pieces;
+        self.new_pieces += other.new_pieces;
+        self.pages += other.pages;
+        self.new_pages += other.new_pages;
+        self.new_blocks += other.new_blocks;
+        self.dwords += other.dwords;
+        self.beside += other.beside;
+        self.direct += other.direct;
+        self.missing += other.missing;
+        self.put_pieces += other.put_pieces;
+        self.put_bytes += other.put_bytes;
+    }
+
+    fn flush(&mut self) {
+        let s = std::mem::take(self);
+        if s.pieces == 0 && s.pages == 0 && s.put_pieces == 0 {
+            return;
+        }
+        if s.pieces != 0 {
+            count(stat::PIECES, s.pieces);
+        }
+        if s.new_pieces != 0 {
+            count(stat::NEW_PIECES, s.new_pieces);
+        }
+        if s.pages != 0 {
+            count(stat::PAGES, s.pages);
+        }
+        if s.new_pages != 0 {
+            count(stat::NEW_PAGES, s.new_pages);
+        }
+        if s.new_blocks != 0 {
+            count(stat::NEW_BLOCKS, s.new_blocks);
+        }
+        if s.dwords != 0 {
+            count(stat::DWORDS, s.dwords);
+        }
+        if s.beside != 0 {
+            count(stat::BESIDE, s.beside);
+        }
+        if s.direct != 0 {
+            count(stat::DIRECT, s.direct);
+        }
+        if s.missing != 0 {
+            count(stat::MISSING, s.missing);
+        }
+        if s.put_pieces != 0 {
+            crate::shadow::PUT[0].fetch_add(s.put_pieces, Ordering::Relaxed);
+        }
+        if s.put_bytes != 0 {
+            crate::shadow::PUT[2].fetch_add(s.put_bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 /// What a job wrote beside the guards, to be noted ([`Notes::flush`]).
 #[derive(Default)]
 pub(crate) struct Notes {
@@ -533,6 +615,14 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Per-job piece counters flushed once at batch end or drop.
+    stats: PieceStats,
+}
+
+impl Drop for Notes {
+    fn drop(&mut self) {
+        self.stats.flush();
+    }
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -572,6 +662,7 @@ impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     #[cfg(test)]
     pub(crate) fn flush(&mut self) {
+        self.stats.flush();
         if self.pages.is_empty() {
             return;
         }
@@ -602,7 +693,12 @@ impl Notes {
     /// Flushes a batch of per-job `Notes` from one landing wave in a single
     /// `landed_beside` call and one `Shadow::copied` lock per shadow, avoiding
     /// hundreds of contending `JOURNAL` write locks across landing workers.
-    pub(crate) fn flush_batch(batch: Vec<Notes>) {
+    pub(crate) fn flush_batch(mut batch: Vec<Notes>) {
+        let mut combined_stats = PieceStats::default();
+        for n in &mut batch {
+            combined_stats.add_assign(&std::mem::take(&mut n.stats));
+        }
+        combined_stats.flush();
         let total_pages: usize = batch.iter().map(|n| n.pages.len()).sum();
         if total_pages == 0 {
             return;
@@ -721,8 +817,12 @@ unsafe fn piece_at(
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     let beside_view = if reading.is_some() || beside && anytime() { crate::views::beside(title, end) } else { None };
     let beside = beside_view.as_ref().map(|&(addr, _)| addr);
-    count(stat::PIECES, 1);
-    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
+    notes.stats.pieces += 1;
+    if beside.is_some() {
+        notes.stats.beside += 1;
+    } else {
+        notes.stats.direct += 1;
+    }
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
@@ -737,7 +837,7 @@ unsafe fn piece_at(
             }
         });
         let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+            for_pages(title, parts, |_, _| notes.stats.pages += 1);
             return 0;
         };
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
@@ -800,14 +900,14 @@ unsafe fn piece_at(
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
     }
-    count(stat::NEW_PIECES, u64::from(new_pages > 0));
-    count(stat::PAGES, pages);
-    count(stat::NEW_PAGES, new_pages);
-    count(stat::NEW_BLOCKS, blocks);
-    count(stat::DWORDS, dwords);
-    count(stat::MISSING, missing);
-    crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
-    crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    notes.stats.new_pieces += u64::from(new_pages > 0);
+    notes.stats.pages += pages;
+    notes.stats.new_pages += new_pages;
+    notes.stats.new_blocks += blocks;
+    notes.stats.dwords += dwords;
+    notes.stats.missing += missing;
+    notes.stats.put_pieces += u64::from(dwords > 0);
+    notes.stats.put_bytes += dwords * 4;
     dwords * 4
 }
 

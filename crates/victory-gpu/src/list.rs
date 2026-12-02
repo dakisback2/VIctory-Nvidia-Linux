@@ -285,23 +285,41 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let room = {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        IDLE_MOST.0.saturating_sub(idle.0.len())
+    };
+    let mut ready = Vec::with_capacity(lists.len().min(room));
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if ready.len() >= room || !ran.contains(&i) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        ready.push(Idle(host, bytes));
+    }
+    if ready.is_empty() {
+        return;
+    }
+    let mut overflow = Vec::new();
+    {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
+        for entry in ready {
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + entry.1 <= IDLE_MOST.1 {
+                idle.1 += entry.1;
+                idle.0.push(entry);
+            } else {
+                overflow.push(entry);
+            }
         }
     }
+    // Drop any excess host lists outside the `IDLE` lock.
+    drop(overflow);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut

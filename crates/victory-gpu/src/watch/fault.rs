@@ -2,6 +2,53 @@
 
 use super::*;
 
+/// Invalidates guarded aliases of physical pages written through another VA
+/// (and marks placed textures at those alias VAs due). Under `open_one_view()`
+/// (default), clears `clean` + `PUBLISHED` without `VirtualProtect`.
+fn invalidate_aliases(aliases: &[(usize, Vec<usize>)]) {
+    if aliases.is_empty() {
+        return;
+    }
+    let mut other_blocks: Vec<usize> = Vec::new();
+    let mut other_spans: Vec<(usize, usize)> = Vec::new();
+    let mut mask = 0u64;
+    for (_, others) in aliases {
+        for &other in others {
+            let ob = other / BLOCK;
+            other_spans.push((other, BLOCK));
+            if PROTECTED.any(ob, ob + 1) {
+                other_blocks.push(ob);
+                mask |= 1u64 << guard_shard(ob);
+            }
+        }
+    }
+    if mask != 0 {
+        other_blocks.sort_unstable();
+        other_blocks.dedup();
+        let one = open_one_view();
+        let mut set = GuardSet::lock_timed(mask);
+        let mut to_unguard = Vec::new();
+        for ob in other_blocks {
+            let g = set.for_block_mut(ob);
+            if !g.protected.contains(ob) {
+                continue;
+            }
+            if one {
+                g.clean.remove(ob);
+                g.aliased.insert(ob);
+                PUBLISHED.clear(ob);
+            } else {
+                g.aliased.remove(ob);
+                to_unguard.push(ob);
+            }
+        }
+        if !to_unguard.is_empty() {
+            unguard_set(&mut set, &mut to_unguard);
+        }
+    }
+    crate::descriptor::host::remapped_all(&other_spans);
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
@@ -11,12 +58,20 @@ pub fn writing(at: usize, len: usize) {
     // clamp block range to 128 TiB user space so huge lengths never hang.
     let first = at / BLOCK;
     let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
-    if first < last && (!light() || PROTECTED.any(first, last)) {
+    if first < last {
         let end = last.saturating_mul(BLOCK);
-        let opened = open_range(at, end, true);
-        #[cfg(feature = "diagnostics")]
-        tally(6, opened as u64);
-        let _ = opened;
+        if !light() || PROTECTED.any(first, last) {
+            let opened = open_range(at, end, true);
+            #[cfg(feature = "diagnostics")]
+            tally(6, opened as u64);
+            let _ = opened;
+        }
+        // Even if `[at, end)` itself is unguarded, writing its physical pages
+        // changes any guarded aliases (and placed textures mapped there).
+        let aliases = elsewhere(at, end.saturating_sub(at));
+        if !aliases.is_empty() {
+            invalidate_aliases(&aliases);
+        }
     }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
@@ -64,6 +119,12 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                 g.kernel.push((first, last));
             });
             break;
+        }
+        // Invalidate guarded aliases after `g.kernel` is installed so concurrent
+        // refreshes cannot mark those aliases clean again until Drop.
+        let aliases = elsewhere(at, open_end.saturating_sub(at));
+        if !aliases.is_empty() {
+            invalidate_aliases(&aliases);
         }
     }
     crate::descriptor::host::remapped(at, len);
@@ -116,6 +177,38 @@ pub(crate) fn page_writes() -> u8 {
 /// plain addresses that finished.
 pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether DirectStorage / streaming completions immediately notify placed
+/// texture slots (`VICTORY_STREAM_NOTICE`, on by default; `0` defers to
+/// `VICTORY_PAGE_WRITES`).
+fn stream_notice() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_NOTICE").is_none_or(|v| v != "0"))
+}
+
+/// Lock-free count of `PROTECTED` 64 KiB blocks in `[first, last)`.
+fn protected_count(first: usize, last: usize) -> u64 {
+    let last = last.min(Bits::MAX_BLOCKS);
+    if first >= last || !PROTECTED.any(first, last) {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut block = first;
+    while block < last {
+        if !PROTECTED.piece_present(block) {
+            block = ((block / Bits::PIECE_BLOCKS) + 1)
+                .saturating_mul(Bits::PIECE_BLOCKS)
+                .min(last);
+            continue;
+        }
+        let word = block / 64;
+        let until = ((word + 1) * 64).min(last);
+        let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+        total += u64::from((PROTECTED.word_load(word) & mask).count_ones());
+        block = until;
+    }
+    total
+}
+
 /// The bytes of a write the guards do not see are there: title memory
 /// `[at, at + len)`. `pages`: DirectStorage wrote them into physical pages
 /// through a view of the runtime's own, and this is an address where the
@@ -124,49 +217,57 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// read to a plain address has finished, of which [`writing`] was told
 /// before it began.
 ///
-/// Upstream's c75fdba does the same for its trackers (its `Writing` marks
-/// the pages once more when dropped; page destinations are reported at
-/// each address showing them). Here it is counted always and acted on as
-/// [`page_writes`] says. Called without the runtime's page-table lock;
-/// takes the guards' lock, then, alone, the lock of the ranges kept for
-/// the texture pass.
+/// Notes exact 4 KiB written parts in `JOURNAL` without opening `PAGE_READONLY`
+/// guards or acquiring `GUARDS` locks, eliminating `VirtualProtect` churn
+/// during DirectStorage streaming while preserving full discrete-GPU coherence.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
     }
     let mode = page_writes();
+    let notice = stream_notice();
     let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK).min(Bits::MAX_BLOCKS));
     if pages {
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
-    } else {
-        WRITTEN[3].fetch_add(1, Relaxed);
-        if mode & 4 == 0 {
-            return;
+        let guarded = protected_count(first, last);
+        if guarded != 0 {
+            WRITTEN[2].fetch_add(guarded, Relaxed);
         }
+        if notice {
+            let aliases = journal_note_beside(at, len);
+            crate::descriptor::host::remapped(at, len);
+            if !aliases.is_empty() {
+                let spans: Vec<(usize, usize)> =
+                    aliases.into_iter().flat_map(|(_, others)| others).map(|o| (o, BLOCK)).collect();
+                crate::descriptor::host::remapped_all(&spans);
+            }
+        } else {
+            if mode & 1 != 0 {
+                let _ = journal_note_beside(at, len);
+            }
+            crate::descriptor::host::page_written(at, len);
+        }
+        return;
     }
-    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
-    if PROTECTED.any(first, last) {
-        let mut mask = shards_in(first, last);
-        loop {
-            let mut set = GuardSet::lock(mask);
-            let mut guarded = 0u64;
-            set.for_stripes_mut(first, last, |a, b, g| {
-                guarded += g.protected.range(a..b).count() as u64;
-            });
-            if mode & 1 != 0
-                && guarded != 0
-                && let Err(extra) = try_open_in_set(&mut set, at, end)
-            {
-                mask |= extra;
-                continue;
-            }
-            if pages {
-                WRITTEN[2].fetch_add(guarded, Relaxed);
-            }
-            break;
+    WRITTEN[3].fetch_add(1, Relaxed);
+    if notice {
+        let aliases = journal_note_beside(at, len);
+        crate::descriptor::host::remapped(at, len);
+        if !aliases.is_empty() {
+            let spans: Vec<(usize, usize)> =
+                aliases.into_iter().flat_map(|(_, others)| others).map(|o| (o, BLOCK)).collect();
+            crate::descriptor::host::remapped_all(&spans);
         }
+        return;
+    }
+    if mode & 4 == 0 {
+        return;
+    }
+    if mode & 1 != 0 {
+        let _ = journal_note_beside(at, len);
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
@@ -196,16 +297,35 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         mask |= shards_in(at / BLOCK, (at + n).div_ceil(BLOCK));
     }
     let mut set = GuardSet::lock(mask);
+    let one = open_one_view();
     let mut blocks: Vec<usize> = Vec::new();
+    let mut noted = 0u64;
     for &(at, n) in &ranges {
         let (first, last) = (at / BLOCK, (at + n).div_ceil(BLOCK));
         set.for_stripes_mut(first, last, |a, b, g| {
-            blocks.extend(g.protected.range(a..b));
+            let protected: Vec<usize> = g.protected.range(a..b).collect();
+            for block in protected {
+                noted += 1;
+                if one {
+                    // Keep existing view read-only (zero VirtualProtect); mark
+                    // non-clean + aliased so the next check re-syncs and guards
+                    // the newly mapped alias view too.
+                    g.clean.remove(block);
+                    g.aliased.insert(block);
+                    PUBLISHED.clear(block);
+                } else {
+                    g.aliased.remove(block);
+                    blocks.push(block);
+                }
+            }
         });
     }
     #[cfg(feature = "diagnostics")]
-    ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    unguard_set(&mut set, &mut blocks);
+    ALIASES[2].fetch_add(noted, std::sync::atomic::Ordering::Relaxed);
+    let _ = noted;
+    if !blocks.is_empty() {
+        unguard_set(&mut set, &mut blocks);
+    }
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -531,6 +651,7 @@ pub fn title_memory_remapped_views(entries: &[(usize, usize, usize, u64)]) {
             let first = at / BLOCK;
             let last = at.saturating_add(len).div_ceil(BLOCK).min(Bits::MAX_BLOCKS);
             NON_WATCHED.clear_range(first, last);
+            VIEW_BLOCKS.set_range(first, last);
             clear_reservations(first, last);
             set.for_stripes_mut(first, last, |a, b, g| {
                 let absent: Vec<usize> = g.absent.range(a..b).collect();

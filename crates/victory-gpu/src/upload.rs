@@ -24,6 +24,9 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// For each handed-out block: exclusive end block index of its own
+    /// allocation (`0` when free), so [`block`] never merges adjacent uploads.
+    alloc_end: Vec<usize>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -87,29 +90,48 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
+/// Releases a fresh allocation obtained from [`reserve`] on an error path
+/// before it is registered with `crate::shadow`.
+pub(crate) fn unreserve(at: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    if at != 0 {
+        // SAFETY: `at` is the base address of a fresh `VirtualAlloc2` allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {
             return Some(Upload(Kind::Heap(vec![0; len])));
         }
         let n = len.max(1).div_ceil(BLOCK);
-        let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
-        let (a, first) = match found {
-            Some(place) => place,
-            None => {
-                let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
-                tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
-                (arenas.len() - 1, 0)
-            }
+        let at = {
+            let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+            let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
+            let (a, first) = match found {
+                Some(place) => place,
+                None => {
+                    let blocks = n.max(ARENA / BLOCK);
+                    let at = reserve(blocks * BLOCK)?;
+                    crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
+                    tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
+                    arenas.push(Arena {
+                        at,
+                        taken: vec![false; blocks],
+                        alloc_end: vec![0; blocks],
+                    });
+                    (arenas.len() - 1, 0)
+                }
+            };
+            let arena = &mut arenas[a];
+            arena.taken[first..first + n].fill(true);
+            arena.alloc_end[first..first + n].fill(first + n);
+            arena.at + first * BLOCK
         };
-        let arena = &mut arenas[a];
-        arena.taken[first..first + n].fill(true);
-        let at = arena.at + first * BLOCK;
-        // SAFETY: the blocks are the arena's and nobody else's now.
+        // SAFETY: the blocks are exclusively reserved for this Upload and nobody
+        // else has received `at` yet; zeroing outside `ARENAS` avoids blocking
+        // other command-list recording threads on multi-MiB clears.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
         Some(Upload(Kind::Low(at, len)))
     }
@@ -128,19 +150,21 @@ impl Drop for Upload {
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
-            arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+            let end = first + len.max(1).div_ceil(BLOCK);
+            arena.taken[first..end].fill(false);
+            arena.alloc_end[first..end].fill(0);
         }
     }
 }
 
 /// The block handed out that holds `address`: its start and bytes (whole
-/// [`BLOCK`]s).
+/// [`BLOCK`]s) belonging strictly to that single [`Upload`] allocation.
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     let arena = arenas.iter().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&address))?;
     let first = (address - arena.at) / BLOCK;
-    let n = arena.taken[first..].iter().take_while(|t| **t).count();
-    (n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
+    let end = arena.alloc_end[first];
+    (end > first).then_some((arena.at + first * BLOCK, (end - first) * BLOCK))
 }
 
 #[cfg(test)]
@@ -166,6 +190,22 @@ mod tests {
         let mut d = Upload::new(ARENA + 1).unwrap();
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
+        drop(b);
+    }
+
+    #[test]
+    fn block_does_not_merge_adjacent_uploads() {
+        let mut a = Upload::new(128).unwrap();
+        let mut b = Upload::new(BLOCK + 64).unwrap();
+        let pa = a.start() as usize;
+        let pb = b.start() as usize;
+        assert_eq!(block(pa), Some((pa, BLOCK)));
+        assert_eq!(block(pa + 64), Some((pa, BLOCK)));
+        assert_eq!(block(pb), Some((pb, 2 * BLOCK)));
+        assert_eq!(block(pb + BLOCK + 32), Some((pb + BLOCK, BLOCK)));
+        drop(a);
+        assert_eq!(block(pa), None);
+        assert_eq!(block(pb), Some((pb, 2 * BLOCK)));
         drop(b);
     }
 

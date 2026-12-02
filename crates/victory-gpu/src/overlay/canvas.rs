@@ -878,8 +878,12 @@ impl Canvas {
 
         // Right-side timing & low-percentile rows
         let col_x = 114;
-        let avg_s = format!("AVG {}ms", fmt_ms_compact(snap.avg_ms));
-        self.draw_text(col_x, y + 1, &avg_s, TXT_PRIMARY, 1, true);
+        let timing_s = format!(
+            "AVG {}ms  CUR {}ms",
+            fmt_ms_compact(snap.avg_ms),
+            fmt_ms_compact(snap.cur_ms)
+        );
+        self.draw_text(col_x, y + 1, &timing_s, TXT_PRIMARY, 1, true);
         let p_s = format!(
             "P99 {}  MAX {}ms",
             fmt_ms_compact(snap.p99_ms),
@@ -893,8 +897,8 @@ impl Canvas {
             fmt_fps_short(snap.low_01pct_fps).trim()
         );
         self.draw_text(col_x, y + 15, &low_s, TXT_SECONDARY, 1, true);
-        let cap_s = if snap.target_interval_ms >= 8.0 {
-            let cap = (1000.0 / snap.target_interval_ms).min(999.0);
+        let cap_s = if snap.target_interval_ms >= 1.0 {
+            let cap = (1000.0 / snap.target_interval_ms).min(1000.0);
             format!("P95 {}  CAP {:.0}", fmt_ms_compact(snap.p95_ms), cap)
         } else {
             format!("P95 {}ms", fmt_ms_compact(snap.p95_ms))
@@ -951,26 +955,13 @@ impl Canvas {
     ) {
         let gx = 12;
         let gw = PANEL_W - 24;
-        let max_sample = snap
-            .frame_history
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max);
-        // Quantized graph ceiling so the axis doesn't jitter every frame.
-        let ceil_ms: f32 = if max_sample <= 33.4 {
-            40.0
-        } else if max_sample <= 66.7 {
-            75.0
-        } else if max_sample <= 110.0 {
-            120.0
-        } else {
-            200.0
-        };
+        let ceil_ms = graph_ceil_ms(&snap.frame_history);
+        let (guides, axis_label) = graph_guides(ceil_ms);
 
         let plot_y = if show_header {
-            self.draw_text(gx, y, "FRAMETIME (180F)", TXT_ACCENT, 1, true);
-            let axis = format!("16.7 / 33.3ms  MAX {:.0}ms", ceil_ms);
-            self.draw_text_right(gx + gw, y, &axis, TXT_MUTED, 1, false);
+            let title = format!("FRAMETIME ({}F)", super::metrics::HISTORY_LEN);
+            self.draw_text(gx, y, &title, TXT_ACCENT, 1, true);
+            self.draw_text_right(gx + gw, y, axis_label, TXT_MUTED, 1, false);
             y + 14
         } else {
             y
@@ -979,28 +970,23 @@ impl Canvas {
         self.fill_rect(gx, plot_y, gw, plot_h, BG_INSET);
         self.stroke_rect(gx, plot_y, gw, plot_h, BORDER_SUBTLE);
 
-        // Dashed horizontal guide lines at 16.7ms (60fps), 33.3ms (30fps), 50ms (20fps).
-        for &(ms_line, col) in &[
-            (16.67f32, Color::rgba(64, 228, 132, 95)),
-            (33.33f32, Color::rgba(252, 206, 64, 95)),
-            (50.0f32, Color::rgba(255, 80, 90, 85)),
-        ] {
-            if ms_line < ceil_ms * 0.95 {
-                let frac = (ms_line / ceil_ms).clamp(0.0, 1.0);
-                let ly = plot_y + plot_h - 2 - ((plot_h - 4) as f32 * frac) as u32;
+        // Dashed horizontal guide lines aligned using the exact same rounding as the curve.
+        for &(ms_line, col) in guides {
+            if ms_line < ceil_ms * 0.96 {
+                let ly = frametime_y(ms_line, ceil_ms, plot_y, plot_h);
                 self.hline_dashed(gx + 2, ly, gw - 4, col);
             }
         }
 
         // Plot newest frames right-aligned across the inner width.
         let inner_w = (gw - 4) as usize;
-        let inner_h = (plot_h - 4) as f32;
         let samples = &snap.frame_history;
         if samples.is_empty() || inner_w == 0 {
             return;
         }
         let cols = inner_w;
         let total = samples.len();
+        let bottom_y = plot_y + plot_h.saturating_sub(2);
         let mut prev_y: Option<u32> = None;
         for px in 0..cols {
             let s_idx = (px * super::metrics::HISTORY_LEN) / cols;
@@ -1008,22 +994,22 @@ impl Canvas {
                 continue;
             }
             let idx = s_idx + total - super::metrics::HISTORY_LEN;
-            let ms = samples[idx].clamp(0.0, ceil_ms);
-            let h_px = ((ms / ceil_ms) * inner_h).round() as u32;
+            let raw = samples[idx];
+            let raw_ms = if raw.is_finite() && raw > 0.0 { raw } else { 0.0 };
             let x = gx + 2 + px as u32;
-            let top_y = (plot_y + plot_h - 2).saturating_sub(h_px);
-            let bottom_y = plot_y + plot_h - 2;
+            let top_y = frametime_y(raw_ms, ceil_ms, plot_y, plot_h);
 
-            let line_col = frametime_color(samples[idx]);
+            let line_col = frametime_color(raw_ms);
             let fill_col = Color::rgba(line_col.r, line_col.g, line_col.b, 54);
             if bottom_y > top_y {
                 self.fill_rect(x, top_y, 1, bottom_y - top_y, fill_col);
             }
-            // Connect consecutive heights so spikes render as crisp continuous lines.
+            // Connect consecutive heights inclusively so rising & falling edges
+            // both render as crisp continuous lines.
             if let Some(py) = prev_y {
                 let y0 = py.min(top_y);
                 let y1 = py.max(top_y);
-                self.fill_rect(x, y0, 1, (y1 - y0).max(1), line_col);
+                self.fill_rect(x, y0, 1, y1 - y0 + 1, line_col);
             } else {
                 self.fill_rect(
                     x,
@@ -1032,6 +1018,12 @@ impl Canvas {
                     2.min(bottom_y.saturating_sub(top_y).max(1)),
                     line_col,
                 );
+            }
+            // Mark spikes clipped above the Y-axis ceiling with a crisp 1px cap
+            // inside the top padding row so outliers stay obvious without
+            // crushing steady gameplay into the bottom of the graph.
+            if raw_ms > ceil_ms && plot_y + 1 < top_y {
+                self.fill_rect(x, plot_y + 1, 1, 1, TXT_PRIMARY);
             }
             prev_y = Some(top_y);
         }
@@ -1371,8 +1363,117 @@ fn bottleneck_color(b: Bottleneck) -> Color {
     }
 }
 
+/// Computes a quantized Y-axis ceiling (ms) for the frametime graph from a
+/// robust high percentile (P95 over the newest `HISTORY_LEN` valid samples;
+/// max when fewer than 10 samples exist) so isolated hitch spikes clip cleanly
+/// at the top instead of flattening steady gameplay into the bottom pixels,
+/// while scaling cleanly across 240 FPS (`4.17ms`) through <10 FPS (`>100ms`).
+pub(crate) fn graph_ceil_ms(samples: &[f32]) -> f32 {
+    let mut buf = [0.0f32; super::metrics::HISTORY_LEN];
+    let tail = if samples.len() > super::metrics::HISTORY_LEN {
+        &samples[samples.len() - super::metrics::HISTORY_LEN..]
+    } else {
+        samples
+    };
+    let mut n = 0usize;
+    for &v in tail {
+        if v.is_finite() && v > 0.0 {
+            buf[n] = v;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 40.0;
+    }
+    let valid = &mut buf[..n];
+    valid.sort_by(f32::total_cmp);
+    let ref_ms = if n < 10 {
+        valid[n - 1]
+    } else {
+        let idx = ((0.95 * (n - 1) as f64).ceil() as usize).min(n - 1);
+        valid[idx]
+    };
+
+    if ref_ms <= 6.5 {
+        10.0
+    } else if ref_ms <= 14.5 {
+        20.0
+    } else if ref_ms <= 28.0 {
+        40.0
+    } else if ref_ms <= 38.0 {
+        50.0
+    } else if ref_ms <= 62.0 {
+        75.0
+    } else if ref_ms <= 100.0 {
+        120.0
+    } else {
+        200.0
+    }
+}
+
+/// Maps a frametime `ms` onto a pixel Y coordinate inside a plot box
+/// `(plot_y, plot_h)` with 2px inner padding (`plot_y + 2` at `ceil_ms` down
+/// to `plot_y + plot_h - 2` at `0 ms`). Shared by both guide lines and plotted
+/// frame points so steady frametimes land pixel-exact on their reference lines.
+pub(crate) fn frametime_y(ms: f32, ceil_ms: f32, plot_y: u32, plot_h: u32) -> u32 {
+    let bottom_y = plot_y + plot_h.saturating_sub(2);
+    let inner_h = plot_h.saturating_sub(4) as f32;
+    if !ms.is_finite() || ms <= 0.0 || !ceil_ms.is_finite() || ceil_ms <= 0.0 || inner_h <= 0.0 {
+        return bottom_y;
+    }
+    let frac = (ms / ceil_ms).clamp(0.0, 1.0);
+    let h_px = (frac * inner_h).round() as u32;
+    bottom_y.saturating_sub(h_px)
+}
+
+fn graph_guides(ceil_ms: f32) -> (&'static [(f32, Color)], &'static str) {
+    const G_10: &[(f32, Color)] = &[
+        (4.167, Color::rgba(58, 198, 250, 95)),
+        (8.333, Color::rgba(64, 228, 132, 95)),
+    ];
+    const G_20: &[(f32, Color)] = &[
+        (8.333, Color::rgba(58, 198, 250, 95)),
+        (16.667, Color::rgba(64, 228, 132, 95)),
+    ];
+    const G_40_50: &[(f32, Color)] = &[
+        (16.667, Color::rgba(64, 228, 132, 95)),
+        (33.333, Color::rgba(252, 206, 64, 95)),
+    ];
+    const G_75: &[(f32, Color)] = &[
+        (16.667, Color::rgba(64, 228, 132, 95)),
+        (33.333, Color::rgba(252, 206, 64, 95)),
+        (50.0, Color::rgba(255, 80, 90, 85)),
+    ];
+    const G_120: &[(f32, Color)] = &[
+        (33.333, Color::rgba(252, 206, 64, 95)),
+        (50.0, Color::rgba(255, 140, 58, 90)),
+        (80.0, Color::rgba(255, 80, 90, 85)),
+    ];
+    const G_200: &[(f32, Color)] = &[
+        (33.333, Color::rgba(252, 206, 64, 95)),
+        (80.0, Color::rgba(255, 140, 58, 90)),
+        (150.0, Color::rgba(255, 80, 90, 85)),
+    ];
+
+    if ceil_ms <= 10.5 {
+        (G_10, "4.2 / 8.3ms  Y:10ms")
+    } else if ceil_ms <= 20.5 {
+        (G_20, "8.3 / 16.7ms  Y:20ms")
+    } else if ceil_ms <= 40.5 {
+        (G_40_50, "16.7 / 33.3ms  Y:40ms")
+    } else if ceil_ms <= 50.5 {
+        (G_40_50, "16.7 / 33.3ms  Y:50ms")
+    } else if ceil_ms <= 75.5 {
+        (G_75, "16.7/33.3/50  Y:75ms")
+    } else if ceil_ms <= 120.5 {
+        (G_120, "33.3/50/80  Y:120ms")
+    } else {
+        (G_200, "33.3/80/150  Y:200ms")
+    }
+}
+
 fn fps_color(fps: f64, target_interval_ms: f64) -> Color {
-    let target_fps = if target_interval_ms >= 8.0 {
+    let target_fps = if target_interval_ms >= 1.0 {
         1000.0 / target_interval_ms
     } else {
         60.0
@@ -1475,7 +1576,9 @@ fn fmt_fps_short(fps: f64) -> String {
     } else {
         0.0
     };
-    if fps >= 100.0 {
+    // Threshold at 99.95 (not 100.0) so 99.96 rounds to " 100" (4 chars)
+    // instead of overflowing to "100.0" (5 chars) and colliding with labels.
+    if fps >= 99.95 {
         format!("{:4.0}", fps)
     } else {
         format!("{:4.1}", fps)
@@ -1488,10 +1591,15 @@ fn fmt_ms_compact(ms: f64) -> String {
     } else {
         0.0
     };
-    if ms >= 100.0 {
+    // Fixed 4-character width across 0..=9999 ms with 2 decimals below 10 ms
+    // so 240/144/120 FPS frametimes show exact "4.17"/"6.94"/"8.33" instead of
+    // rounded " 4.2"/" 6.9"/" 8.3", and 9.996/99.96 never overflow to 5 chars.
+    if ms >= 99.95 {
         format!("{:4.0}", ms)
-    } else {
+    } else if ms >= 9.995 {
         format!("{:4.1}", ms)
+    } else {
+        format!("{:4.2}", ms)
     }
 }
 
@@ -1546,7 +1654,9 @@ fn truncate_ascii(s: &str, max_chars: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overlay::metrics::{FrameSample, MemorySnapshot, MetricsTracker, SystemTelemetry};
+    use crate::overlay::metrics::{
+        FrameSample, HISTORY_LEN, MemorySnapshot, MetricsTracker, SystemTelemetry,
+    };
 
     fn sample_snapshot() -> OverlaySnapshot {
         let mut tracker = MetricsTracker::new();
@@ -1652,6 +1762,7 @@ mod tests {
             gpu_name: "AMD Radeon RX 7900 XTX (RADV NAVI31 Super Long Adapter Name)".to_owned(),
             total_frames: 9_999_999,
             fps: 9999.9,
+            cur_ms: 9999.9,
             avg_ms: 9999.9,
             p95_ms: 9999.9,
             p99_ms: 9999.9,
@@ -1889,7 +2000,7 @@ mod tests {
     fn dirty_rect_graph_only_update_matches_full_render_bit_for_bit() {
         let snap1 = sample_snapshot();
         let mut snap2 = snap1.clone();
-        snap2.frame_history = (0..180)
+        snap2.frame_history = (0..HISTORY_LEN)
             .map(|i| if i % 19 == 0 { 145.0 } else { 28.0 + (i % 7) as f32 })
             .collect();
 
@@ -1958,5 +2069,179 @@ mod tests {
         let extreme = extreme_snapshot();
         let (w2, h2) = canvas.render(&extreme, OverlayMode::Full);
         assert_eq!((w2, h2), (PANEL_W, FULL_H));
+    }
+
+    #[test]
+    fn frametime_and_fps_formatting_covers_4_17_to_9999_ms_without_width_overflow() {
+        let ms_cases = [
+            (0.0, "0.00"),
+            (1000.0 / 240.0, "4.17"),
+            (1000.0 / 144.0, "6.94"),
+            (1000.0 / 120.0, "8.33"),
+            (9.994, "9.99"),
+            (9.996, "10.0"),
+            (10.0, "10.0"),
+            (1000.0 / 60.0, "16.7"),
+            (1000.0 / 30.0, "33.3"),
+            (99.94, "99.9"),
+            (99.96, " 100"),
+            (100.0, " 100"),
+            (620.3, " 620"),
+            (9999.0, "9999"),
+            (50_000.0, "9999"),
+            (-5.0, "0.00"),
+            (f64::NAN, "0.00"),
+            (f64::INFINITY, "0.00"),
+        ];
+        for (input, expected) in ms_cases {
+            let s = fmt_ms_compact(input);
+            assert_eq!(s, expected, "fmt_ms_compact({input})");
+            assert_eq!(s.len(), 4, "fmt_ms_compact({input}) width != 4: {s:?}");
+        }
+
+        let fps_cases = [
+            (0.0, " 0.0"),
+            (13.8, "13.8"),
+            (30.0, "30.0"),
+            (60.0, "60.0"),
+            (99.94, "99.9"),
+            (99.96, " 100"),
+            (100.0, " 100"),
+            (144.0, " 144"),
+            (240.0, " 240"),
+            (9999.0, "9999"),
+            (f64::NAN, " 0.0"),
+        ];
+        for (input, expected) in fps_cases {
+            let s = fmt_fps_short(input);
+            assert_eq!(s, expected, "fmt_fps_short({input})");
+            assert_eq!(s.len(), 4, "fmt_fps_short({input}) width != 4: {s:?}");
+        }
+
+        // Verify the 99.96 FPS boundary never overflows into the AVG column.
+        let mut snap = sample_snapshot();
+        snap.fps = 99.96;
+        snap.avg_ms = 10.004;
+        snap.cur_ms = 9.996;
+        let mut canvas = Canvas::new();
+        canvas.render(&snap, OverlayMode::Full);
+        assert_no_clip_or_overlap(&canvas, "boundary-99.96fps");
+    }
+
+    #[test]
+    fn graph_y_scaling_guides_and_spike_clipping_across_30_to_240_fps() {
+        // Empty / invalid samples default to 40 ms.
+        assert_eq!(graph_ceil_ms(&[]), 40.0);
+        assert_eq!(graph_ceil_ms(&[f32::NAN, -1.0, 0.0]), 40.0);
+
+        // Steady frametimes across 30/60/100/144/240 FPS plus low-FPS tiers.
+        let cases: &[(f32, f32, &str)] = &[
+            (1000.0 / 240.0, 10.0, "Y:10ms"),
+            (1000.0 / 144.0, 20.0, "Y:20ms"),
+            (10.0, 20.0, "Y:20ms"),
+            (1000.0 / 60.0, 40.0, "Y:40ms"),
+            (33.8, 50.0, "Y:50ms"), // 30 FPS with normal +0.5ms jitter stays at 50ms, not 75ms
+            (50.0, 75.0, "Y:75ms"),
+            (83.3, 120.0, "Y:120ms"),
+            (120.0, 200.0, "Y:200ms"),
+        ];
+        for &(ms, expected_ceil, expected_axis) in cases {
+            let hist = vec![ms; HISTORY_LEN];
+            assert_eq!(graph_ceil_ms(&hist), expected_ceil, "steady {ms}ms");
+            let (_, axis) = graph_guides(expected_ceil);
+            assert!(
+                axis.contains(expected_axis),
+                "axis {axis:?} missing {expected_axis}"
+            );
+        }
+
+        // Isolated huge hitches must NOT collapse steady 30 FPS or 240 FPS scaling to 200 ms.
+        let mut steady_30_with_hitches = vec![33.33f32; HISTORY_LEN];
+        steady_30_with_hitches[50] = 620.0;
+        steady_30_with_hitches[200] = 549.0;
+        assert_eq!(graph_ceil_ms(&steady_30_with_hitches), 50.0);
+
+        let mut steady_240_with_hitches = vec![4.167f32; HISTORY_LEN];
+        steady_240_with_hitches[80] = 90.0;
+        steady_240_with_hitches[160] = 120.0;
+        assert_eq!(graph_ceil_ms(&steady_240_with_hitches), 10.0);
+
+        // frametime_y must be monotonic (higher ms -> smaller Y), bounded, and NaN-safe.
+        let plot_y = FULL_GRAPH_Y + 14;
+        let plot_h = FULL_GRAPH_PLOT_H;
+        let y_zero = frametime_y(0.0, 40.0, plot_y, plot_h);
+        let y_16 = frametime_y(16.67, 40.0, plot_y, plot_h);
+        let y_33 = frametime_y(33.33, 40.0, plot_y, plot_h);
+        let y_ceil = frametime_y(40.0, 40.0, plot_y, plot_h);
+        let y_over = frametime_y(500.0, 40.0, plot_y, plot_h);
+        assert_eq!(y_zero, plot_y + plot_h - 2);
+        assert_eq!(y_ceil, plot_y + 2);
+        assert_eq!(y_over, plot_y + 2);
+        assert!(y_zero > y_16 && y_16 > y_33 && y_33 > y_ceil);
+        assert_eq!(frametime_y(f32::NAN, 40.0, plot_y, plot_h), y_zero);
+
+        // Render full overlay at 30/60/100/144/240 FPS and verify CAP, CUR/AVG, axis label,
+        // zero text collisions, and clipped spike top-cap pixel rendering.
+        let mut canvas = Canvas::new();
+        for (fps, expected_ms, expected_cap, expected_axis) in [
+            (30.0, "33.3ms", "CAP 30", "Y:50ms"),
+            (60.0, "16.7ms", "CAP 60", "Y:40ms"),
+            (100.0, "10.0ms", "CAP 100", "Y:20ms"),
+            (144.0, "6.94ms", "CAP 144", "Y:20ms"),
+            (240.0, "4.17ms", "CAP 240", "Y:10ms"),
+        ] {
+            let interval = 1000.0 / fps;
+            let mut tracker = MetricsTracker::new();
+            for i in 0..HISTORY_LEN {
+                // One clipped spike in the middle to verify spike marker + robust Y scale.
+                let frame_ms = if i == 120 { 150.0 } else { interval };
+                tracker.push(FrameSample {
+                    frame_ms,
+                    target_interval_ms: interval,
+                    ..Default::default()
+                });
+            }
+            let snap = tracker.snapshot(
+                (2560, 1440),
+                MemorySnapshot::default(),
+                SystemTelemetry::default(),
+            );
+            canvas.render(&snap, OverlayMode::Full);
+            assert_no_clip_or_overlap(&canvas, &format!("full-{fps}fps"));
+
+            let texts: Vec<&str> = canvas.placed_texts.iter().map(|t| t.4.as_str()).collect();
+            assert!(
+                texts.iter().any(|t| t.contains(expected_cap)),
+                "{fps} FPS missing {expected_cap} in {texts:?}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains(&format!("CUR {expected_ms}"))),
+                "{fps} FPS missing CUR {expected_ms} in {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains(expected_axis)),
+                "{fps} FPS missing {expected_axis} in {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("MAX 200ms")),
+                "{fps} FPS must not render contradictory MAX 200ms header"
+            );
+
+            // Clipped spike at i=120 must render a bright white cap tick at plot_y + 1.
+            let cap_row = ((plot_y + 1) * MAX_TEX_W) as usize;
+            let bytes = canvas.bytes();
+            let white_caps = (14..PANEL_W - 14)
+                .filter(|&x| {
+                    let off = (cap_row + x as usize) * 4;
+                    bytes[off] > 200 && bytes[off + 1] > 200 && bytes[off + 2] > 200
+                })
+                .count();
+            assert!(
+                white_caps >= 1,
+                "{fps} FPS clipped 150ms spike did not render top cap marker"
+            );
+        }
     }
 }

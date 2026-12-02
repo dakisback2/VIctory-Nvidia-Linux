@@ -6,12 +6,12 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 /// Number of recent presented frames retained for rolling percentiles and the
-/// live frame-time sparkline.
-pub(crate) const HISTORY_LEN: usize = 180;
+/// live frame-time sparkline (covers a full 1.0 s window even at 240 FPS).
+pub(crate) const HISTORY_LEN: usize = 240;
 
-/// Number of recent frames used for fast-reacting bottleneck diagnosis (~1 s
-/// at 30 FPS, ~0.5 s at 60 FPS).
-const DIAG_WINDOW: usize = 30;
+/// Rolling wall-clock window (milliseconds) used for responsive FPS, average
+/// frametime, and pipeline breakdown averages (1.0 s, matching `Meter::frame`).
+pub(crate) const AVG_WINDOW_MS: f64 = 1_000.0;
 
 /// Consecutive diagnosis ticks a non-urgent bottleneck must win before replacing
 /// the displayed badge (prevents flickering on single outlier frames).
@@ -204,6 +204,8 @@ pub(crate) struct OverlaySnapshot {
     pub(crate) gpu_name: String,
     pub(crate) total_frames: u64,
     pub(crate) fps: f64,
+    /// Most recent valid presented frame interval (milliseconds).
+    pub(crate) cur_ms: f64,
     pub(crate) avg_ms: f64,
     pub(crate) p95_ms: f64,
     pub(crate) p99_ms: f64,
@@ -265,6 +267,7 @@ impl Default for OverlaySnapshot {
             gpu_name: String::new(),
             total_frames: 0,
             fps: 0.0,
+            cur_ms: 0.0,
             avg_ms: 0.0,
             p95_ms: 0.0,
             p99_ms: 0.0,
@@ -385,7 +388,7 @@ pub(crate) struct MetricsTracker {
     history: VecDeque<FrameSample>,
     hitches: VecDeque<u64>,
     last_hitch: Option<(f64, u64)>,
-    sim_now_ms: u64,
+    sim_now_us: u64,
     total_frames: u64,
     active_bottleneck: Bottleneck,
     candidate_bottleneck: Bottleneck,
@@ -398,7 +401,7 @@ impl MetricsTracker {
             history: VecDeque::with_capacity(HISTORY_LEN),
             hitches: VecDeque::new(),
             last_hitch: None,
-            sim_now_ms: 0,
+            sim_now_us: 0,
             total_frames: 0,
             active_bottleneck: Bottleneck::WarmingUp,
             candidate_bottleneck: Bottleneck::WarmingUp,
@@ -406,16 +409,22 @@ impl MetricsTracker {
         }
     }
 
+    /// Whether at least one valid positive frame-time sample has been recorded.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn has_samples(&self) -> bool {
+        !self.history.is_empty()
+    }
+
     /// Pushes one presented frame sample using an internal synthetic clock
     /// advanced by `sample.frame_ms` (convenient for deterministic unit tests).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push(&mut self, sample: FrameSample) {
         if sample.frame_ms.is_finite() && sample.frame_ms > 0.0 {
-            self.sim_now_ms = self
-                .sim_now_ms
-                .saturating_add(sample.frame_ms.round() as u64);
+            self.sim_now_us = self
+                .sim_now_us
+                .saturating_add((sample.frame_ms * 1000.0).round() as u64);
         }
-        self.push_at(sample, self.sim_now_ms);
+        self.push_at(sample, self.sim_now_us / 1000);
     }
 
     /// Pushes one presented frame sample stamped with monotonic time `now_ms`.
@@ -474,7 +483,7 @@ impl MetricsTracker {
         memory: MemorySnapshot,
         sys: SystemTelemetry,
     ) -> OverlaySnapshot {
-        let now_ms = self.sim_now_ms;
+        let now_ms = self.sim_now_us / 1000;
         self.snapshot_at(resolution, memory, sys, now_ms)
     }
 
@@ -508,7 +517,7 @@ impl MetricsTracker {
             return snap;
         }
 
-        // Percentiles, worst frame, and stutter counts over the full history window (180 frames).
+        // Percentiles, worst frame, and stutter counts over the full history window (HISTORY_LEN).
         let mut sorted_ms: Vec<f64> = self.history.iter().map(|s| s.frame_ms).collect();
         sorted_ms.sort_by(|a, b| a.total_cmp(b));
         let n_all = sorted_ms.len();
@@ -519,14 +528,26 @@ impl MetricsTracker {
         let p999_ms = percentile_sorted(&sorted_ms, 99.9);
         snap.low_1pct_fps = ms_to_fps(snap.p99_ms);
         snap.low_01pct_fps = ms_to_fps(p999_ms);
-        let stutter_thresh = (median_ms * 2.0).max(25.0);
+        // Scale stutter threshold with frame rate so 2x+ spikes at 100-240 FPS
+        // are caught while ignoring small sub-8ms micro-jitter.
+        let stutter_thresh = (median_ms * 2.0).max(median_ms + 8.0);
         snap.stutters = sorted_ms
             .iter()
             .filter(|&&ms| ms > stutter_thresh)
             .count() as u32;
 
-        // Responsive averages over the newest DIAG_WINDOW frames.
-        let diag_len = self.history.len().min(DIAG_WINDOW);
+        // Responsive wall-clock window (~1.0 s, matching `Meter::frame`) for
+        // FPS, average frametime, and pipeline breakdown averages across the
+        // full 10..240 FPS range.
+        let mut diag_len = 0usize;
+        let mut window_ms = 0.0f64;
+        for s in self.history.iter().rev() {
+            diag_len += 1;
+            window_ms += s.frame_ms;
+            if window_ms >= AVG_WINDOW_MS {
+                break;
+            }
+        }
         let start = self.history.len() - diag_len;
         let d = diag_len as f64;
 
@@ -583,6 +604,7 @@ impl MetricsTracker {
         }
 
         let latest = self.history.back().copied().unwrap_or_default();
+        snap.cur_ms = latest.frame_ms;
         snap.avg_ms = sum_frame / d;
         snap.fps = ms_to_fps(snap.avg_ms);
         snap.target_interval_ms = latest.target_interval_ms;
@@ -628,7 +650,10 @@ impl MetricsTracker {
         snap.hwrt_tlas_per_frame = sum_tlas as f64 / d;
         snap.hwrt_prep_ms = sum_rt_prep / d;
 
-        let (raw, raw_detail, raw_tag) = classify_raw(&snap, diag_len);
+        // Pass total retained history length so a single >1 s loading hitch
+        // (where the 1 s averaging window holds 1 frame) never reverts back to
+        // WarmingUp mid-gameplay.
+        let (raw, raw_detail, raw_tag) = classify_raw(&snap, self.history.len());
         let chosen = self.apply_hysteresis(raw);
         if chosen == raw {
             snap.bottleneck = chosen;
@@ -744,9 +769,9 @@ pub(crate) fn classify_raw(snap: &OverlaySnapshot, samples: usize) -> (Bottlenec
     let idle_behind_ratio = (snap.gpu_idle_behind_ms / frame).clamp(0.0, 1.0);
     let idle_game_ratio = (snap.gpu_idle_game_ms / frame).clamp(0.0, 1.0);
 
-    // 4. Clean frame-rate cap / VSync / SetFrameIntervalX pacing.
-    if snap.target_interval_ms >= 8.0 {
-        let tol = (snap.target_interval_ms * 0.08).max(1.8);
+    // 4. Clean frame-rate cap / VSync / SetFrameIntervalX pacing (supports up to 1000 FPS).
+    if snap.target_interval_ms >= 1.0 {
+        let tol = (snap.target_interval_ms * 0.08).max(0.4);
         let near_cap = (snap.avg_ms - snap.target_interval_ms).abs() <= tol;
         let hw_low = !sys.has_gpu_hw || sys.gpu_util_pct < 85.0;
         if near_cap && snap.gpu_busy_pct < 82.0 && hw_low && submit_ratio < 0.55 {
@@ -838,10 +863,15 @@ fn describe_bottleneck(kind: Bottleneck, snap: &OverlaySnapshot) -> (String, Str
         ),
         Bottleneck::FramePaced => {
             let cap_fps = ms_to_fps(snap.target_interval_ms);
+            let target_s = if snap.target_interval_ms < 9.995 {
+                format!("{:.2}ms", snap.target_interval_ms)
+            } else {
+                format!("{:.1}ms", snap.target_interval_ms)
+            };
             (
                 format!(
-                    "Paced at {:.0} FPS ({:.1}ms) | GPU {:.0}% | Sub {:.0}%",
-                    cap_fps, snap.target_interval_ms, snap.gpu_busy_pct, submit_pct
+                    "Paced at {:.0} FPS ({target_s}) | GPU {:.0}% | Sub {:.0}%",
+                    cap_fps, snap.gpu_busy_pct, submit_pct
                 ),
                 format!("{:.0} FPS CAP", cap_fps),
             )
@@ -1120,21 +1150,29 @@ mod tests {
         tracker.push(steady_sample(0.0));
         tracker.push(steady_sample(f64::NAN));
         tracker.push(steady_sample(-5.0));
+        assert!(!tracker.has_samples());
         let empty =
             tracker.snapshot((2560, 1440), MemorySnapshot::default(), SystemTelemetry::default());
         assert_eq!(empty.fps, 0.0);
         assert_eq!(empty.bottleneck, Bottleneck::WarmingUp);
 
-        // Push 220 frames (exceeds HISTORY_LEN=180) with 2 big spikes in the newest 180.
-        for i in 0..220 {
-            let ms = if i == 100 || i == 150 { 100.0 } else { 16.67 };
+        // Push HISTORY_LEN + 40 frames (tests ring wraparound) with 3 big spikes
+        // (> 1% of 240 frames) in the newest HISTORY_LEN window.
+        let total_push = HISTORY_LEN + 40;
+        for i in 0..total_push {
+            let ms = if i == 100 || i == 150 || i == 180 {
+                100.0
+            } else {
+                16.67
+            };
             tracker.push(steady_sample(ms));
         }
         let snap =
             tracker.snapshot((2560, 1440), MemorySnapshot::default(), SystemTelemetry::default());
         assert_eq!(snap.frame_history.len(), HISTORY_LEN);
-        assert_eq!(snap.stutters, 2);
-        assert_eq!(snap.hitches_10s, 2);
+        assert_eq!(snap.stutters, 3);
+        assert_eq!(snap.hitches_10s, 3);
+        assert!((snap.cur_ms - 16.67).abs() < 0.01);
         assert!((snap.worst_ms - 100.0).abs() < 0.01);
         assert!((snap.last_hitch_ms - 100.0).abs() < 0.01);
         assert!(snap.last_hitch_ago_s.is_some());
@@ -1404,8 +1442,8 @@ mod tests {
             Bottleneck::GpuBound
         );
 
-        // Switch underlying workload to CpuGameBound.
-        for _ in 0..DIAG_WINDOW {
+        // Switch underlying workload to CpuGameBound (>1 s of 45ms frames flushes the 1 s window).
+        for _ in 0..30 {
             tracker.push(FrameSample {
                 frame_ms: 45.0,
                 target_interval_ms: 16.67,
@@ -1525,5 +1563,135 @@ unknown_key=123
             "RX 9070 XT (RADV GFX1201)"
         );
         assert!(!cpu_brand_name().is_empty());
+    }
+
+    #[test]
+    fn accurate_frametimes_fps_agreement_and_frame_paced_across_30_to_240_fps() {
+        for (target_fps, expected_detail_ms) in [
+            (30.0, "33.3ms"),
+            (60.0, "16.7ms"),
+            (100.0, "10.0ms"),
+            (144.0, "6.94ms"),
+            (240.0, "4.17ms"),
+        ] {
+            let interval_ms = 1000.0 / target_fps;
+            let mut tracker = MetricsTracker::new();
+            for _ in 0..HISTORY_LEN {
+                tracker.push(FrameSample {
+                    frame_ms: interval_ms,
+                    target_interval_ms: interval_ms,
+                    submit_busy_ms: interval_ms * 0.15,
+                    gpu_idle_ms: interval_ms * 0.60,
+                    gpu_idle_behind_us_ms: interval_ms * 0.05,
+                    ..Default::default()
+                });
+            }
+            let snap = tracker.snapshot(
+                (2560, 1440),
+                MemorySnapshot::default(),
+                SystemTelemetry::default(),
+            );
+            assert!(
+                (snap.avg_ms - interval_ms).abs() < 1e-4,
+                "{target_fps} FPS avg_ms={}",
+                snap.avg_ms
+            );
+            assert!(
+                (snap.cur_ms - interval_ms).abs() < 1e-4,
+                "{target_fps} FPS cur_ms={}",
+                snap.cur_ms
+            );
+            assert!(
+                (snap.fps - target_fps).abs() < 1e-3,
+                "{target_fps} FPS got {}",
+                snap.fps
+            );
+            assert!(
+                (snap.fps * snap.avg_ms - 1000.0).abs() < 1e-6,
+                "{target_fps} FPS/ms mismatch: fps={} avg_ms={}",
+                snap.fps,
+                snap.avg_ms
+            );
+            assert!(
+                (snap.low_1pct_fps * snap.p99_ms - 1000.0).abs() < 1e-6,
+                "{target_fps} 1%L/p99 mismatch"
+            );
+            assert_eq!(snap.stutters, 0, "{target_fps} FPS steady had stutters");
+            assert_eq!(
+                snap.bottleneck,
+                Bottleneck::FramePaced,
+                "{target_fps} FPS should classify as FramePaced"
+            );
+            assert!(
+                snap.bottleneck_detail.contains(expected_detail_ms),
+                "{target_fps} FPS detail {:?} missing {expected_detail_ms}",
+                snap.bottleneck_detail
+            );
+        }
+    }
+
+    #[test]
+    fn wall_clock_window_recovers_after_hitch_and_detects_high_fps_stutters() {
+        let mut tracker = MetricsTracker::new();
+        // Establish steady 20 FPS (50 ms) GPU-bound baseline.
+        for _ in 0..20 {
+            tracker.push(FrameSample {
+                frame_ms: 50.0,
+                submit_busy_ms: 15.0,
+                gpu_idle_ms: 1.0,
+                waits_for_gpu_ms: 20.0,
+                ..Default::default()
+            });
+        }
+        let base =
+            tracker.snapshot((2560, 1440), MemorySnapshot::default(), SystemTelemetry::default());
+        assert_eq!(base.bottleneck, Bottleneck::GpuBound);
+
+        // Inject a 1200 ms loading hitch (> AVG_WINDOW_MS so the 1 s window holds 1 frame).
+        // Must accurately reflect the hitch without reverting bottleneck to WarmingUp.
+        tracker.push(FrameSample {
+            frame_ms: 1200.0,
+            submit_busy_ms: 150.0,
+            gpu_idle_ms: 1000.0,
+            ..Default::default()
+        });
+        let during =
+            tracker.snapshot((2560, 1440), MemorySnapshot::default(), SystemTelemetry::default());
+        assert!((during.cur_ms - 1200.0).abs() < 0.01);
+        assert!((during.avg_ms - 1200.0).abs() < 0.01);
+        assert!((during.fps * during.avg_ms - 1000.0).abs() < 1e-6);
+        assert_eq!(during.hitches_10s, 1);
+        assert_ne!(during.bottleneck, Bottleneck::WarmingUp);
+
+        // After 1.0 s (20 frames at 50 ms), FPS/AVG completely recover while
+        // worst_ms & hitches_10s still retain the spike.
+        for _ in 0..20 {
+            tracker.push(FrameSample {
+                frame_ms: 50.0,
+                submit_busy_ms: 15.0,
+                gpu_idle_ms: 1.0,
+                waits_for_gpu_ms: 20.0,
+                ..Default::default()
+            });
+        }
+        let recovered =
+            tracker.snapshot((2560, 1440), MemorySnapshot::default(), SystemTelemetry::default());
+        assert!((recovered.cur_ms - 50.0).abs() < 0.01);
+        assert!((recovered.avg_ms - 50.0).abs() < 0.01);
+        assert!((recovered.fps - 20.0).abs() < 0.01);
+        assert!((recovered.worst_ms - 1200.0).abs() < 0.01);
+        assert_eq!(recovered.hitches_10s, 1);
+
+        // At 240 FPS (4.17 ms), a 20 ms (~5x) spike must be counted as a stutter.
+        let mut hi = MetricsTracker::new();
+        for i in 0..HISTORY_LEN {
+            let ms = if i == 120 { 20.0 } else { 1000.0 / 240.0 };
+            hi.push(steady_sample(ms));
+        }
+        let hi_snap =
+            hi.snapshot((2560, 1440), MemorySnapshot::default(), SystemTelemetry::default());
+        assert_eq!(hi_snap.stutters, 1);
+        assert!((hi_snap.worst_ms - 20.0).abs() < 0.01);
+        assert!((hi_snap.cur_ms - 1000.0 / 240.0).abs() < 0.01);
     }
 }

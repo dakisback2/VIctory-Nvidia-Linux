@@ -25,6 +25,12 @@
 #   --overlay [mode]    built-in VIctory D3D12 performance overlay (default: full; modes: full|compact|minimal|fps|hidden|off)
 #   --no-overlay        disable built-in VIctory performance overlay (VICTORY_OVERLAY=0)
 #   --mangohud          enable MangoHud overlay and frame log (off by default)
+#   --cpu-topology <m>  Pin Wine CPU topology for the game run only (shader/pipeline prebuilds
+#                       always use all host threads). Modes: all (default), 1ccd, 2ccd,
+#                       1ccd-nosmt, 2ccd-nosmt, or raw N:c0,c1,... (env: VICTORY_CPU_TOPOLOGY)
+#   --wayland           opt-in native Wayland Wine driver (PROTON_ENABLE_WAYLAND=1)
+#   --performance       opt-in CachyOS game-performance power profile while running
+#                       (VICTORY_GAME_PERFORMANCE=1; no LD_PRELOAD)
 #
 # Every game run leaves a folder in ~/.local/share/victory/runs/ (VICTORY_RUNS_DIR):
 # run.json, victory.log, frames.csv, system.csv, marks.csv, marks/ (mangohud.csv with --mangohud).
@@ -33,10 +39,19 @@
 # mappings live can wedge the NVIDIA driver until a reboot).
 #
 # Every VICTORY_* default in victory-gpu/src/config.rs can be overridden from the environment.
-# Runner settings (overridable):
-#   PROTONPATH      Proton build to use (default: Proton-GE Latest from Steam's compatibilitytools.d)
-#   WINEPREFIX      prefix for VIctory alone (default: ~/.local/share/victory/prefix)
-#   VICTORY_EXE     victory.exe to run (default: the cross-built build)
+# Runner & tuning settings (overridable):
+#   PROTONPATH                   Proton build to use (default: view-tree copy, else Proton-GE Latest)
+#   WINEPREFIX                   prefix for VIctory alone (default: ~/.local/share/victory/prefix)
+#   VICTORY_EXE                  victory.exe to run (default: the cross-built build)
+#   PROTON_USE_NTSYNC            1 when /dev/ntsync is accessible (override with PROTON_NO_NTSYNC=1)
+#   PROTON_ENABLE_WAYLAND        1 for native winewayland.drv (default: XWayland)
+#   VICTORY_CPU_TOPOLOGY         all|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|N:c0,... (default: all)
+#   VKD3D_CONFIG                 vkd3d-proton flags (default: no_descriptor_heap,no_upload_hvv)
+#   VKD3D_DISABLE_EXTENSIONS     disabled Vulkan extensions (default: VK_NV_raw_access_chains)
+#   VKD3D_SWAPCHAIN_PRESENT_MODE IMMEDIATE|MAILBOX|FIFO|FIFO_RELAXED|FIFO_LATEST_READY (optional)
+#   VKD3D_SWAPCHAIN_IMAGES       swapchain image count override (optional)
+#   VKD3D_SWAPCHAIN_LATENCY_FRAMES max queued present latency frames (optional)
+#   VICTORY_LOG_SYNC / _ANSI     synchronous stderr / ANSI color overrides for victory-core logging
 # The whole script is one block: bash reads it all before running any of it,
 # so a change to this file during a run cannot break that run.
 {
@@ -49,8 +64,116 @@ target="$repo/target/x86_64-pc-windows-msvc"
 winpath() { local p; p="$(realpath -m -- "$1")"; printf 'Z:%s' "${p//\//\\}"; }
 usage() { sed -n '2,8p' "$0" >&2; exit 2; }
 
+# Resolve a portable WINE_CPU_TOPOLOGY / PROTON_CPU_TOPOLOGY string from sysfs L3 CCDs.
+resolve_cpu_topology() {
+  local mode="${1:-}"
+  case "$mode" in
+    ""|all|off) return 0 ;;
+  esac
+  if [[ "$mode" =~ ^[0-9]+:[0-9]+(,[0-9]+)*$ ]]; then
+    printf '%s\n' "$mode"
+    return 0
+  fi
+  python3 -I - "$mode" <<'PY'
+import glob, os, sys
+
+mode = sys.argv[1]
+want_ccds = {"1ccd": 1, "2ccd": 2, "1ccd-nosmt": 1, "2ccd-nosmt": 2}.get(mode)
+if want_ccds is None:
+    sys.stderr.write(
+        f"invalid --cpu-topology '{mode}' (expected all, 1ccd, 2ccd, 1ccd-nosmt, 2ccd-nosmt, or N:c0,c1,...)\n"
+    )
+    sys.exit(2)
+nosmt = mode.endswith("-nosmt")
+
+def parse_cpulist(text: str) -> list[int]:
+    cpus: list[int] = []
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.extend(range(int(lo), int(hi) + 1))
+        else:
+            cpus.append(int(part))
+    return sorted(set(cpus))
+
+groups: dict[tuple[int, ...], list[int]] = {}
+for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cache/index3/shared_cpu_list"):
+    try:
+        cpus = parse_cpulist(open(path).read())
+    except OSError:
+        continue
+    if cpus:
+        groups[tuple(cpus)] = cpus
+
+if not groups:
+    # Fallback when L3 sysfs is absent (containers/VMs): all online CPUs as one group.
+    try:
+        online = parse_cpulist(open("/sys/devices/system/cpu/online").read())
+    except OSError:
+        online = list(range(os.cpu_count() or 1))
+    ordered_ccds = [online]
+else:
+    ordered_ccds = sorted(groups.values(), key=lambda g: g[0])
+
+selected: list[int] = []
+for ccd in ordered_ccds[:want_ccds]:
+    selected.extend(ccd)
+selected = sorted(set(selected))
+
+if nosmt:
+    primary: list[int] = []
+    seen_cores: set[tuple[int, ...]] = set()
+    for cpu in selected:
+        sib_path = f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        try:
+            sibs = tuple(parse_cpulist(open(sib_path).read()))
+        except OSError:
+            sibs = (cpu,)
+        if sibs not in seen_cores:
+            seen_cores.add(sibs)
+            primary.append(sibs[0])
+    selected = sorted(primary)
+
+if not selected:
+    sys.stderr.write(f"failed to resolve CPU topology '{mode}' from sysfs\n")
+    sys.exit(2)
+
+print(f"{len(selected)}:{','.join(str(c) for c in selected)}")
+PY
+}
+
+# Fingerprint ONLY the vkd3d-proton knobs that alter serialized pipeline library
+# blobs or SPIR-V codegen so runtime-only A/B flags (e.g. no_staggered_submit,
+# no_upload_hvv, VKD3D_SWAPCHAIN_*) never wipe warm host-pipelines.bin caches.
+vkd3d_pipeline_key() {
+  local raw_cfg=() raw_ext=() cfg_tokens=() ext_tokens=() tok
+  IFS=',' read -r -a raw_cfg <<< "${VKD3D_CONFIG:-}"
+  for tok in "${raw_cfg[@]+"${raw_cfg[@]}"}"; do
+    case "$tok" in
+      no_descriptor_heap|descriptor_heap_robustness|no_default_heap_robustness|\
+      force_static_cbv|force_raw_va_cbv|force_bindless_texel_buffer|\
+      no_invariant_position|force_dynamic_msaa|dxr12|pipeline_library_no_serialize_spirv)
+        cfg_tokens+=("$tok") ;;
+    esac
+  done
+  IFS=',' read -r -a raw_ext <<< "${VKD3D_DISABLE_EXTENSIONS:-}"
+  for tok in "${raw_ext[@]+"${raw_ext[@]}"}"; do
+    [[ -n "$tok" ]] && ext_tokens+=("$tok")
+  done
+  local cfg_norm="" ext_norm=""
+  if (( ${#cfg_tokens[@]} )); then
+    cfg_norm=$(printf '%s\n' "${cfg_tokens[@]}" | LC_ALL=C sort -u | paste -sd, -)
+  fi
+  if (( ${#ext_tokens[@]} )); then
+    ext_norm=$(printf '%s\n' "${ext_tokens[@]}" | LC_ALL=C sort -u | paste -sd, -)
+  fi
+  printf 'config=%s|ext=%s|quirks=%s\n' "$cfg_norm" "$ext_norm" "${VKD3D_SHADER_QUIRKS:-}"
+}
+
 # Options that apply to every command, taken out first.
-profile=release console="${VICTORY_CONSOLE:-series-x}" bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 hw_rt="${VICTORY_HW_RT:-1}" args=()
+profile=release console="${VICTORY_CONSOLE:-series-x}" bench="" proton_log=0 mangohud=0 stock_wineserver=0 new_game=0 hw_rt="${VICTORY_HW_RT:-1}" cpu_topology="${VICTORY_CPU_TOPOLOGY:-}" wayland=0 game_perf="${VICTORY_GAME_PERFORMANCE:-0}" args=()
 while (( $# )); do
   case "$1" in
     --console) shift; console="${1:?--console needs series-x or series-s}" ;;
@@ -83,6 +206,10 @@ while (( $# )); do
     --no-overlay) export VICTORY_OVERLAY="0" ;;
     --mangohud) mangohud=1 ;;
     --no-mangohud) mangohud=0 ;;
+    --cpu-topology) shift; cpu_topology="${1:?--cpu-topology needs all|1ccd|2ccd|1ccd-nosmt|2ccd-nosmt|N:c0,...}" ;;
+    --wayland) wayland=1 ;;
+    --performance) game_perf=1 ;;
+    --no-performance) game_perf=0 ;;
     -h|--help) sed -n '2,/^# The whole script is one block/p' "$0" | sed '$d'; exit 0 ;;
     *) args+=("$1") ;;
   esac
@@ -92,6 +219,31 @@ set -- "${args[@]+"${args[@]}"}"
 
 if [[ "$hw_rt" == 0 ]]; then
   export VICTORY_HW_RT=0
+fi
+if (( wayland )); then
+  export PROTON_ENABLE_WAYLAND=1
+fi
+
+# Raise soft open-file limit (often 1024) toward hard limit (e.g. 1048576):
+# GTA 6 (.rpf archives), wineserver, ntsync objects, and Vulkan fds need headroom.
+nofile_hard=$(ulimit -Hn 2>/dev/null || echo 0)
+if [[ "$nofile_hard" == "unlimited" ]]; then
+  ulimit -Sn 524288 2>/dev/null || true
+elif [[ "$nofile_hard" =~ ^[0-9]+$ ]] && (( nofile_hard > 1024 )); then
+  nofile_target=$(( nofile_hard < 524288 ? nofile_hard : 524288 ))
+  ulimit -Sn "$nofile_target" 2>/dev/null || true
+fi
+
+# Kernel ntsync (/dev/ntsync) avoids wineserver/futex contention on RAGE's
+# mutex/event-heavy loops. GE-Proton11-14 enables WINENTSYNC=1 by default
+# unless PROTON_NO_NTSYNC=1; setting PROTON_USE_NTSYNC=1 also covers other
+# Proton builds while keeping PROTON_NO_NTSYNC=1 functional for A/B tests.
+if [[ "${PROTON_NO_NTSYNC:-0}" != 1 ]]; then
+  if [[ -r /dev/ntsync && -w /dev/ntsync ]]; then
+    export PROTON_USE_NTSYNC="${PROTON_USE_NTSYNC:-1}"
+  else
+    echo "note: /dev/ntsync not accessible; Proton will fall back to fsync/esync" >&2
+  fi
 fi
 
 command -v umu-run >/dev/null || { echo "umu-run not found (README: install the umu-launcher zipapp)" >&2; exit 2; }
@@ -173,6 +325,7 @@ mkdir -p "$VKD3D_SHADER_CACHE_PATH"
 # the first 20-30 s of the world compiled 1,100-1,300 pipelines again with
 # 700-800 draws a frame left out (runs 20261126-232301 and -232829). The
 # same two settings as WASDeKeys' launcher; warm and shaders get them too.
+export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
 export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-12884901888}"
 export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
 
@@ -196,7 +349,10 @@ game="${VICTORY_GAME_DIR:-}"
   exit 2
 }
 
-[[ -n "${VICTORY_LOG:-}${RUST_LOG:-}" ]] || export VICTORY_LOG=warn,victory_gpu=info
+# Silence per-shader / per-PSO info spam (~85% of log lines, >11k/min) while
+# keeping startup pipeline summaries, VRAM/FPS/ReBAR telemetry, GPU_PROFILE,
+# and all WARN/ERROR diagnostics. Override freely via VICTORY_LOG / RUST_LOG.
+[[ -n "${VICTORY_LOG:-}${RUST_LOG:-}" ]] || export VICTORY_LOG=warn,victory_gpu=info,victory_gpu::pipeline=warn,victory_gpu::pipeline::known=info,victory_gpu::pipeline::library=info,victory_gpu::pipeline::make=info
 
 # A scripted run: the route's keys, and how long it lasts.
 bench_secs=0
@@ -236,30 +392,57 @@ fi
 # (and after a translator change), a few seconds when they are cached.
 # VICTORY_PREBUILD=0 skips it; the log is in the cache folder.
 vkd3d_stamp="$cache/pipelines/vkd3d-config"
-if [[ "$(cat "$vkd3d_stamp" 2>/dev/null)" != "${VKD3D_CONFIG:-}" ]]; then
-  # Pipeline library blobs are incompatible across descriptor_heap modes.
+vkd3d_key="$(vkd3d_pipeline_key)"
+vkd3d_prev="$(cat "$vkd3d_stamp" 2>/dev/null || true)"
+if [[ "$vkd3d_prev" == "no_descriptor_heap,no_upload_hvv" && "$vkd3d_key" == "config=no_descriptor_heap|ext=VK_NV_raw_access_chains|quirks=" ]]; then
+  # Migrate legacy stamp format in place without wiping the warm pipeline cache.
+  mkdir -p "$cache/pipelines"
+  printf '%s\n' "$vkd3d_key" > "$vkd3d_stamp"
+elif [[ "$vkd3d_prev" != "$vkd3d_key" ]]; then
+  # Pipeline library blobs and vkd3d shader caches depend on descriptor_heap
+  # and SPIR-V codegen flags (e.g. VK_NV_raw_access_chains), not on pure
+  # submission/upload/swapchain switches like no_staggered_submit or no_upload_hvv.
   rm -f "$cache/pipelines/host-pipelines.bin" "$VKD3D_SHADER_CACHE_PATH"/vkd3d-proton.* 2>/dev/null || true
   mkdir -p "$cache/pipelines"
-  printf '%s\n' "${VKD3D_CONFIG:-}" > "$vkd3d_stamp"
+  printf '%s\n' "$vkd3d_key" > "$vkd3d_stamp"
 fi
 if [[ "${VICTORY_PREBUILD:-1}" != 0 ]]; then
-  switches=$(env | grep -E '^(VICTORY_|VKD3D_CONFIG=)' | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD|SYS_TELEMETRY|OVERLAY)' | sort)
+  switches=$(
+    env | grep -E '^VICTORY_' \
+      | grep -vE '^VICTORY_(KEYS|FRAMES_CSV|RUNS_DIR|PREBUILD|SYS_TELEMETRY|OVERLAY|LOG|LOG_SYNC|LOG_ANSI|CPU_TOPOLOGY|GAME_PERFORMANCE|FPS)=' \
+      | sort
+    printf 'VKD3D_PIPELINE_KEY=%s\n' "$vkd3d_key"
+  )
   stamp="$(sha256sum "$exe" | cut -c1-16) $(printf '%s' "$switches" | sha256sum | cut -c1-16)"
   stamp_file="$cache/prebuilt"
   if [[ "$(cat "$stamp_file" 2>/dev/null)" != "$stamp" ]]; then
     log="$cache/prebuild.log"
     echo "New build or switches: translating the title's shaders first (about 70 s the first time; log: $log)..." >&2
-    if umu-run "$win_exe" shaders "$(winpath "$game/shaders.rpf")" > "$log" 2>&1; then
+    if env -u PROTON_CPU_TOPOLOGY -u WINE_CPU_TOPOLOGY umu-run "$win_exe" shaders "$(winpath "$game/shaders.rpf")" > "$log" 2>&1; then
       sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -E 'shaders in the cache, .*translate' >&2 || true
       if [[ -s "$cache/pipelines/early-pipelines.txt" ]]; then
         echo "making the pipelines earlier runs drew..." >&2
-        VICTORY_LOG=warn umu-run "$win_exe" warm --used >> "$log" 2>&1 || true
+        env -u PROTON_CPU_TOPOLOGY -u WINE_CPU_TOPOLOGY VICTORY_LOG=warn umu-run "$win_exe" warm --used >> "$log" 2>&1 || true
         sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -E ' made in ' | tail -1 >&2 || true
       fi
       printf '%s\n' "$stamp" > "$stamp_file"
     else
       echo "warning: translating the shaders failed (see $log); the run translates them as it goes" >&2
     fi
+  fi
+fi
+
+# Apply optional CPU topology pinning only to the game run (after shader/PSO
+# prebuilds, which always benefit from all host threads).
+if [[ -n "$cpu_topology" ]]; then
+  resolved_topo="$(resolve_cpu_topology "$cpu_topology")"
+  if [[ -n "$resolved_topo" ]]; then
+    export PROTON_CPU_TOPOLOGY="$resolved_topo"
+    export WINE_CPU_TOPOLOGY="$resolved_topo"
+    export VICTORY_CPU_TOPOLOGY="$cpu_topology"
+    echo "cpu topology ($cpu_topology): $resolved_topo" >&2
+  else
+    unset PROTON_CPU_TOPOLOGY WINE_CPU_TOPOLOGY
   fi
 fi
 
@@ -297,7 +480,18 @@ if (( mangohud )) && command -v mangohud >/dev/null; then
   export MANGOHUD_CONFIG="${MANGOHUD_CONFIG:-fps,frametime,frame_timing=1,gpu_stats,gpu_temp,gpu_core_clock,vram,cpu_stats,cpu_temp,ram,font_size=20,position=top-left,output_folder=$run,autostart_log=1,log_interval=0,toggle_hud=Shift_L+F12,toggle_logging=Shift_L+F2}"
 fi
 # (No gamemoderun: its preload cannot load inside umu's Steam Runtime
-# container and only adds errors there.)
+# container and only adds errors there. Opt-in --performance uses CachyOS's
+# D-Bus game-performance wrapper, which has no LD_PRELOAD.)
+launch_cmd=(umu-run "$win_exe" run "$(winpath "$game/game_scarlett_master.exe")" --console "$console" --execute)
+if [[ "$game_perf" == 1 ]]; then
+  export VICTORY_GAME_PERFORMANCE=1
+  if command -v game-performance >/dev/null && command -v powerprofilesctl >/dev/null \
+    && powerprofilesctl list 2>/dev/null | grep -q 'performance:'; then
+    launch_cmd=(game-performance "${launch_cmd[@]}")
+  else
+    echo "note: --performance requested, but powerprofilesctl performance profile is unavailable" >&2
+  fi
+fi
 
 started=$(date +%s)
 python3 -I "$repo/scripts/victory-report.py" --write-run-json "$run" --start \
@@ -318,7 +512,7 @@ disown $!
 # The title in a process group of its own, so that Ctrl-C here reaches this
 # script only, which then asks the title to end.
 echo "run folder: $run"
-setsid umu-run "$win_exe" run "$(winpath "$game/game_scarlett_master.exe")" --console "$console" --execute \
+setsid "${launch_cmd[@]}" \
   > >(python3 -I -u -c 'import re, signal, sys, time
 # Runs until the title closes its output: Ctrl-C and a closed terminal are
 # for the script above, which stops the title.
@@ -326,6 +520,8 @@ signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
 colour = re.compile(r"\x1b\[[0-9;]*m")
 screen = True
+last_sec = -1
+stamp = ""
 with open(sys.argv[1], "a", buffering=1, errors="replace") as log:
     for line in sys.stdin:
         if screen:
@@ -333,7 +529,12 @@ with open(sys.argv[1], "a", buffering=1, errors="replace") as log:
                 sys.stdout.write(line)
             except OSError:
                 screen = False  # the terminal is gone: the log goes on
-        log.write(time.strftime("%H:%M:%S ") + colour.sub("", line))' "$run/victory.log") 2>&1 &
+        sec = int(time.time())
+        if sec != last_sec:
+            last_sec = sec
+            stamp = time.strftime("%H:%M:%S ", time.localtime(sec))
+        clean = colour.sub("", line) if "\x1b" in line else line
+        log.write(stamp + clean)' "$run/victory.log") 2>&1 &
 title=$!
 "$repo/scripts/victory-sampler.sh" "$run" $$ "$title" &
 sampler=$!

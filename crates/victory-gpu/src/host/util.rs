@@ -1023,9 +1023,9 @@ pub(super) const SCRATCH_CHUNK: u64 = 4 << 20;
 pub(super) const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 pub(super) const SPARE_MOST: u64 = 128 << 20;
-/// The same with [`keep_freed`]: 256 MiB covers 64+ lists in flight without
-/// pinning 1 GiB of idle host upload memory in RSS.
-pub(super) const SPARE_KEPT: u64 = 256 << 20;
+/// The same with [`keep_freed`]: 1 GiB covers 250+ thin lists in flight across
+/// `landed_lag` without churning 4 MiB upload chunks on >32 GiB hosts.
+pub(super) const SPARE_KEPT: u64 = 1 << 30;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -1153,13 +1153,15 @@ pub(super) fn trim_spare_chunks() {
         drop(freed);
     }
     trim_shared_uploads();
+    send::trim_spare();
 }
 
 /// Power-of-two bucketed pool of reusable L0 shared upload buffers for
-/// `HostList::upload` when `card_steps::stage() > 1` (capped at 128 MiB).
+/// `HostList::upload` when `card_steps::stage() > 1`.
 const SHARED_UPLOAD_MIN: u64 = 64 << 10;
-const SHARED_UPLOAD_MAX: u64 = 4 << 20;
-const SHARED_UPLOAD_POOL_MOST: u64 = 128 << 20;
+const SHARED_UPLOAD_MAX: u64 = 16 << 20;
+const SHARED_UPLOAD_POOL_LIMITED: u64 = 128 << 20;
+const SHARED_UPLOAD_POOL_MOST: u64 = 256 << 20;
 static SHARED_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 pub(super) fn shared_upload_bucket(size: u64) -> Option<u64> {
@@ -1187,14 +1189,19 @@ pub(super) fn give_shared_uploads(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
-    let pressured = crate::residency::limited_host_ram();
+    let pressured = crate::residency::pressured();
+    let limit = if crate::residency::limited_host_ram() {
+        SHARED_UPLOAD_POOL_LIMITED
+    } else {
+        SHARED_UPLOAD_POOL_MOST
+    };
     let mut freed = Vec::new();
     {
         let mut pool = SHARED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             if pressured {
                 freed.push(chunk);
-            } else if let Some(back) = pool.give(chunk, size, SHARED_UPLOAD_POOL_MOST) {
+            } else if let Some(back) = pool.give(chunk, size, limit) {
                 freed.push(back);
             }
         }

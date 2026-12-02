@@ -732,6 +732,362 @@ impl Module {
         }
     }
 
+    /// Moves a mesh program's vertex output stores (`dx.op.storeVertexOutput.*`)
+    /// from where the console exports them (the end of the program, under the
+    /// export's condition) to where the values they store are made, and returns
+    /// how many moved.
+    ///
+    /// The console holds what it exports in its registers until the export;
+    /// NVIDIA's compiler does the same with the stores at the end, which in
+    /// the title's mesh programs takes 206 to 255 registers a thread (17%
+    /// occupancy). Storing each channel where its value is made frees the
+    /// register immediately (79 to 143 registers, -24% mesh GPU time on NVIDIA).
+    ///
+    /// Caller must ensure `threads[0] <= mesh.max_vertices`, so every lane writes
+    /// only its own in-bounds vertex (never observed by another lane or by a
+    /// culled vertex). Stores never precede `setMeshOutputCounts` or
+    /// `flattenedThreadIdInGroup` in block 0, and are never hoisted into a loop.
+    pub fn hoist_vertex_stores(&mut self) -> usize {
+        self.hoist_output_stores(true)
+    }
+
+    /// Moves a vertex shader's output stores (`dx.op.storeOutput.*`) from the
+    /// console's export block to where the values they store are made, freeing
+    /// output attribute registers early on NVIDIA (`ASTORE`).
+    pub fn hoist_vs_output_stores(&mut self) -> usize {
+        self.hoist_output_stores(false)
+    }
+
+    fn hoist_output_stores(&mut self, mesh: bool) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        let named = |m: &Self, name: &str| m.func_ids.get(name).copied();
+        let store_names = if mesh {
+            ["dx.op.storeVertexOutput.f32", "dx.op.storeVertexOutput.i32"]
+        } else {
+            ["dx.op.storeOutput.f32", "dx.op.storeOutput.i32"]
+        };
+        let stores: Vec<u32> = store_names.iter().filter_map(|n| named(self, n)).collect();
+        if stores.is_empty() {
+            return 0;
+        }
+        fn call_of(m: &Module, i: u32) -> Option<(u32, &[V])> {
+            match &m.insts[i as usize].op {
+                Op::Call(f, args) => Some((*f, args.as_slice())),
+                _ => None,
+            }
+        }
+        let (flat, floor_entry): (Option<u32>, usize) = if mesh {
+            let (Some(counts), Some(flat)) = (
+                named(self, "dx.op.setMeshOutputCounts"),
+                named(self, "dx.op.flattenedThreadIdInGroup.i32"),
+            ) else {
+                return 0;
+            };
+            let mut counted = false;
+            let mut floor = None::<usize>;
+            for (k, &i) in self.blocks[0].body.iter().enumerate() {
+                if let Some((f, _)) = call_of(self, i)
+                    && (f == counts || f == flat)
+                {
+                    if f == counts {
+                        counted = true;
+                    }
+                    floor = Some(floor.map_or(k, |x| x.max(k)));
+                }
+            }
+            if !counted {
+                return 0;
+            }
+            let Some(floor) = floor else {
+                return 0;
+            };
+            (Some(flat), floor + 1)
+        } else {
+            (None, 0)
+        };
+        let pure_calls: Vec<u32> = ["dx.op.legacyF16ToF32", "dx.op.legacyF32ToF16"]
+            .iter()
+            .filter_map(|n| named(self, n))
+            .collect();
+        let reached = self.reached();
+        // Where each reachable instruction is: (block, index in body), phis at usize::MAX.
+        let mut at: HashMap<u32, (usize, usize)> = HashMap::new();
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        let mut uses = vec![0u32; self.insts.len()];
+        let expected_args = if mesh { 6 } else { 5 };
+        let mut found: Vec<(usize, usize, u32, Vec<V>)> = Vec::new();
+        let mut channels: HashMap<(V, V, V), usize> = HashMap::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+            for &i in &blk.phis {
+                at.insert(i, (b, usize::MAX));
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            for (k, &i) in blk.body.iter().enumerate() {
+                at.insert(i, (b, k));
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+                if let Some((f, args)) = call_of(self, i)
+                    && stores.contains(&f)
+                    && args.len() == expected_args
+                {
+                    *channels.entry((args[1], args[2], args[3])).or_default() += 1;
+                    found.push((b, k, i, args.to_vec()));
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                uses[c as usize] = uses[c as usize].saturating_add(1);
+            }
+        }
+        let is_entry_flat = |m: &Self, v: V| match (flat, v) {
+            (Some(flat_f), V::Inst(i)) => {
+                call_of(m, i).is_some_and(|(f, _)| f == flat_f)
+                    && at.get(&i).is_some_and(|&(fb, k)| fb == 0 && k < floor_entry)
+            }
+            _ => false,
+        };
+        // Blocks on a cycle: reachable from one of their successors.
+        let mut cycle_cache: Vec<Option<bool>> = vec![None; self.blocks.len()];
+        let mut on_cycle = |m: &Self, b: usize| -> bool {
+            if let Some(c) = cycle_cache[b] {
+                return c;
+            }
+            let mut seen = vec![false; m.blocks.len()];
+            let mut work: Vec<usize> = successors(m.blocks[b].term).to_vec();
+            let mut hit = false;
+            while let Some(x) = work.pop() {
+                if x == b {
+                    hit = true;
+                    break;
+                }
+                if !std::mem::replace(&mut seen[x], true) {
+                    work.extend(successors(m.blocks[x].term).iter());
+                }
+            }
+            cycle_cache[b] = Some(hit);
+            hit
+        };
+        // Insertions before body index k of block b (k = len: at the end).
+        let mut inserts: std::collections::BTreeMap<(usize, usize), Vec<u32>> =
+            std::collections::BTreeMap::new();
+        let mut removed: std::collections::HashSet<u32> = Default::default();
+        let mut moved = 0;
+        for (b, k_store, store, args) in found {
+            if channels[&(args[1], args[2], args[3])] != 1 {
+                continue;
+            }
+            if !args[..4].iter().all(|a| matches!(a, V::Const(_))) {
+                continue;
+            }
+            if mesh && !is_entry_flat(self, args[5]) {
+                continue;
+            }
+            // The conversion from the stored value back to the one value it is made of.
+            let mut chain: Vec<u32> = Vec::new();
+            let mut roots: Vec<V> = Vec::new();
+            let mut work = vec![args[4]];
+            while let Some(v) = work.pop() {
+                let V::Inst(i) = v else { continue };
+                if chain.contains(&i) || roots.contains(&v) {
+                    continue;
+                }
+                let local = at.get(&i).is_some_and(|&(bb, k)| bb == b && k != usize::MAX);
+                let pure = match &self.insts[i as usize].op {
+                    Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                    Op::Cast(..) | Op::Extract(..) => true,
+                    Op::Call(f, _) => pure_calls.contains(f),
+                    _ => false,
+                };
+                if local && pure {
+                    chain.push(i);
+                    for_each_operand(&self.insts[i as usize].op, |o| work.push(o));
+                } else if mesh && is_entry_flat(self, v) {
+                } else {
+                    roots.push(v);
+                }
+            }
+            if roots.len() != 1 {
+                continue;
+            }
+            chain.sort_by_key(|i| at[i].1);
+            // Where the value is final: (value, block, insert before index).
+            let mut places: Vec<(V, usize, usize)> = Vec::new();
+            #[allow(clippy::too_many_arguments)]
+            fn plan(
+                m: &Module,
+                v: V,
+                depth: u32,
+                at: &HashMap<u32, (usize, usize)>,
+                floor_entry: usize,
+                preds: &[Vec<usize>],
+                on_cycle: &mut dyn FnMut(&Module, usize) -> bool,
+                out: &mut Vec<(V, usize, usize)>,
+            ) -> bool {
+                let V::Inst(i) = v else { return false };
+                let Some(&(b, k)) = at.get(&i) else {
+                    return false;
+                };
+                if k != usize::MAX {
+                    if on_cycle(m, b) {
+                        return false;
+                    }
+                    let pos = if b == 0 {
+                        (k + 1).max(floor_entry)
+                    } else {
+                        k + 1
+                    };
+                    out.push((v, b, pos));
+                    return true;
+                }
+                let Op::Phi(inc) = &m.insts[i as usize].op else {
+                    return false;
+                };
+                if depth == 0 || on_cycle(m, b) || inc.len() != preds[b].len() {
+                    return false;
+                }
+                let made: Vec<&(V, usize)> = inc
+                    .iter()
+                    .filter(|(x, _)| !matches!(x, V::Const(_)))
+                    .collect();
+                let direct = |from: usize| matches!(m.blocks[from].term, Some(Term::Br(t)) if t == b);
+                let end_of = |from: usize| {
+                    let end = m.blocks[from].body.len();
+                    if from == 0 {
+                        end.max(floor_entry)
+                    } else {
+                        end
+                    }
+                };
+                if made.len() != 1 {
+                    // Several made values (or all constants): each is stored on its own
+                    // direct edge, after its making when its edge's block makes it, else
+                    // at the edge's end.
+                    if !inc.iter().all(|&(_, from)| direct(from) && !on_cycle(m, from)) {
+                        return false;
+                    }
+                    for &(x, from) in inc {
+                        let k = match x {
+                            V::Inst(i) => match at.get(&i) {
+                                Some(&(bb, k)) if bb == from && k != usize::MAX => {
+                                    if from == 0 {
+                                        (k + 1).max(floor_entry)
+                                    } else {
+                                        k + 1
+                                    }
+                                }
+                                _ => end_of(from),
+                            },
+                            _ => end_of(from),
+                        };
+                        out.push((x, from, k));
+                    }
+                    return true;
+                }
+                for &(x, from) in inc {
+                    if let V::Const(_) = x {
+                        if !direct(from) || on_cycle(m, from) {
+                            return false;
+                        }
+                        out.push((x, from, end_of(from)));
+                    }
+                }
+                plan(m, made[0].0, depth - 1, at, floor_entry, preds, on_cycle, out)
+            }
+            if !plan(
+                self,
+                roots[0],
+                4,
+                &at,
+                floor_entry,
+                &preds,
+                &mut on_cycle,
+                &mut places,
+            ) {
+                continue;
+            }
+            // Skip pure no-op moves within the same block.
+            let earliest_orig = chain.first().map_or(k_store, |c| at[c].1);
+            if places.len() == 1 && places[0].1 == b && places[0].2 >= earliest_orig {
+                continue;
+            }
+            // Emit a copy of the conversion chain and store at each planned site.
+            for (value, pb, pk) in places {
+                let mut map: HashMap<V, V> = HashMap::new();
+                map.insert(roots[0], value);
+                let mut made = Vec::with_capacity(chain.len() + 1);
+                for &c in &chain {
+                    let inst = self.insts[c as usize].clone();
+                    let op = map_operands(&inst.op, |o| *map.get(&o).unwrap_or(&o));
+                    let n = self.insts.len() as u32;
+                    self.insts.push(Inst { ty: inst.ty, op });
+                    map.insert(V::Inst(c), V::Inst(n));
+                    made.push(n);
+                }
+                let inst = self.insts[store as usize].clone();
+                let op = map_operands(&inst.op, |o| *map.get(&o).unwrap_or(&o));
+                let n = self.insts.len() as u32;
+                self.insts.push(Inst { ty: inst.ty, op });
+                made.push(n);
+                inserts.entry((pb, pk)).or_default().extend(made);
+            }
+            fn drop_inst(
+                i: u32,
+                removed: &mut std::collections::HashSet<u32>,
+                insts: &[Inst],
+                uses: &mut [u32],
+            ) {
+                removed.insert(i);
+                for_each_operand(&insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        uses[j as usize] = uses[j as usize].saturating_sub(1);
+                    }
+                });
+            }
+            drop_inst(store, &mut removed, &self.insts, &mut uses);
+            // Later links first: a conversion only dropped links read goes too.
+            for &c in chain.iter().rev() {
+                if uses[c as usize] == 0 {
+                    drop_inst(c, &mut removed, &self.insts, &mut uses);
+                }
+            }
+            moved += 1;
+        }
+        if moved == 0 {
+            return 0;
+        }
+        for (b, blk) in self.blocks.iter_mut().enumerate() {
+            let old = std::mem::take(&mut blk.body);
+            let mut body = Vec::with_capacity(old.len());
+            for (k, &i) in old.iter().enumerate() {
+                if let Some(add) = inserts.get(&(b, k)) {
+                    body.extend(add);
+                }
+                if !removed.contains(&i) {
+                    body.push(i);
+                }
+            }
+            if let Some(add) = inserts.get(&(b, old.len())) {
+                body.extend(add);
+            }
+            blk.body = body;
+        }
+        moved
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -1157,6 +1513,24 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*p);
             idx.iter().copied().for_each(f);
         }
+    }
+}
+
+/// `op` with every value it reads replaced by `f` of it.
+fn map_operands(op: &Op, mut f: impl FnMut(V) -> V) -> Op {
+    match op {
+        Op::Bin(b, x, y) => Op::Bin(*b, f(*x), f(*y)),
+        Op::Cmp(p, x, y) => Op::Cmp(*p, f(*x), f(*y)),
+        Op::Store(x, y) => Op::Store(f(*x), f(*y)),
+        Op::AtomicRmw(r, x, y) => Op::AtomicRmw(*r, f(*x), f(*y)),
+        Op::Cast(c, v) => Op::Cast(*c, f(*v)),
+        Op::Extract(v, k) => Op::Extract(f(*v), *k),
+        Op::Load(v) => Op::Load(f(*v)),
+        Op::Select(a, b, c) => Op::Select(f(*a), f(*b), f(*c)),
+        Op::CmpXchg(a, b, c) => Op::CmpXchg(f(*a), f(*b), f(*c)),
+        Op::Call(g, args) => Op::Call(*g, args.iter().map(|&a| f(a)).collect()),
+        Op::Phi(inc) => Op::Phi(inc.iter().map(|&(v, b)| (f(v), b)).collect()),
+        Op::Gep(t, p, idx) => Op::Gep(*t, f(*p), idx.iter().map(|&i| f(i)).collect()),
     }
 }
 
@@ -1621,6 +1995,166 @@ mod tests {
             let bytes = synthetic(regs, stages, read).write();
             assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
         }
+    }
+
+    /// A mesh program's shape for [`Module::hoist_vertex_stores`]: the entry
+    /// sets the output counts and reads the thread index, then branches on
+    /// `c` to `work` (which makes `v`, and with `two_made` also `w` on the
+    /// other side) or `skip`; the merge has phi(v, 0 or w); the export block
+    /// (under a second condition) stores the phi's high half, converted, to
+    /// channel 0 and `v`'s low bits to channel 1 (twice with `twice`).
+    fn mesh_shape(two_made: bool, twice: bool) -> (Module, [usize; 5]) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let counts_ty = m.func_ty(void, vec![i32t, i32t, i32t]);
+        let counts = m.function("dx.op.setMeshOutputCounts", counts_ty, Some(Attr::NoUnwind), false);
+        let flat_ty = m.func_ty(i32t, vec![i32t]);
+        let flat = m.function("dx.op.flattenedThreadIdInGroup.i32", flat_ty, Some(Attr::ReadNone), false);
+        let half_ty = m.func_ty(f32t, vec![i32t, i32t]);
+        let half = m.function("dx.op.legacyF16ToF32", half_ty, Some(Attr::ReadNone), false);
+        let i8t = m.int(8);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t, i32t]);
+        let store = m.function("dx.op.storeVertexOutput.f32", store_ty, Some(Attr::NoUnwind), false);
+        let store_i_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, i32t, i32t]);
+        let store_i = m.function("dx.op.storeVertexOutput.i32", store_i_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let (work, skip, merge, export, done) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let k = |m: &mut Module, x: u32| m.i32(x);
+        let (c168, c128) = (k(&mut m, 168), k(&mut m, 128));
+        m.call(entry, counts, vec![c168, c128, c128]);
+        let c96 = k(&mut m, 96);
+        let t = m.call(entry, flat, vec![c96]);
+        let one = k(&mut m, 1);
+        let c = m.cmp(entry, pred::EQ, t, one);
+        m.terminate(entry, Term::CondBr(c, work, skip));
+        let v = m.bin(work, Bin::Mul, t, t);
+        m.terminate(work, Term::Br(merge));
+        let other = if two_made { m.bin(skip, Bin::Add, t, one) } else { k(&mut m, 0) };
+        m.terminate(skip, Term::Br(merge));
+        let p = m.phi(merge, i32t);
+        m.set_phi(p, vec![(v, work), (other, skip)]);
+        let d = m.cmp(merge, pred::IULT, p, c128);
+        m.terminate(merge, Term::CondBr(d, export, done));
+        let c16 = k(&mut m, 16);
+        let hi = m.bin(export, Bin::LShr, p, c16);
+        let c131 = k(&mut m, 131);
+        let h = m.call(export, half, vec![c131, hi]);
+        let (c171, z) = (k(&mut m, 171), k(&mut m, 0));
+        let (ch0, ch1) = (m.i8(0), m.i8(1));
+        m.call(export, store, vec![c171, z, z, ch0, h, t]);
+        let mask = k(&mut m, 0xff);
+        let low = m.bin(export, Bin::And, v, mask);
+        m.call(export, store_i, vec![c171, one, z, ch1, low, t]);
+        if twice {
+            m.call(export, store_i, vec![c171, one, z, ch1, low, t]);
+        }
+        m.terminate(export, Term::Br(done));
+        m.terminate(done, Term::Ret);
+        (m, [work, skip, merge, export, done])
+    }
+
+    fn stores_in(m: &Module, b: usize) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(
+                    &m.insts[i as usize].op,
+                    Op::Call(f, _)
+                        if m.funcs[*f as usize].name.starts_with("dx.op.storeVertexOutput")
+                            || m.funcs[*f as usize].name.starts_with("dx.op.storeOutput")
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn vertex_stores_move_to_their_values() {
+        let (mut m, [work, skip, _, export, _]) = mesh_shape(false, false);
+        assert_eq!(m.hoist_vertex_stores(), 2);
+        // Channel 0 (the phi's half): after `v` in work, the constant's on the skip edge;
+        // channel 1 (`v`'s low bits): after `v` in work.
+        assert_eq!(stores_in(&m, work), 2);
+        assert_eq!(stores_in(&m, skip), 1);
+        assert_eq!(stores_in(&m, export), 0);
+        // The conversions only the stores read went with them.
+        assert!(m.blocks[export].body.is_empty(), "{:?}", m.blocks[export].body);
+        // The moved store follows the value it stores.
+        let body = &m.blocks[work].body;
+        let v = body
+            .iter()
+            .position(|&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Mul, ..)))
+            .unwrap();
+        let first_store = body
+            .iter()
+            .position(|&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.storeVertexOutput"))
+            })
+            .unwrap();
+        assert!(v < first_store);
+        let _ = m.write();
+    }
+
+    #[test]
+    fn vertex_stores_stay_when_moving_is_not_sure() {
+        // Two made values into the phi: each stored on its edge, after its making.
+        let (mut m, [work, skip, _, export, _]) = mesh_shape(true, false);
+        assert_eq!(m.hoist_vertex_stores(), 2);
+        assert_eq!((stores_in(&m, work), stores_in(&m, skip), stores_in(&m, export)), (2, 1, 0));
+        let skip_body = &m.blocks[skip].body;
+        let made = skip_body
+            .iter()
+            .position(|&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..)))
+            .unwrap();
+        let stored = skip_body
+            .iter()
+            .position(|&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.storeVertexOutput"))
+            })
+            .unwrap();
+        assert!(made < stored);
+        let _ = m.write();
+        // A channel stored twice: it stays (channel 0 still moves).
+        let (mut m, [work, skip, _, export, _]) = mesh_shape(false, true);
+        assert_eq!(m.hoist_vertex_stores(), 1);
+        assert_eq!((stores_in(&m, work), stores_in(&m, skip), stores_in(&m, export)), (1, 1, 2));
+        let _ = m.write();
+    }
+
+    #[test]
+    fn vs_output_stores_move_and_never_enter_loops() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let void = m.void();
+        let load_ty = m.func_ty(i32t, vec![i32t]);
+        let load = m.function("dx.op.loadInput.i32", load_ty, Some(Attr::ReadNone), false);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, i32t]);
+        let store = m.function("dx.op.storeOutput.i32", store_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (entry, loop_b, export) = (m.new_block(), m.new_block(), m.new_block());
+        let (z, one, c5) = (m.i32(0), m.i32(1), m.i32(5));
+        let ch0 = m.i8(0);
+        let ch1 = m.i8(1);
+        let x = m.call(entry, load, vec![z]);
+        let v_entry = m.bin(entry, Bin::Add, x, one);
+        m.terminate(entry, Term::Br(loop_b));
+        let v_loop = m.bin(loop_b, Bin::Mul, v_entry, v_entry);
+        let cond = m.cmp(loop_b, pred::NE, v_loop, z);
+        m.terminate(loop_b, Term::CondBr(cond, loop_b, export));
+        // Channel 0 comes from entry (hoists); channel 1 comes from loop_b (must stay!).
+        m.call(export, store, vec![c5, z, z, ch0, v_entry]);
+        m.call(export, store, vec![c5, z, z, ch1, v_loop]);
+        m.terminate(export, Term::Ret);
+        assert_eq!(m.hoist_vs_output_stores(), 1);
+        assert_eq!((stores_in(&m, entry), stores_in(&m, loop_b), stores_in(&m, export)), (1, 0, 1));
+        let _ = m.write();
     }
 
     #[test]

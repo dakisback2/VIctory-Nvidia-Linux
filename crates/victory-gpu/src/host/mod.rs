@@ -653,6 +653,13 @@ fn bury(finished: u64) {
     drop(done);
 }
 
+/// Current number of retired objects waiting in [`RETIRED`] for `bury_lag()`.
+pub(crate) fn retired_len() -> usize {
+    RETIRED
+        .try_lock()
+        .map_or(0, |r| r.len())
+}
+
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];

@@ -134,15 +134,17 @@ pub(super) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
 }
 
 
-/// Snapshot memory kept for reuse (already touched, so no page faults).
-pub(super) static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Snapshot memory kept for reuse (already touched, so no page faults),
+/// along with the tracked total capacity in bytes for O(1) steady-state returns.
+pub(super) static POOL: Mutex<(Vec<Vec<u8>>, usize)> = Mutex::new((Vec::new(), 0));
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
 pub(super) fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let (pool, total) = &mut *guard;
     let most = n.saturating_mul(4).max(1 << 20);
     let fit = pool
         .iter()
@@ -151,9 +153,14 @@ pub(super) fn pooled(n: usize) -> Vec<u8> {
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
     let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
+        Some(i) => {
+            let v = pool.swap_remove(i);
+            *total = total.saturating_sub(v.capacity());
+            v
+        }
         None => Vec::with_capacity(n),
     };
+    drop(guard);
     v.clear();
     v
 }
@@ -173,24 +180,37 @@ pub(super) fn snapshots_kept() -> usize {
 }
 
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// the largest, and of those the largest one and the next ones up to the byte
+/// budget in all. Steady-state returns within budget complete in O(1) without
+/// sorting under the lock.
 pub(super) fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 256 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let kept_budget: usize = if crate::residency::limited_host_ram() {
+        256 << 20
+    } else {
+        512 << 20
+    };
+    let max_count = snapshots_kept();
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let (pool, total) = &mut *guard;
+    *total = total.saturating_add(v.capacity());
     pool.push(v);
+    if pool.len() <= max_count && *total <= kept_budget {
+        return;
+    }
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+    let (mut kept, mut kept_total) = (0, 0usize);
+    for v in pool.iter().take(max_count) {
+        let next = kept_total.saturating_add(v.capacity());
+        if kept > 0 && next > kept_budget {
             break;
         }
+        kept_total = next;
         kept += 1;
     }
+    *total = kept_total;
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
-    drop(pool);
+    drop(guard);
     drop(gone);
 }
 
@@ -288,78 +308,10 @@ pub(crate) fn wide_back() -> bool {
 
 pub(super) type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads kept for [`wide`]: what they are to do, and the word that there
-/// is something.
-pub(super) struct Workers {
-    pub(super) jobs: Mutex<std::collections::VecDeque<Job>>,
-    pub(super) more: std::sync::Condvar,
-    /// How many jobs there are, for [`spin`].
-    pub(super) there: std::sync::atomic::AtomicUsize,
-}
-
-/// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
-/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
-/// more, 95 times a frame.
-pub(super) fn spin(there: impl Fn() -> bool) {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    if most == 0 || there() {
-        return;
-    }
-    let began = std::time::Instant::now();
-    while !there() && (began.elapsed().as_micros() as u64) < most {
-        for _ in 0..16 {
-            std::hint::spin_loop();
-        }
-    }
-}
-
-/// How many threads are kept for [`wide`].
-pub(super) fn wide_threads() -> usize {
-    // Perso: `VICTORY_WIDE_THREADS` (as in Neptune) overrides the count.
-    std::env::var("VICTORY_WIDE_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6), |n| n.clamp(1, 16))
-}
-
-pub(super) fn workers() -> &'static Workers {
-    static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(std::collections::VecDeque::new()),
-        more: std::sync::Condvar::new(),
-        there: std::sync::atomic::AtomicUsize::new(0),
-    });
-    STARTED.call_once(|| {
-        for i in 0..wide_threads() {
-            let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
-                crate::cores::keep_helper_on_fast_cores("victory-wide");
-                let workers = WORKERS.get().expect("made above");
-                loop {
-                    let job = {
-                        // A little while awake first: the next work comes
-                        // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if let Some(job) = jobs.pop_front() {
-                                workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
-                            }
-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    job();
-                }
-            });
-        }
-    });
-    workers
-}
-
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
+/// Runs `jobs` on the kept `victory-wide` pool threads and on this one, and
+/// returns when all of them are done (lock-free work distribution via
+/// [`crate::land::each_wide`], avoiding duplicate worker pools and per-job
+/// `Arc`/`Box` wrapper allocations).
 pub(super) fn wide(jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
@@ -367,50 +319,12 @@ pub(super) fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    struct Done {
-        left: std::sync::atomic::AtomicUsize,
-        lock: Mutex<bool>,
-        cond: std::sync::Condvar,
-    }
-    let workers = workers();
-    let done = Arc::new(Done {
-        left: std::sync::atomic::AtomicUsize::new(jobs.len()),
-        lock: Mutex::new(false),
-        cond: std::sync::Condvar::new(),
+    let slots: Vec<Mutex<Option<Job>>> = jobs.into_iter().map(|j| Mutex::new(Some(j))).collect();
+    crate::land::each_wide(slots.len(), &|i| {
+        if let Some(job) = slots[i].lock().unwrap_or_else(|e| e.into_inner()).take() {
+            job();
+        }
     });
-    {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        workers.there.fetch_add(jobs.len(), Ordering::AcqRel);
-        for job in jobs {
-            let done = done.clone();
-            queue.push_back(Box::new(move || {
-                job();
-                if done.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let mut finished = done.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *finished = true;
-                    done.cond.notify_all();
-                }
-            }));
-        }
-    }
-    workers.more.notify_all();
-    loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
-            }
-            None => break,
-        }
-    }
-    spin(|| done.left.load(Ordering::Acquire) == 0);
-    if done.left.load(Ordering::Acquire) > 0 {
-        let mut finished = done.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !*finished {
-            finished = done.cond.wait(finished).unwrap_or_else(|e| e.into_inner());
-        }
-    }
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -434,17 +348,44 @@ pub(super) static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new
 
 /// With [`wide_back`], when a submission's refreshes are done and before
 /// its lists go to the card: takes the snapshots [`Shadow::writing`] noted.
-/// Nothing to do without the switch.
+/// Nothing to do without the switch. Runs directly on the lock-free
+/// `victory-under` pool (pure memcpy, zero `VirtualProtect`, up to 16 threads).
 pub(crate) fn take_snapshots() {
     let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
     if snaps.is_empty() {
         return;
     }
-    wide(copy_jobs(snaps));
+    let mut groups: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+    let mut bytes = 0usize;
+    for (src, dst, len) in snaps {
+        let mut at = 0;
+        while at < len {
+            let n = (WIDE_JOB - bytes).min(len - at);
+            group.push((src + at, dst + at, n));
+            at += n;
+            bytes += n;
+            if bytes >= WIDE_JOB {
+                groups.push(std::mem::take(&mut group));
+                bytes = 0;
+            }
+        }
+    }
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    crate::land::each_under(groups.len(), &|g| {
+        for &(src, dst, len) in &groups[g] {
+            // SAFETY: the caller's ranges: a host copy's mapping and
+            // its snapshot, which do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+    });
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
@@ -502,51 +443,19 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// are, the title address the copy starts at, offsets from and to): the
 /// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
 /// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
-/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
-/// work of about [`WIDE_JOB`] bytes that hold whole pieces.
+/// (offset, bytes) in order. Runs on the lock-free `victory-land` pool (up to
+/// 16 threads, idle during the copy-queue fetch), in pieces of work of about
+/// [`WIDE_JOB`] bytes that hold whole pieces, with zero shared result-mutex
+/// contention.
 pub(super) fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
     // A job's part of a scan: the scan, then which and place.
     type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let found: Arc<Mutex<Found>> = Arc::default();
-    let mut jobs: Vec<Job> = Vec::new();
+    let mut groups: Vec<Vec<Part>> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
-    let flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if group.is_empty() {
-            return;
-        }
-        let found = found.clone();
-        jobs.push(Box::new(move || {
-            let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
-                let mut pieces = Vec::new();
-                let mut at = from;
-                while at < to {
-                    let n = (PIECE - (start + at) % PIECE).min(to - at);
-                    // SAFETY: inside the copy's mapping and its snapshot
-                    // (which holds the copy's bytes at the copy's offsets);
-                    // nothing writes either while a submission's results
-                    // are compared.
-                    let (now, old) = unsafe {
-                        (
-                            std::slice::from_raw_parts((data + at) as *const u8, n),
-                            std::slice::from_raw_parts((before + at) as *const u8, n),
-                        )
-                    };
-                    if now != old {
-                        pieces.push((at, n));
-                    }
-                    at += n;
-                }
-                mine.push((which, place, pieces));
-            }
-            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
-        }));
-    };
     let count = scans.len();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
@@ -565,14 +474,48 @@ pub(super) fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Ve
             place += 1;
             at = next;
             if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+                groups.push(std::mem::take(&mut group));
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    wide(jobs);
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    if groups.is_empty() {
+        return vec![Vec::new(); count];
+    }
+    let results: Vec<std::sync::OnceLock<Found>> = (0..groups.len()).map(|_| std::sync::OnceLock::new()).collect();
+    crate::land::each(groups.len(), &|g| {
+        let part = &groups[g];
+        let mut mine: Found = Vec::with_capacity(part.len());
+        for &(data, before, start, from, to, which, place) in part {
+            let mut pieces = Vec::new();
+            let mut at = from;
+            while at < to {
+                let n = (PIECE - (start + at) % PIECE).min(to - at);
+                // SAFETY: inside the copy's mapping and its snapshot
+                // (which holds the copy's bytes at the copy's offsets);
+                // nothing writes either while a submission's results
+                // are compared.
+                let (now, old) = unsafe {
+                    (
+                        std::slice::from_raw_parts((data + at) as *const u8, n),
+                        std::slice::from_raw_parts((before + at) as *const u8, n),
+                    )
+                };
+                if now != old {
+                    pieces.push((at, n));
+                }
+                at += n;
+            }
+            if !pieces.is_empty() {
+                mine.push((which, place, pieces));
+            }
+        }
+        let _ = results[g].set(mine);
+    });
+    let mut found: Found = results.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten().collect();
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
     for (which, _, pieces) in found {

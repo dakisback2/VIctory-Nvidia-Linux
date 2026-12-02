@@ -34,7 +34,8 @@
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU32;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -535,13 +536,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if matches!(role, Role::Alpha | Role::AlphaFallback) && (constant > 0.0 || alpha() == 0.0) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
-    {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 12 {
-            *said += 1;
-            tracing::info!(?role, size = ?views.size, slices = views.slices, level, constant, "a stand-in for the indirect light");
-        }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.load(Ordering::Relaxed) < 12 && SAID.fetch_add(1, Ordering::Relaxed) < 12 {
+        tracing::info!(?role, size = ?views.size, slices = views.slices, level, constant, "a stand-in for the indirect light");
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);

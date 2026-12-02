@@ -18,7 +18,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -34,7 +34,7 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 
 pub struct Dsp {
     max_streams: u32,
-    active: Mutex<u32>,
+    active: AtomicU32,
 }
 
 /// What activation describes.
@@ -101,7 +101,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     );
     let dsp = Box::new(Dsp {
         max_streams,
-        active: Mutex::new(0),
+        active: AtomicU32::new(0),
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
@@ -158,11 +158,15 @@ pub extern "system" fn XDspActivate(
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
-        let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
-        if *active >= dsp.max_streams {
+        if dsp
+            .active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < dsp.max_streams).then_some(n + 1)
+            })
+            .is_err()
+        {
             return E_OUTOFMEMORY;
         }
-        *active += 1;
     }
     let new = Box::new(Stream {
         dsp,
@@ -191,7 +195,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    dsp.active.fetch_sub(1, Ordering::Release);
     S_OK
 }
 
@@ -217,6 +221,7 @@ pub extern "system" fn XDspSubmitCommand(
     unsafe {
         std::ptr::write_volatile(&mut status.submitted, next);
         std::ptr::write_volatile(&mut status.result, S_OK);
+        fence(Ordering::Release);
         std::ptr::write_volatile(&mut status.completed, next);
     }
     if !ticket.is_null() {
@@ -309,6 +314,45 @@ mod tests {
             S_OK
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn atomic_stream_limit_enforces_max_streams() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                4,
+                2,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let desc = StreamDesc {
+            kind: 2,
+            options: 0,
+            frames: 0x200,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut s1, mut s2, mut s3) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let mut st = std::ptr::null();
+        assert_eq!(XDspActivate(dsp, &desc, &mut st, &mut s1), S_OK);
+        assert_eq!(XDspActivate(dsp, &desc, &mut st, &mut s2), S_OK);
+        assert_eq!(XDspActivate(dsp, &desc, &mut st, &mut s3), E_OUTOFMEMORY);
+        assert_eq!(XDspDeactivate(s1), S_OK);
+        assert_eq!(XDspActivate(dsp, &desc, &mut st, &mut s3), S_OK);
+        assert_eq!(XDspDeactivate(s2), S_OK);
+        assert_eq!(XDspDeactivate(s3), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

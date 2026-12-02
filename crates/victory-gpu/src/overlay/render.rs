@@ -665,9 +665,9 @@ impl OverlayController {
             dirty_band: None,
             started_at: now,
             last_present: None,
-            last_text_render: now - TEXT_REFRESH_INTERVAL,
-            last_graph_render: now - GRAPH_REFRESH_INTERVAL,
-            last_vram_query: now - VRAM_SAMPLE_INTERVAL,
+            last_text_render: now.checked_sub(TEXT_REFRESH_INTERVAL).unwrap_or(now),
+            last_graph_render: now.checked_sub(GRAPH_REFRESH_INTERVAL).unwrap_or(now),
+            last_vram_query: now.checked_sub(VRAM_SAMPLE_INTERVAL).unwrap_or(now),
             last_vram: [0; 4],
             last_pool_stats: (0, 0),
             prev_counters: read_counters(),
@@ -675,7 +675,7 @@ impl OverlayController {
             gpu: None,
             gpu_failed: false,
             prev_keys: 0,
-            last_hotkey_at: now - HOTKEY_DEBOUNCE,
+            last_hotkey_at: now.checked_sub(HOTKEY_DEBOUNCE).unwrap_or(now),
             dirty_text: true,
             dirty_graph: true,
             force_render: true,
@@ -823,8 +823,10 @@ impl OverlayController {
         let began = Instant::now();
         self.last_height = height;
         let now = began;
-        let should_render_text =
-            self.dirty_text && now.duration_since(self.last_text_render) >= TEXT_REFRESH_INTERVAL;
+        let first_sample_ready = self.snapshot.fps <= 0.0 && self.tracker.has_samples();
+        let should_render_text = first_sample_ready
+            || (self.dirty_text
+                && now.duration_since(self.last_text_render) >= TEXT_REFRESH_INTERVAL);
         let should_render_graph = self.dirty_graph
             && Canvas::graph_band(self.mode).is_some()
             && now.duration_since(self.last_graph_render) >= GRAPH_REFRESH_INTERVAL;
@@ -986,9 +988,11 @@ impl OverlayController {
         };
         let now_ms = now.duration_since(self.started_at).as_millis() as u64;
         self.tracker.push_at(sample, now_ms);
-        if frame_ms > 0.0 {
-            if self.snapshot.frame_history.len() == super::metrics::HISTORY_LEN {
-                self.snapshot.frame_history.remove(0);
+        if frame_ms.is_finite() && frame_ms > 0.0 {
+            self.snapshot.cur_ms = frame_ms;
+            if self.snapshot.frame_history.len() >= super::metrics::HISTORY_LEN {
+                let excess = self.snapshot.frame_history.len() + 1 - super::metrics::HISTORY_LEN;
+                self.snapshot.frame_history.drain(..excess);
             }
             self.snapshot.frame_history.push(frame_ms as f32);
         }
@@ -1365,7 +1369,7 @@ mod tests {
         );
 
         // Exercise dirty-rect partial graph-only GPU upload on slot 0 (same full_gen=1).
-        snap.frame_history = vec![120.0; 180];
+        snap.frame_history = vec![120.0; crate::overlay::metrics::HISTORY_LEN];
         let band = canvas
             .render_graph_only(&snap, OverlayMode::Full)
             .expect("dirty band for Full mode");

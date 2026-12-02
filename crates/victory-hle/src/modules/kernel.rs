@@ -7,7 +7,9 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CStr, c_char, c_void};
+use std::borrow::Cow;
+use std::ffi::{CStr, OsStr, c_char, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -302,10 +304,10 @@ fn handle(m: &HleModule) -> *mut c_void {
 fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
     // As the Windows loader does, a name without extension means a DLL.
-    let file = if file.contains('.') {
-        file.to_owned()
+    let file: Cow<'_, str> = if file.contains('.') {
+        Cow::Borrowed(file)
     } else {
-        format!("{file}.dll")
+        Cow::Owned(format!("{file}.dll"))
     };
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
@@ -315,7 +317,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
             Ok(None) => {}
             // Not the host: it would load the unpatched DLL from the title's folder.
             Err(error) => {
-                tracing::error!(dll = file, %error, "mapping a title DLL failed");
+                tracing::error!(dll = %file, %error, "mapping a title DLL failed");
                 host::set_last_error(ERROR_MOD_NOT_FOUND);
                 return Some(std::ptr::null_mut());
             }
@@ -325,10 +327,10 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
+    let host_dll = HostPolicy::default_allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
-            tracing::info!(dll = file, "loaded as a pseudo module");
+            tracing::info!(dll = %file, "loaded as a pseudo module");
         }
         return Some(handle(m));
     }
@@ -442,6 +444,120 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     }
 }
 
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// How console thread-affinity pins are mapped on high-core-count PCs.
+///
+/// Console titles pin threads onto their fixed 7-core Xbox topology (often
+/// placing several threads onto the same single core mask). On a 16+ thread
+/// host, hard-pinning multiple game threads onto one core starves them while
+/// dozens of cores sit idle; `Soft` keeps the full process affinity mask
+/// (respecting `taskset` / `WINE_CPU_TOPOLOGY`) and passes single-core masks
+/// as a soft `SetThreadIdealProcessor` locality hint instead.
+/// `VICTORY_TITLE_AFFINITY=host` (or `0`) passes masks through unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AffinityMode {
+    Host,
+    Soft,
+}
+
+fn parse_affinity_mode(value: Option<&OsStr>, cpus: usize) -> AffinityMode {
+    match value.and_then(OsStr::to_str).map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("host") || v == "0" => AffinityMode::Host,
+        Some(v)
+            if v.eq_ignore_ascii_case("soft")
+                || v.eq_ignore_ascii_case("free")
+                || v.eq_ignore_ascii_case("unlock")
+                || v == "1" =>
+        {
+            AffinityMode::Soft
+        }
+        _ if cpus >= 16 => AffinityMode::Soft,
+        _ => AffinityMode::Host,
+    }
+}
+
+fn affinity_mode() -> AffinityMode {
+    static MODE: std::sync::OnceLock<AffinityMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let mode = parse_affinity_mode(std::env::var_os("VICTORY_TITLE_AFFINITY").as_deref(), cpus);
+        tracing::info!(?mode, cpus, "title thread affinity mode (VICTORY_TITLE_AFFINITY=host|soft)");
+        mode
+    })
+}
+
+/// Computes `(effective_mask, optional_ideal_cpu)` for a requested affinity mask.
+fn resolve_affinity_mask(
+    requested: usize,
+    process_mask: usize,
+    mode: AffinityMode,
+) -> Option<(usize, Option<u32>)> {
+    if requested == 0 {
+        return None;
+    }
+    match mode {
+        AffinityMode::Host => Some((requested, None)),
+        AffinityMode::Soft => {
+            let target = if process_mask != 0 {
+                process_mask
+            } else {
+                requested
+            };
+            let ideal = (requested.count_ones() == 1 && (requested & target) != 0)
+                .then(|| requested.trailing_zeros());
+            Some((target, ideal))
+        }
+    }
+}
+
+/// Logs the first 16 distinct affinity masks the title requests, without
+/// contention on repeated calls.
+fn note_affinity_mask(requested: usize, target: usize, mode: AffinityMode) {
+    static SEEN: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+    for slot in &SEEN {
+        let current = slot.load(Ordering::Relaxed);
+        if current == requested {
+            return;
+        }
+        if current == 0
+            && slot
+                .compare_exchange(0, requested, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::info!(
+                requested = format_args!("{requested:#x}"),
+                effective = format_args!("{target:#x}"),
+                ?mode,
+                "title SetThreadAffinityMask"
+            );
+            return;
+        }
+    }
+}
+
+/// [`AffinityMode`].
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    let mode = affinity_mode();
+    let process_mask = if mode == AffinityMode::Soft {
+        host::process_affinity_mask().unwrap_or(0)
+    } else {
+        0
+    };
+    let Some((target, ideal)) = resolve_affinity_mask(mask, process_mask, mode) else {
+        host::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    note_affinity_mask(mask, target, mode);
+    let prev = host::set_thread_affinity_mask(thread, target);
+    if prev != 0
+        && let Some(cpu) = ideal
+    {
+        host::set_thread_ideal_processor(thread, cpu);
+    }
+    prev
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -477,6 +593,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadAffinityMask),
         ],
     }
 }
@@ -497,7 +614,10 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessAffinityMask, SetThreadAffinityMask, SetThreadIdealProcessor,
+        TerminateProcess,
+    };
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -579,6 +699,27 @@ mod host {
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
+    }
+
+    pub(super) fn process_affinity_mask() -> Option<usize> {
+        let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
+        // SAFETY: plain process query into valid stack pointers.
+        let ok = unsafe {
+            GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask)
+        };
+        (ok != 0 && proc_mask != 0).then_some(proc_mask)
+    }
+
+    pub(super) fn set_thread_affinity_mask(thread: *mut c_void, mask: usize) -> usize {
+        // SAFETY: see above.
+        unsafe { SetThreadAffinityMask(thread, mask) }
+    }
+
+    pub(super) fn set_thread_ideal_processor(thread: *mut c_void, processor: u32) {
+        // SAFETY: see above.
+        unsafe {
+            SetThreadIdealProcessor(thread, processor);
+        }
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
@@ -675,6 +816,16 @@ mod host {
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
         std::process::exit(code as i32)
     }
+
+    pub(super) fn process_affinity_mask() -> Option<usize> {
+        None
+    }
+
+    pub(super) fn set_thread_affinity_mask(_: *mut c_void, mask: usize) -> usize {
+        mask
+    }
+
+    pub(super) fn set_thread_ideal_processor(_: *mut c_void, _: u32) {}
 
     pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
 
@@ -837,6 +988,64 @@ mod tests {
             // SAFETY: reads this thread's last error.
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
+        }
+    }
+
+    #[test]
+    fn affinity_mode_and_mask_resolution_handle_high_core_hosts() {
+        assert_eq!(parse_affinity_mode(None, 48), AffinityMode::Soft);
+        assert_eq!(parse_affinity_mode(None, 16), AffinityMode::Soft);
+        assert_eq!(parse_affinity_mode(None, 8), AffinityMode::Host);
+        assert_eq!(
+            parse_affinity_mode(Some(OsStr::new("host")), 48),
+            AffinityMode::Host
+        );
+        assert_eq!(
+            parse_affinity_mode(Some(OsStr::new("0")), 48),
+            AffinityMode::Host
+        );
+        assert_eq!(
+            parse_affinity_mode(Some(OsStr::new("soft")), 8),
+            AffinityMode::Soft
+        );
+        assert_eq!(
+            parse_affinity_mode(Some(OsStr::new("free")), 8),
+            AffinityMode::Soft
+        );
+
+        let all48 = (1usize << 48) - 1;
+        assert_eq!(resolve_affinity_mask(0, all48, AffinityMode::Soft), None);
+        assert_eq!(resolve_affinity_mask(0, all48, AffinityMode::Host), None);
+        assert_eq!(
+            resolve_affinity_mask(1 << 3, all48, AffinityMode::Host),
+            Some((1 << 3, None))
+        );
+        assert_eq!(
+            resolve_affinity_mask(1 << 3, all48, AffinityMode::Soft),
+            Some((all48, Some(3)))
+        );
+        assert_eq!(
+            resolve_affinity_mask(0x7f, all48, AffinityMode::Soft),
+            Some((all48, None))
+        );
+        // Restricted process mask (e.g. taskset / CCD pin): stays within proc_mask
+        // and omits out-of-range ideal processor hints.
+        assert_eq!(
+            resolve_affinity_mask(1 << 0, 0x0fc0, AffinityMode::Soft),
+            Some((0x0fc0, None))
+        );
+        assert_eq!(SetThreadAffinityMask(std::ptr::null_mut(), 0), 0);
+
+        // Zero-alloc default host allowlist matches `HostPolicy::default()`.
+        let policy = HostPolicy::default();
+        for dll in [
+            "KERNEL32.DLL",
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "vcruntime140_1.dll",
+            "wininet.dll",
+            "xgameruntime.dll",
+        ] {
+            assert_eq!(HostPolicy::default_allows(dll), policy.allows(dll), "{dll}");
         }
     }
 }

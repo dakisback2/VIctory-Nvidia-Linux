@@ -113,11 +113,197 @@ uint4 load4(uint source, uint at) {
 uint add_sat_budget(uint a, uint b) {
     return (a > BUDGET || b > BUDGET || (BUDGET + 1u - a) <= b) ? (BUDGET + 1u) : (a + b);
 }
+uint clamp_job(uint slot, out uint out_kind, out uint out_words, out uint out_dst, out uint out_asked) {
+    uint4 job = jobs.Load4(16 + slot * 16);
+    uint src_id = job.x & 15u;
+    uint kind = (job.x >> 4) & 15u;
+    uint words = min((job.x >> 8) & 15u, 5u);
+    out_kind = kind;
+    out_words = words;
+    out_dst = job.z;
+    uint record[5] = {0, 0, 0, 0, 0};
+    if (words == 3u) {
+        uint3 r3 = load3(src_id, job.y);
+        record[0] = r3.x; record[1] = r3.y; record[2] = r3.z;
+    } else if (words >= 4u) {
+        uint4 r4 = load4(src_id, job.y);
+        record[0] = r4.x; record[1] = r4.y; record[2] = r4.z; record[3] = r4.w;
+        if (words == 5u) {
+            record[4] = load1(src_id, job.y + 16u);
+        }
+    } else {
+        for (uint w = 0u; w < words; w++) {
+            record[w] = load1(src_id, job.y + w * 4u);
+        }
+    }
+    uint cost = 0u;
+    uint asked = 0u;
+    if (kind <= 1u) {
+        if (record[0] >= 1u << 23) {
+            record[0] = 0;
+            record[1] = 0;
+        }
+        record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
+        cost = record[0] * record[1];
+    } else if (kind == 2u) {
+        uint3 g = uint3(record[0], record[1], record[2]);
+        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+            g = uint3(0, 0, 0);
+        }
+        cost = g.x * g.y * g.z * 64u;
+        record[0] = g.x;
+        record[1] = g.y;
+        record[2] = g.z;
+    } else {
+        if (record[0] > 65535u) {
+            record[0] = 0;
+            record[1] = 0;
+            record[2] = 0;
+        }
+        asked = record[0];
+        record[1] = min(record[1], 1u);
+        record[2] = min(record[2], 1u);
+        cost = record[0] * record[1] * record[2] * 128u;
+    }
+    out_asked = asked;
+    if (words == 3u) {
+        dst_args.Store3(job.z, uint3(record[0], record[1], record[2]));
+    } else if (words >= 4u) {
+        dst_args.Store4(job.z, uint4(record[0], record[1], record[2], record[3]));
+        if (words == 5u) {
+            dst_args.Store(job.z + 16u, record[4]);
+        }
+    } else {
+        for (uint s = 0u; s < words; s++) {
+            dst_args.Store(job.z + s * 4u, record[s]);
+        }
+    }
+    return cost * (job.x >> 16);
+}
 [RootSignature(RS)]
 [numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = min(jobs.Load(0), 1024u);
     if (count == 0u) {
+        return;
+    }
+    uint lane_count = WaveGetLaneCount();
+    // Uniform single-wave fast path for small batches (<= 32 jobs on RTX 5080):
+    // warps 1..7 exit immediately; wave 0 runs with zero LDS traffic, zero
+    // group barriers, and a single global budget atomic in the common case.
+    if (count <= min(lane_count, 32u)) {
+        if (gi >= lane_count) {
+            return;
+        }
+        uint kind = 0u;
+        uint words = 0u;
+        uint job_z = 0u;
+        uint asked = 0u;
+        uint cost = 0u;
+        if (gi < count) {
+            cost = clamp_job(gi, kind, words, job_z, asked);
+        }
+        uint lo = WaveActiveSum(cost & 0xFFFFu);
+        uint hi = WaveActiveSum(cost >> 16u) + (lo >> 16u);
+        uint total = (hi > (BUDGET >> 16u)) ? (BUDGET + 1u) : ((hi << 16u) | (lo & 0xFFFFu));
+        if (total > BUDGET) {
+            total = BUDGET + 1u;
+        }
+        uint biggest_all = WaveActiveMax(cost);
+        uint m_max = WaveActiveMax(asked);
+        uint m_sum = WaveActiveSum(min(asked, 1u << 24));
+        uint all_ok = 0u;
+        uint before = 0u;
+        if (gi == 0u) {
+            if (m_sum > 0u) {
+                uint was;
+                budget.InterlockedMax(4, m_max, was);
+                budget.InterlockedAdd(8, m_sum, was);
+            }
+            if (total == 0u) {
+                all_ok = 1u;
+            } else {
+                // `budget[0]` is monotonically non-decreasing from 0, so a plain
+                // load + single CAS succeeds in 1 atomic when uncontended and
+                // returns the exact coherent value in `prev` on contention.
+                before = budget.Load(0);
+                for (uint attempt = 0u; attempt < 2u; attempt++) {
+                    if (before < BUDGET && total <= BUDGET - before) {
+                        uint prev;
+                        budget.InterlockedCompareExchange(0, before, before + total, prev);
+                        if (prev == before) {
+                            all_ok = 1u;
+                            if (biggest_all >= (1u << 22)) {
+                                uint told;
+                                budget.InterlockedMax(16, biggest_all, told);
+                            }
+                            break;
+                        }
+                        before = prev;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if (WaveReadLaneFirst(all_ok) != 0u) {
+            return;
+        }
+        // Rare budget-overflow path: all lanes of wave 0 stay active so
+        // `WaveReadLaneAt` reads every job's cost in lane order without LDS.
+        before = WaveReadLaneFirst(before);
+        [allow_uav_condition]
+        while (before < BUDGET) {
+            uint next = before;
+            for (uint j = 0u; j < count; j++) {
+                uint c = WaveReadLaneAt(cost, j);
+                if (c > 0u && next < BUDGET) {
+                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                }
+            }
+            if (next == before) break;
+            uint done = 0u;
+            uint prev = before;
+            if (gi == 0u) {
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                done = (prev == before) ? 1u : 0u;
+            }
+            if (WaveReadLaneFirst(done) != 0u) break;
+            before = WaveReadLaneFirst(prev);
+        }
+        uint at = before;
+        uint my_fit = 1u;
+        uint refused = 0u;
+        uint biggest = 0u;
+        for (uint k = 0u; k < count; k++) {
+            uint c = WaveReadLaneAt(cost, k);
+            uint fit = 1u;
+            if (c > 0u) {
+                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                refused += 1u - fit;
+                biggest = max(biggest, c);
+            }
+            if (k == gi) {
+                my_fit = fit;
+            }
+        }
+        if (gi == 0u) {
+            uint told;
+            if (refused > 0u) {
+                budget.InterlockedAdd(12, refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
+        }
+        if (gi < count && my_fit == 0u) {
+            uint zero_words = min(words, kind > 1u ? 3u : 2u);
+            for (uint s = 0u; s < zero_words; s++) {
+                dst_args.Store(job_z + s * 4u, 0u);
+            }
+        }
         return;
     }
     uint local_sum = 0u;
@@ -127,56 +313,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Clamp up to 1024 jobs in 4 strided passes of 256 threads and store
     // optimistically; budget overflow (rare slow path) zeroes rejected slots.
     for (uint slot = gi; slot < count; slot += 256u) {
-        uint4 job = jobs.Load4(16 + slot * 16);
-        uint src_id = job.x & 15u;
-        uint kind = (job.x >> 4) & 15u;
-        uint words = min((job.x >> 8) & 15u, 5u);
-        uint record[5] = {0, 0, 0, 0, 0};
-        if (words == 3u) {
-            uint3 r3 = load3(src_id, job.y);
-            record[0] = r3.x; record[1] = r3.y; record[2] = r3.z;
-        } else if (words >= 4u) {
-            uint4 r4 = load4(src_id, job.y);
-            record[0] = r4.x; record[1] = r4.y; record[2] = r4.z; record[3] = r4.w;
-            if (words == 5u) {
-                record[4] = load1(src_id, job.y + 16u);
-            }
-        } else {
-            for (uint w = 0u; w < words; w++) {
-                record[w] = load1(src_id, job.y + w * 4u);
-            }
-        }
-        uint cost = 0u;
-        uint asked = 0u;
-        if (kind <= 1u) {
-            if (record[0] >= 1u << 23) {
-                record[0] = 0;
-                record[1] = 0;
-            }
-            record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
-            cost = record[0] * record[1];
-        } else if (kind == 2u) {
-            uint3 g = uint3(record[0], record[1], record[2]);
-            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
-            if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
-                g = uint3(0, 0, 0);
-            }
-            cost = g.x * g.y * g.z * 64u;
-            record[0] = g.x;
-            record[1] = g.y;
-            record[2] = g.z;
-        } else {
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
-            }
-            asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            cost = record[0] * record[1] * record[2] * 128u;
-        }
-        cost *= job.x >> 16;
+        uint kind;
+        uint words;
+        uint job_z;
+        uint asked;
+        uint cost = clamp_job(slot, kind, words, job_z, asked);
         costs[slot] = cost;
         local_sum = add_sat_budget(local_sum, cost);
         local_max = max(local_max, cost);
@@ -184,38 +325,28 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             local_mesh_max = max(local_mesh_max, asked);
             local_mesh_sum += min(asked, 1u << 24);
         }
-        if (words == 3u) {
-            dst_args.Store3(job.z, uint3(record[0], record[1], record[2]));
-        } else if (words >= 4u) {
-            dst_args.Store4(job.z, uint4(record[0], record[1], record[2], record[3]));
-            if (words == 5u) {
-                dst_args.Store(job.z + 16u, record[4]);
-            }
-        } else {
-            for (uint s = 0u; s < words; s++) {
-                dst_args.Store(job.z + s * 4u, record[s]);
-            }
-        }
     }
     // SM 6.0 wave-level reduction (split-16-bit exact saturating sum prevents
     // u32 overflow for up to 128-lane waves), collapsing 8 tree barriers to 1.
-    uint lo = WaveActiveSum(local_sum & 0xFFFFu);
-    uint hi = WaveActiveSum(local_sum >> 16u) + (lo >> 16u);
-    uint w_sum = (hi > (BUDGET >> 16u)) ? (BUDGET + 1u) : ((hi << 16u) | (lo & 0xFFFFu));
-    if (w_sum > BUDGET) {
-        w_sum = BUDGET + 1u;
-    }
-    uint w_max = WaveActiveMax(local_max);
-    uint w_mesh_max = WaveActiveMax(local_mesh_max);
-    uint w_mesh_sum = WaveActiveSum(local_mesh_sum);
-    uint lane_count = WaveGetLaneCount();
     uint wave_count = 256u / lane_count;
+    uint active_waves = min(wave_count, (count + lane_count - 1u) / lane_count);
     uint wave_id = gi / lane_count;
-    if (WaveIsFirstLane()) {
-        sum_costs[wave_id] = w_sum;
-        max_cost[wave_id] = w_max;
-        mesh_max[wave_id] = w_mesh_max;
-        mesh_sum[wave_id] = w_mesh_sum;
+    if (wave_id < active_waves) {
+        uint lo = WaveActiveSum(local_sum & 0xFFFFu);
+        uint hi = WaveActiveSum(local_sum >> 16u) + (lo >> 16u);
+        uint w_sum = (hi > (BUDGET >> 16u)) ? (BUDGET + 1u) : ((hi << 16u) | (lo & 0xFFFFu));
+        if (w_sum > BUDGET) {
+            w_sum = BUDGET + 1u;
+        }
+        uint w_max = WaveActiveMax(local_max);
+        uint w_mesh_max = WaveActiveMax(local_mesh_max);
+        uint w_mesh_sum = WaveActiveSum(local_mesh_sum);
+        if (WaveIsFirstLane()) {
+            sum_costs[wave_id] = w_sum;
+            max_cost[wave_id] = w_max;
+            mesh_max[wave_id] = w_mesh_max;
+            mesh_sum[wave_id] = w_mesh_sum;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0u) {
@@ -223,7 +354,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint biggest_all = 0u;
         uint m_max = 0u;
         uint m_sum = 0u;
-        for (uint w = 0u; w < wave_count; w++) {
+        for (uint w = 0u; w < active_waves; w++) {
             total = add_sat_budget(total, sum_costs[w]);
             biggest_all = max(biggest_all, max_cost[w]);
             m_max = max(m_max, mesh_max[w]);
@@ -233,20 +364,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (total == 0u) {
             all_ok = 1u;
         } else {
-            uint before;
-            budget.InterlockedOr(0, 0, before);
+            uint before = budget.Load(0);
             // Common fast path: entire batch fits within remaining budget in one atomic.
-            if (before < BUDGET && total <= BUDGET - before) {
-                uint prev;
-                budget.InterlockedCompareExchange(0, before, before + total, prev);
-                if (prev == before) {
-                    all_ok = 1u;
-                    if (biggest_all >= (1u << 22)) {
-                        uint told;
-                        budget.InterlockedMax(16, biggest_all, told);
+            for (uint attempt = 0u; attempt < 2u; attempt++) {
+                if (before < BUDGET && total <= BUDGET - before) {
+                    uint prev;
+                    budget.InterlockedCompareExchange(0, before, before + total, prev);
+                    if (prev == before) {
+                        all_ok = 1u;
+                        if (biggest_all >= (1u << 22)) {
+                            uint told;
+                            budget.InterlockedMax(16, biggest_all, told);
+                        }
+                        break;
                     }
-                } else {
                     before = prev;
+                } else {
+                    break;
                 }
             }
             if (all_ok == 0u) {
@@ -323,6 +457,22 @@ pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
     source | (kind << 4) | (words(kind).unwrap_or(0) << 8) | (times << 16)
 }
 
+/// Packs `(source < 16, offset: u32, kind < 16)` losslessly into a `u64` key.
+#[inline]
+fn pack_key(source: u32, offset: u32, kind: u32) -> u64 {
+    (u64::from(offset) << 8) | u64::from((kind << 4) | source)
+}
+
+/// Inline job slots stored directly in [`Table`] before spilling to a hash map,
+/// avoiding heap allocations for small indirect batches.
+const INLINE_JOBS: usize = 8;
+
+type BatchMap = std::collections::HashMap<
+    u64,
+    u32,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
 /// The jobs of a pass as the CPU fills them ([`SOURCE`]), and where it
 /// keeps which record is where.
 #[derive(Default)]
@@ -331,13 +481,19 @@ pub(crate) struct Table {
     at: usize,
     /// The place of the first clamped record in the scratch buffer.
     base: u32,
+    /// Number of jobs added so far (`<= JOBS`).
+    count: u32,
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
-    /// How many executions each job is charged for so far.
-    times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// Inline packed `(source, offset, kind)` keys for the first `INLINE_JOBS` jobs.
+    inline_keys: [u64; INLINE_JOBS],
+    /// Execution counts (`1..=TIMES`) for the first `INLINE_JOBS` jobs.
+    inline_times: [u8; INLINE_JOBS],
+    /// Execution counts for jobs `INLINE_JOBS..count`.
+    extra_times: Vec<u8>,
+    /// Spilled lookup table when `count > INLINE_JOBS`.
+    overflow: Option<BatchMap>,
 }
 
 impl Table {
@@ -358,6 +514,16 @@ impl Table {
         id != 0 && self.sources.contains(&id)
     }
 
+    #[inline]
+    fn times_mut(&mut self, i: u32) -> &mut u8 {
+        let idx = i as usize;
+        if idx < INLINE_JOBS {
+            &mut self.inline_times[idx]
+        } else {
+            &mut self.extra_times[idx - INLINE_JOBS]
+        }
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
@@ -366,26 +532,52 @@ impl Table {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let key = pack_key(source, offset, kind);
         let table = self.at as *mut u32;
-        let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
-        {
-            self.times[i as usize] += 1;
-            // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+        let base = self.base;
+        let place = |i: u32| u64::from(base + i * SLOT);
+        let existing = match &self.overflow {
+            None => (0..self.count as usize)
+                .rev()
+                .find(|&idx| self.inline_keys[idx] == key)
+                .map(|idx| idx as u32),
+            Some(map) => map.get(&key).copied(),
+        };
+        if let Some(i) = existing {
+            let t = self.times_mut(i);
+            if u32::from(*t) < TIMES {
+                *t += 1;
+                let times = u32::from(*t);
+                // SAFETY: the job's own word of the table ([`Table::new`]).
+                unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, times)) };
+                return Some(place(i));
+            }
         }
-        let i = self.times.len() as u32;
+        let i = self.count;
         if i == JOBS {
             return None;
         }
-        self.times.push(1);
-        self.known.insert(key, i);
+        let idx = i as usize;
+        if idx < INLINE_JOBS {
+            self.inline_keys[idx] = key;
+            self.inline_times[idx] = 1;
+        } else {
+            if self.overflow.is_none() {
+                let mut map = BatchMap::with_capacity_and_hasher(32, Default::default());
+                for (k_idx, &k) in self.inline_keys.iter().enumerate() {
+                    map.insert(k, k_idx as u32);
+                }
+                self.overflow = Some(map);
+            }
+            self.extra_times.push(1);
+            if let Some(map) = &mut self.overflow {
+                map.insert(key, i);
+            }
+        }
+        self.count = i + 1;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
-            let to = table.add(4 + 4 * i as usize);
+            let to = table.add(4 + 4 * idx);
             to.write_volatile(job(source, kind, 1));
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);

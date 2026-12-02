@@ -16,7 +16,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -37,29 +38,35 @@ macro_rules! host {
 }
 pub(crate) use host;
 
-/// Mounted drives: upper-case letter and host root (UTF-16, no trailing
-/// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+/// Bitmask of mounted drive letters (`bit i` = `'A' + i`) for lock-free
+/// fast rejection of non-virtual host paths (`C:\...`, `Z:\...`, etc.).
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// Mounted drives indexed by `letter - 'A'`: host root (UTF-16, no trailing
+/// separator, no NUL). Shared `RwLock` avoids serializing concurrent title
+/// file lookups across worker threads.
+static DRIVES: RwLock<[Option<Arc<[u16]>>; 26]> = RwLock::new([const { None }; 26]);
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
-    let mut drives = drives();
-    if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
-        return char::from_u32(letter.into());
+    let mut drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
+    for (idx, slot) in drives.iter().enumerate() {
+        if slot.as_deref() == Some(wide.as_slice()) {
+            return Some((b'A' + idx as u8) as char);
+        }
     }
     // SAFETY: no arguments.
     let host = unsafe { GetLogicalDrives() };
     let letter = (b'D'..=b'Z').rev().find(|&l| {
-        host >> (l - b'A') & 1 == 0 && !drives.iter().any(|(m, _)| *m == u16::from(l))
+        let idx = (l - b'A') as usize;
+        host >> idx & 1 == 0 && drives[idx].is_none()
     })?;
+    let idx = (letter - b'A') as usize;
     tracing::info!(drive = %char::from(letter), root = %root.display(), "virtual drive");
-    drives.push((letter.into(), wide));
+    drives[idx] = Some(Arc::from(wide));
+    MOUNTED_MASK.fetch_or(1u32 << idx, Ordering::Release);
     Some(letter.into())
 }
 
@@ -77,9 +84,10 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::info!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive");
-    let mut drives = drives();
-    drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
-    drives.push((letter as u16, root_wide(root)));
+    let wide = Arc::from(root_wide(root));
+    let mut drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
+    drives[index as usize] = Some(wide);
+    MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -142,9 +150,56 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     out
 }
 
+/// Inline stack capacity for rewritten UTF-16 paths (avoids heap allocations
+/// on almost every `CreateFile*` / `GetFileAttributes*` / `fopen` call).
+const INLINE_PATH: usize = 320;
+
+#[allow(clippy::large_enum_variant)]
+enum WideBuf {
+    Stack { buf: [u16; INLINE_PATH], len: usize },
+    Heap(Vec<u16>),
+}
+
+impl WideBuf {
+    fn as_ptr(&self) -> *const u16 {
+        match self {
+            WideBuf::Stack { buf, .. } => buf.as_ptr(),
+            WideBuf::Heap(v) => v.as_ptr(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u16] {
+        match self {
+            WideBuf::Stack { buf, len } => &buf[..*len],
+            WideBuf::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn truncate_to_volume_root(&mut self) {
+        if let [letter, colon, sep, ..] = self.as_slice()
+            && *colon == u16::from(b':')
+            && SEPARATORS.contains(sep)
+        {
+            let mut buf = [0u16; INLINE_PATH];
+            buf[0] = *letter;
+            buf[1] = *colon;
+            buf[2] = *sep;
+            buf[3] = 0;
+            *self = WideBuf::Stack { buf, len: 4 };
+        }
+    }
+}
+
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    translate_buf(path).map(|buf| match buf {
+        WideBuf::Heap(v) => v,
+        WideBuf::Stack { buf, len } => buf[..len].to_vec(),
+    })
+}
+
+fn translate_buf(path: &[u16]) -> Option<WideBuf> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -156,40 +211,77 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         return None;
     }
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
-    let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    let idx = (letter.to_ascii_uppercase() - b'A') as usize;
+    if MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << idx) == 0 {
+        return None;
+    }
+    let drives = DRIVES.read().unwrap_or_else(|e| e.into_inner());
+    let root = drives[idx].as_deref()?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
-        return Some(out);
+        return Some(WideBuf::Heap(out));
     }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
     // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
+    let need_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    let total = prefix.len() + root.len() + usize::from(need_sep) + tail.len() + 1;
+    let is_verbatim = !prefix.is_empty();
+    if total <= INLINE_PATH {
+        let mut buf = [0u16; INLINE_PATH];
+        let mut pos = 0;
+        buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        buf[pos..pos + root.len()].copy_from_slice(root);
+        pos += root.len();
+        if need_sep {
+            buf[pos] = u16::from(b'\\');
+            pos += 1;
+        }
+        if is_verbatim {
+            for &c in tail {
+                buf[pos] = if c == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    c
+                };
+                pos += 1;
+            }
+        } else {
+            buf[pos..pos + tail.len()].copy_from_slice(tail);
+            pos += tail.len();
+        }
+        buf[pos] = 0;
+        return Some(WideBuf::Stack { buf, len: total });
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(root);
+    if need_sep {
         out.push(b'\\'.into());
     }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
+    if is_verbatim {
+        out.extend(tail.iter().map(|&c| {
+            if c == u16::from(b'/') {
+                b'\\'.into()
+            } else {
+                c
+            }
+        }));
+    } else {
+        out.extend_from_slice(tail);
+    }
     out.push(0);
-    Some(out)
+    Some(WideBuf::Heap(out))
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
 /// the title's own pointer.
-struct Wide(*const u16, Option<Vec<u16>>);
+struct Wide(*const u16, Option<WideBuf>);
 
 impl Wide {
     fn ptr(&self) -> *const u16 {
-        self.1.as_ref().map_or(self.0, |p| p.as_ptr())
+        self.1.as_ref().map_or(self.0, WideBuf::as_ptr)
     }
 }
 
@@ -202,8 +294,8 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    let host = translate(path_slice);
-    trace(path_slice, host.as_deref());
+    let host = translate_buf(path_slice);
+    trace(path_slice, host.as_ref().map(WideBuf::as_slice));
     Wide(path, host)
 }
 
@@ -218,19 +310,42 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
-fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+fn narrow(path: *const c_char) -> Option<WideBuf> {
     if path.is_null() {
         return None;
     }
     // SAFETY: the title passes a NUL-terminated path.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    // The drive part is ASCII in every code page; decode only candidates.
-    match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+    // The drive part is ASCII in every code page; decode only mounted candidates.
+    let letter = match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => *letter,
         _ => {
             tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
             return None;
         }
+    };
+    let idx = (letter.to_ascii_uppercase() - b'A') as usize;
+    if MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << idx) == 0 {
+        tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
+        return None;
+    }
+    // Pure ASCII paths are identical in CP_ACP and UTF-16: skip two Win32
+    // `MultiByteToWideChar` calls and intermediate heap allocations.
+    if bytes.is_ascii() {
+        if bytes.len() <= INLINE_PATH {
+            let mut stack = [0u16; INLINE_PATH];
+            for (dst, &b) in stack.iter_mut().zip(bytes) {
+                *dst = u16::from(b);
+            }
+            let wide = &stack[..bytes.len()];
+            let host = translate_buf(wide);
+            trace(wide, host.as_ref().map(WideBuf::as_slice));
+            return host;
+        }
+        let wide: Vec<u16> = bytes.iter().map(|&b| u16::from(b)).collect();
+        let host = translate_buf(&wide);
+        trace(&wide, host.as_ref().map(WideBuf::as_slice));
+        return host;
     }
     let len = i32::try_from(bytes.len()).ok()?;
     // SAFETY: sizing call, then a call with room for `n` units.
@@ -240,19 +355,40 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
         wide
     };
-    let host = translate(&wide);
-    trace(&wide, host.as_deref());
+    let host = translate_buf(&wide);
+    trace(&wide, host.as_ref().map(WideBuf::as_slice));
     host
 }
 
+enum SmallMode {
+    Stack([u16; 32]),
+    Heap(Vec<u16>),
+}
+
+impl SmallMode {
+    fn as_ptr(&self) -> *const u16 {
+        match self {
+            SmallMode::Stack(buf) => buf.as_ptr(),
+            SmallMode::Heap(v) => v.as_ptr(),
+        }
+    }
+}
+
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
-fn widen(mode: *const c_char) -> Vec<u16> {
+fn widen(mode: *const c_char) -> SmallMode {
     if mode.is_null() {
-        return vec![0];
+        return SmallMode::Stack([0; 32]);
     }
     // SAFETY: a NUL-terminated mode string.
     let bytes = unsafe { CStr::from_ptr(mode) }.to_bytes();
-    bytes.iter().map(|&b| u16::from(b)).chain([0]).collect()
+    if bytes.len() < 32 {
+        let mut buf = [0u16; 32];
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = u16::from(b);
+        }
+        return SmallMode::Stack(buf);
+    }
+    SmallMode::Heap(bytes.iter().map(|&b| u16::from(b)).chain([0]).collect())
 }
 
 type Handle = *mut c_void;
@@ -429,12 +565,8 @@ pub extern "system" fn GetDiskFreeSpaceW(
     clusters: *mut u32,
 ) -> i32 {
     let mut p = wide(root);
-    if let Some(host) = &mut p.1
-        && let [letter, colon, sep, ..] = host[..]
-        && colon == u16::from(b':')
-        && SEPARATORS.contains(&sep)
-    {
-        *host = vec![letter, colon, sep, 0];
+    if let Some(host) = &mut p.1 {
+        host.truncate_to_volume_root();
     }
     host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
         p.ptr(),

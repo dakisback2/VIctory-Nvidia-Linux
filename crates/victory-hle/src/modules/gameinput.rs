@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -361,6 +361,19 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// True when the background poll thread owns `source` I/O (production);
+    /// false in unit tests driving `Hub::poll()` manually.
+    has_poller: bool,
+    /// Mirrors `state.slots[i].connected` for lock-free `device_status()`.
+    connected: [AtomicBool; DEVICES],
+    /// 4-bit mask of host pad slots present on the latest poll.
+    connected_pads: AtomicU8,
+    /// Last `(mask << 32) | (high << 16) | low` sent per device to skip
+    /// redundant per-frame `set_rumble` calls without locking `source`.
+    last_rumble: [AtomicU64; DEVICES],
+    /// Pending async rumble updates per host pad slot (`bit 32 = dirty`,
+    /// `bits 0..16 = low`, `bits 16..32 = high`).
+    pending_rumble: [AtomicU64; PADS],
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -384,7 +397,12 @@ fn now() -> u64 {
 }
 
 impl Hub {
+    #[cfg(test)]
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        Hub::new_with_poller(source, one_pad, false)
+    }
+
+    fn new_with_poller(source: Box<dyn Source>, one_pad: bool, has_poller: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -393,6 +411,11 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            has_poller,
+            connected: std::array::from_fn(|_| AtomicBool::new(false)),
+            connected_pads: AtomicU8::new(0),
+            last_rumble: std::array::from_fn(|_| AtomicU64::new(0)),
+            pending_rumble: std::array::from_fn(|_| AtomicU64::new(0)),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -413,14 +436,16 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad());
+        let hub = Hub::new_with_poller(source, one_pad(), true);
         hub.poll();
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(POLL);
-                hub.poll();
-            }
-        });
+        let _ = std::thread::Builder::new()
+            .name("victory-gameinput".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(POLL);
+                    hub.poll();
+                }
+            });
         hub
     }
 
@@ -432,10 +457,27 @@ impl Hub {
     fn poll(&self) {
         let (pads, keys) = {
             let mut source = lock(&self.source);
+            if self.has_poller {
+                for (slot, pending) in self.pending_rumble.iter().enumerate() {
+                    let packed = pending.swap(0, Ordering::AcqRel);
+                    if packed & (1u64 << 32) != 0 {
+                        source.rumble(slot, packed as u16, (packed >> 16) as u16);
+                    }
+                }
+            }
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let mut pad_mask = 0u8;
+        for (slot, pad) in pads.iter().enumerate() {
+            if pad.is_some() {
+                pad_mask |= 1u8 << slot;
+            }
+        }
+        self.connected_pads.store(pad_mask, Ordering::Release);
+        let events =
+            self.state()
+                .poll(&self.devices, &self.connected, self.one_pad, pads, keys);
         self.deliver(events);
     }
 
@@ -478,6 +520,7 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
+        connected: &[AtomicBool; DEVICES],
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
@@ -486,17 +529,38 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
-            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            self.update(
+                devices,
+                connected,
+                FALLBACK,
+                Some(Value::Pad(pad)),
+                now,
+                &mut events,
+            );
+            self.update(
+                devices,
+                connected,
+                KEYBOARD,
+                Some(Value::Keys(keys)),
+                now,
+                &mut events,
+            );
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+            self.update(devices, connected, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, connected, FALLBACK, fallback, now, &mut events);
+        self.update(
+            devices,
+            connected,
+            KEYBOARD,
+            Some(Value::Keys(keys)),
+            now,
+            &mut events,
+        );
         events
     }
 
@@ -505,6 +569,7 @@ impl State {
     fn update(
         &mut self,
         devices: &[Device; DEVICES],
+        connected: &[AtomicBool; DEVICES],
         index: usize,
         value: Option<Value>,
         now: u64,
@@ -513,6 +578,7 @@ impl State {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        connected[index].store(slot.connected, Ordering::Release);
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
@@ -938,7 +1004,7 @@ extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
 extern "system" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.hub().state().slots[device.index].connected {
+    if device.hub().connected[device.index].load(Ordering::Acquire) {
         STATUS_CONNECTED
     } else {
         0
@@ -951,7 +1017,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    let one_pad = device.hub().one_pad;
+    let hub = device.hub();
+    let one_pad = hub.one_pad;
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
@@ -962,16 +1029,36 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    let mut source = lock(&device.hub().source);
-    if one_pad {
-        // The one pad is every host pad.
+    let (low, high) = (speed(low), speed(high));
+    let packed = u32::from(low) | (u32::from(high) << 16);
+    let mask = if one_pad {
+        hub.connected_pads.load(Ordering::Acquire)
+    } else {
+        1u8 << device.index
+    };
+    if one_pad && mask == 0 {
+        // No host pad connected: skip locking `source` or probing XInput.
+        hub.last_rumble[device.index].store(0, Ordering::Relaxed);
+        return;
+    }
+    let key = (u64::from(mask) << 32) | u64::from(packed);
+    if hub.last_rumble[device.index].swap(key, Ordering::Relaxed) == key {
+        return;
+    }
+    if hub.has_poller {
+        let dirty = (1u64 << 32) | u64::from(packed);
         for slot in 0..PADS {
-            if source.pad(slot).is_some() {
-                source.rumble(slot, speed(low), speed(high));
+            if mask & (1u8 << slot) != 0 {
+                hub.pending_rumble[slot].store(dirty, Ordering::Release);
             }
         }
-    } else {
-        source.rumble(device.index, speed(low), speed(high));
+        return;
+    }
+    let mut source = lock(&hub.source);
+    for slot in 0..PADS {
+        if mask & (1u8 << slot) != 0 {
+            source.rumble(slot, low, high);
+        }
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1216,27 +1303,35 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            let mut down = scripted();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
-            down.into_iter()
-                .map(|vk| KeyState {
-                    // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            let down = scripted();
+            let mut out = Vec::with_capacity(down.len());
+            for &vk in &down {
+                out.push(KeyState {
+                    scan_code: scan_code(vk),
                     virtual_key: vk,
                     // shortcut: no characters (code point 0);
                     // the title reads scan codes and virtual keys only.
                     ..Default::default()
-                })
-                .collect()
+                });
+            }
+            if focused() {
+                // Left/right modifier keys only, as devices report them; no
+                // mouse buttons (below 0x08).
+                for vk in 0x08..=0xFE_u8 {
+                    if (0x10..=0x12).contains(&vk) || down.contains(&vk) {
+                        continue;
+                    }
+                    // SAFETY: plain query.
+                    if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                        out.push(KeyState {
+                            scan_code: scan_code(vk),
+                            virtual_key: vk,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            out
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1247,6 +1342,21 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+    }
+
+    /// Cached `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` table so held keys
+    /// never repeat Win32 layout translation on every 8 ms poll.
+    fn scan_code(vk: u8) -> u32 {
+        static CACHE: [AtomicU32; 256] = [const { AtomicU32::new(u32::MAX) }; 256];
+        let slot = &CACHE[usize::from(vk)];
+        let cached = slot.load(Ordering::Relaxed);
+        if cached != u32::MAX {
+            return cached;
+        }
+        // SAFETY: plain query.
+        let sc = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+        slot.store(sc, Ordering::Relaxed);
+        sc
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
@@ -1283,6 +1393,9 @@ mod host {
             (Instant::now(), keys.collect())
         });
         let (start, keys) = &*SCRIPT;
+        if keys.is_empty() {
+            return Vec::new();
+        }
         let now = start.elapsed();
         keys.iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
@@ -1713,5 +1826,37 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn rumble_deduplicates_and_async_poller_drains_without_blocking() {
+        let (hub, host) = fake_with(true);
+        let device: *const Device = &hub.devices[FALLBACK];
+        let status = slot::<extern "system" fn(*const Device) -> u32, _>(device, 0x20);
+        assert_eq!(status(device), STATUS_CONNECTED);
+        // No host pad connected: one-pad rumble skips host calls entirely.
+        set_rumble(device, &[0.8, 0.4, 0.0, 0.0]);
+        assert!(host.lock().unwrap().rumble.is_empty());
+
+        host.lock().unwrap().pads[1] = Some(PadState::default());
+        hub.poll();
+        set_rumble(device, &[0.5, 0.5, 0.0, 0.0]);
+        // Repeated identical values are deduplicated.
+        set_rumble(device, &[0.5, 0.5, 0.0, 0.0]);
+        set_rumble(device, &[0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(host.lock().unwrap().rumble, [(1, 32767, 32767)]);
+
+        // Poller-owned hub queues rumble asynchronously and drains on poll().
+        let async_host = Arc::new(Mutex::new(FakeHost::default()));
+        async_host.lock().unwrap().pads[0] = Some(PadState::default());
+        let async_hub = Hub::new_with_poller(Box::new(Fake(Arc::clone(&async_host))), true, true);
+        async_hub.poll();
+        set_rumble(&async_hub.devices[FALLBACK], &[1.0, 0.25, 0.0, 0.0]);
+        assert!(
+            async_host.lock().unwrap().rumble.is_empty(),
+            "async poller hub defers rumble off the caller thread"
+        );
+        async_hub.poll();
+        assert_eq!(async_host.lock().unwrap().rumble, [(0, 65535, 16383)]);
     }
 }

@@ -1473,5 +1473,72 @@ mod bake_flip_tests {
         assert!(heap.kept_in(3).is_none());
         crate::host::retire_resources(detached);
     }
+
+    #[test]
+    fn dynamic_bits_word_boundaries_wrap_and_release() {
+        let mut bits = DynamicBits::new(200);
+        // Allocate a run spanning across word boundaries (0..70 crosses 64).
+        let a = bits.find_run(0, 70).expect("first run");
+        assert_eq!(a, 0);
+        bits.mark_range(a, 70);
+        assert_eq!(bits.find_run(0, 140), None, "only 130 free left");
+        let b = bits.find_run(70, 100).expect("second run");
+        assert_eq!(b, 70);
+        bits.mark_range(b, 100);
+        // Remaining 30 slots at 170..200; release middle 60..80 (crosses 64) and check exact freed count.
+        assert_eq!(bits.clear_range(60, 20), 20);
+        assert_eq!(bits.clear_range(60, 20), 0, "idempotent double release");
+        // Wrap-around search starting from cursor 185 (only 15 tail slots left)
+        // must wrap and find the 20-slot hole at 60.
+        let c = bits.find_run(185, 20).expect("wrapped hole");
+        assert_eq!(c, 60);
+        bits.mark_range(c, 20);
+        // Releasing past tail clamps cleanly.
+        assert_eq!(bits.clear_range(0, 250), 170);
+        assert_eq!(bits.find_run(150, 200), Some(0));
+    }
+
+    #[test]
+    fn slots_for_each_in_and_all_mod() {
+        let slots = Slots::new(300);
+        let picked = [0u32, 1, 16, 31, 32, 63, 64, 65, 80, 127, 128, 144, 255, 256, 299];
+        for &s in &picked {
+            slots.put_locked(s);
+        }
+        let mut in_range = Vec::new();
+        slots.for_each_in(32..129, |s| in_range.push(s));
+        assert_eq!(in_range, vec![32, 63, 64, 65, 80, 127, 128]);
+
+        // Power-of-two parts (16) and non-power-of-two parts (3) must match `all`.
+        for parts in [16u32, 64, 3, 7] {
+            for part in 0..parts {
+                assert_eq!(
+                    slots.all_mod(part, parts),
+                    slots.all(|s| s % parts == part),
+                    "part {part} of {parts}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tabled_placed_tracks_and_clears_by_address() {
+        let mut tp = TabledPlaced::default();
+        tp.note(5, 0x1000);
+        tp.note(9, 0x1000);
+        tp.note(12, 0x2000);
+        let mut s = tp.slots_at(0x1000);
+        s.sort_unstable();
+        assert_eq!(s, vec![5, 9]);
+        // Rewriting slot 5 to a new address removes it from 0x1000.
+        tp.note(5, 0x2000);
+        assert_eq!(tp.slots_at(0x1000), vec![9]);
+        let mut s2 = tp.slots_at(0x2000);
+        s2.sort_unstable();
+        assert_eq!(s2, vec![5, 12]);
+        // Clearing slot 9 removes the empty address entry cleanly.
+        tp.forget(9);
+        assert!(tp.slots_at(0x1000).is_empty());
+    }
 }
 

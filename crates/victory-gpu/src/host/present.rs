@@ -65,12 +65,15 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
+        // SAFETY: plain creation and mapping of a non-bindless upload buffer.
+        // Upload buffers are only referenced by command lists submitted after
+        // creation, so `D3D12_HEAP_FLAG_NONE` guarantees residency without
+        // forcing non-suballocated pageable allocations or `MakeResident` churn.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -78,7 +81,6 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -105,13 +107,14 @@ pub(super) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-pub(super) const BUFFERS: u32 = 2;
+pub(super) const BUFFERS: u32 = 3;
 
 pub(super) struct Presenter {
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) format: DXGI_FORMAT,
+    pub(super) allow_tearing: bool,
     pub(super) copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -343,28 +346,77 @@ impl Meter {
                     .load(Ordering::Relaxed)
                     .saturating_sub(crate::resource::KINDS[1].load(Ordering::Relaxed))
                     >> 20;
+                let committed_tex_bytes = crate::resource::committed_tex_bytes();
+                let committed_tex_mb = committed_tex_bytes >> 20;
                 let (pool_held, pool_free, total_blk, empty_blk, resting) =
                     crate::pool::texture_pool_detail().unwrap_or((0, 0, 0, 0, 0));
-                let bvh_mb = crate::hwrt::vram_bytes() >> 20;
+                let (s_empty, s_total, l_empty, l_total) =
+                    crate::pool::texture_pool_classes().unwrap_or((0, 0, 0, 0));
+                let pool_total = pool_held + pool_free;
+                let bvh_bytes = crate::hwrt::vram_bytes();
+                let bvh_mb = bvh_bytes >> 20;
+                let bvh_pool_mb = crate::hwrt::bvh_pool_bytes() >> 20;
+                let hwrt_scratch_bytes = crate::hwrt::scratch_bytes();
+                let hwrt_scratch_mb = hwrt_scratch_bytes >> 20;
                 let decoded_ib_mb = crate::hwrt::decoded_ib_bytes() >> 20;
+                let by_address_mb = crate::shadow::by_address_bytes() >> 20;
+                let window_card_mb = crate::shadow::window_card_bytes() >> 20;
+                let retired_len = crate::host::retired_len();
+                let replaced_len = crate::resource::replaced_len();
+                let made_up_cnt = MADE[0].load(Ordering::Relaxed);
+                let made_up_mb = MADE[1].load(Ordering::Relaxed) >> 20;
+                let made_sh_cnt = MADE[2].load(Ordering::Relaxed);
+                let made_sh_mb = MADE[3].load(Ordering::Relaxed) >> 20;
+                let made_def_cnt = MADE[4].load(Ordering::Relaxed);
+                let made_def_mb = MADE[5].load(Ordering::Relaxed) >> 20;
+                // `card[8]` already sums `CARD_BYTES[0] + WINDOW_CARD_BYTES + WINDOW_MAPPED_BYTES`,
+                // which includes VRAM-backed `shadow::by_address` mirrors (no double-count).
+                let accounted = committed_tex_bytes
+                    .saturating_add(pool_total)
+                    .saturating_add(card[8])
+                    .saturating_add(card[9])
+                    .saturating_add(bvh_bytes)
+                    .saturating_add(hwrt_scratch_bytes);
+                let unacct_mb = dxgi_used.saturating_sub(accounted) >> 20;
                 tracing::info!(
-                    "vram breakdown: dxgi {}/{} MB (shared {} MB), targets {} MB, tex_filled {} MB, \
-                     tex_pool {}/{} MB ({} MB free, {}/{} empty blocks, {} resting), \
-                     card_shadows {} MB, hwrt_bvh {} MB ({} MB upload IBs)",
+                    "vram breakdown: dxgi {}/{} MB (shared {} MB, unacct {} MB), targets {} MB, \
+                     tex_filled {} MB, committed_tex {} MB, \
+                     tex_pool {}/{} MB ({} MB free, {}/{} empty [S:{}/{} L:{}/{}], {} resting), \
+                     card_shadows {} MB (win {} MB, by_addr {} MB), \
+                     hwrt_bvh {} MB (pool {} MB, scratch {} MB, {} MB upload IBs), \
+                     retired {} replaced {}, made_def {}/{} MB made_up {}/{} MB made_sh {}/{} MB",
                     dxgi_used >> 20,
                     dxgi_budget >> 20,
                     shared_used >> 20,
+                    unacct_mb,
                     targets_mb,
                     filled_mb,
+                    committed_tex_mb,
                     pool_held >> 20,
-                    (pool_held + pool_free) >> 20,
+                    pool_total >> 20,
                     pool_free >> 20,
                     empty_blk,
                     total_blk,
+                    s_empty,
+                    s_total,
+                    l_empty,
+                    l_total,
                     resting,
                     card[8] >> 20,
+                    window_card_mb,
+                    by_address_mb,
                     bvh_mb,
+                    bvh_pool_mb,
+                    hwrt_scratch_mb,
                     decoded_ib_mb,
+                    retired_len,
+                    replaced_len,
+                    made_def_cnt,
+                    made_def_mb,
+                    made_up_cnt,
+                    made_up_mb,
+                    made_sh_cnt,
+                    made_sh_mb,
                 );
             }
             tracing::info!(
@@ -518,10 +570,15 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            let swap_flags = if p.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, swap_flags)
             };
             match resized {
                 Ok(()) => {
@@ -770,7 +827,14 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            if p.swap_chain.Present(0, present_flags).is_err() && p.allow_tearing {
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             frames_csv::frame(self);
             p.overlay.on_present_end();
             if p.meter.frame(p.hwnd) {
@@ -797,7 +861,17 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut allow_tearing = factory.cast::<IDXGIFactory5>().is_ok_and(|f5| {
+                let mut allow = windows::core::BOOL(0);
+                f5.CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&raw mut allow).cast(),
+                    size_of_val(&allow) as u32,
+                )
+                .is_ok()
+                    && allow.as_bool()
+            });
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -808,20 +882,43 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let swap_chain = match factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None) {
+                Ok(sc) => sc,
+                Err(_) if allow_tearing => {
+                    allow_tearing = false;
+                    desc.Flags = 0;
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                }
+                Err(e) => return Err(e),
+            }
+            .cast::<IDXGISwapChain3>()?;
+            if allow_tearing {
+                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                buffers = BUFFERS,
+                allow_tearing,
+                "presenting to a window"
+            );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
                 width,
                 height,
                 format,
+                allow_tearing,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -1032,12 +1129,15 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let heap_flags = if wait_mapped { not_resident() } else { D3D12_HEAP_FLAG_NONE };
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        // Non-bindless local buffers (`!wait_mapped`) are only referenced by
+        // submissions after creation and stay resident via `D3D12_HEAP_FLAG_NONE`.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    heap_flags,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -1045,8 +1145,8 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
                     if wait_mapped {
+                        resident(&self.device, b)?;
                         mapped(&self.device)?;
                     }
                     b.Map(0, None, Some(&mut data))
@@ -1183,20 +1283,26 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let heap_flags = if wait_mapped { not_resident() } else { D3D12_HEAP_FLAG_NONE };
         // SAFETY: plain creation of a device-local buffer.
+        // Non-bindless local buffers (`!wait_mapped`) are only referenced by
+        // submissions after creation and stay resident via `D3D12_HEAP_FLAG_NONE`.
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                heap_flags,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
                 &mut buffer,
             )
         };
-        let made = made
-            .and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b)))
-            .and_then(|()| if wait_mapped { mapped(&self.device) } else { Ok(()) });
+        let made = if wait_mapped {
+            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b)))
+                .and_then(|()| mapped(&self.device))
+        } else {
+            made
+        };
         match made {
             Ok(()) => buffer,
             Err(e) => {

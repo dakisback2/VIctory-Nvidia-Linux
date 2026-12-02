@@ -87,6 +87,22 @@ impl Placed {
         if !free && self.from.is_none() {
             return None;
         }
+        if !free && let Some(to) = self.from {
+            if self.len <= 4096 {
+                let mut stack = [0u8; 4096];
+                let slice = &mut stack[..self.len];
+                // (What is not there reads as zeros, as any copy's source.)
+                copy_mapped(slice.as_mut_ptr(), self.src as *const u8, self.len, false);
+                // SAFETY: the list's own upload memory of that many bytes.
+                unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), to as *mut u8, self.len) };
+                return None;
+            }
+            let mut bytes = vec![0u8; self.len];
+            copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+            // SAFETY: the list's own upload memory of that many bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
+            return None;
+        }
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
         copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
@@ -94,14 +110,31 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
-        if !free {
-            return None;
-        }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
-        let mut there = vec![0u8; self.len];
-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+        let matched = if self.len <= 4096 {
+            let mut stack = [0u8; 4096];
+            let there = &mut stack[..self.len];
+            read_into(self.dst as *const u8, there) && there == bytes.as_slice()
+        } else {
+            thread_local! {
+                static VERIFY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            VERIFY_BUF.with(|buf| {
+                let mut there = buf.borrow_mut();
+                if there.len() < self.len {
+                    there.resize(self.len, 0);
+                }
+                let slice = &mut there[..self.len];
+                let ok = read_into(self.dst as *const u8, slice) && slice == bytes.as_slice();
+                if there.capacity() > (1 << 20) {
+                    *there = Vec::new();
+                }
+                ok
+            })
+        };
+        matched.then_some(bytes)
     }
 }
 
@@ -145,8 +178,18 @@ fn enhanced_barriers(host: &Host) -> bool {
     })
 }
 
-/// Synchronizes only the specified `buffers` across shading, copy, and indirect
-/// stages via Enhanced Buffer Barriers (avoiding global ROP/RT/texture drains),
+#[inline]
+fn merge_access(a: D3D12_BARRIER_ACCESS, b: D3D12_BARRIER_ACCESS) -> D3D12_BARRIER_ACCESS {
+    if a == D3D12_BARRIER_ACCESS_COMMON || b == D3D12_BARRIER_ACCESS_COMMON {
+        D3D12_BARRIER_ACCESS_COMMON
+    } else {
+        a | b
+    }
+}
+
+/// Synchronizes only the specified `(buffer, access_before, access_after)` pairs
+/// across shading, copy, and indirect stages via Enhanced Buffer Barriers
+/// (avoiding global ROP/RT/texture drains and over-broad cache flushes),
 /// falling back to [`wait_for_all`] if Enhanced Barriers are unavailable.
 ///
 /// # Safety
@@ -154,7 +197,7 @@ fn enhanced_barriers(host: &Host) -> bool {
 unsafe fn sync_buffers(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
-    buffers: &[&ID3D12Resource],
+    buffers: &[(&ID3D12Resource, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS)],
     sync_before: D3D12_BARRIER_SYNC,
     sync_after: D3D12_BARRIER_SYNC,
 ) {
@@ -166,15 +209,17 @@ unsafe fn sync_buffers(
         if enhanced_barriers(host) && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
             let mut barriers: [D3D12_BUFFER_BARRIER; 2] = std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
             let mut n = 0usize;
-            for &buf in buffers.iter().take(2) {
+            for &(buf, access_before, access_after) in buffers.iter().take(2) {
                 if n > 0 && barriers[0].pResource.as_ref().is_some_and(|b| b.as_raw() == buf.as_raw()) {
+                    barriers[0].AccessBefore = merge_access(barriers[0].AccessBefore, access_before);
+                    barriers[0].AccessAfter = merge_access(barriers[0].AccessAfter, access_after);
                     continue;
                 }
                 barriers[n] = D3D12_BUFFER_BARRIER {
                     SyncBefore: sync_before,
                     SyncAfter: sync_after,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessBefore: access_before,
+                    AccessAfter: access_after,
                     pResource: std::mem::transmute_copy(buf),
                     Offset: 0,
                     Size: u64::MAX,
@@ -274,17 +319,26 @@ impl HostList {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
-                // SAFETY: an open list; live buffers held on the list, ranges inside them.
-                unsafe {
-                    sync_buffers(host, &self.list, &[&to.buffer, &from.buffer], sync_all_buf, D3D12_BARRIER_SYNC_COPY);
-                }
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let between = self.between_reused(host, len as u64)?;
                     // SAFETY: open list; `from`, `to`, and `between` are live buffers held on the list with valid offsets.
                     unsafe {
+                        sync_buffers(
+                            host,
+                            &self.list,
+                            &[(&from.buffer, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE)],
+                            sync_all_buf,
+                            D3D12_BARRIER_SYNC_COPY,
+                        );
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        sync_buffers(host, &self.list, &[&to.buffer], D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY);
+                        sync_buffers(
+                            host,
+                            &self.list,
+                            &[(&to.buffer, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_DEST)],
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_SYNC_COPY,
+                        );
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                         // Leave reusable intermediate buffer in COMMON so later
                         // same-buffer copies in this list promote cleanly to COPY_DEST.
@@ -292,21 +346,47 @@ impl HostList {
                     }
                 } else {
                     // SAFETY: open list; distinct live buffers held on the list with valid offsets.
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    unsafe {
+                        sync_buffers(
+                            host,
+                            &self.list,
+                            &[
+                                (&to.buffer, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST),
+                                (&from.buffer, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+                            ],
+                            sync_all_buf,
+                            D3D12_BARRIER_SYNC_COPY,
+                        );
+                        self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64);
+                    }
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => {
                 // SAFETY: open list; `from` is scratch upload memory held on the list, `to` is live.
                 unsafe {
-                    sync_buffers(host, &self.list, &[&to.buffer], sync_all_buf, D3D12_BARRIER_SYNC_COPY);
+                    sync_buffers(
+                        host,
+                        &self.list,
+                        &[(&to.buffer, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST)],
+                        sync_all_buf,
+                        D3D12_BARRIER_SYNC_COPY,
+                    );
                     self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
                 }
             }
             (None, None) => return None,
         }
         // SAFETY: open list; make copied bytes visible to later readers/writers of `to.buffer`.
-        unsafe { sync_buffers(host, &self.list, &[&to.buffer], D3D12_BARRIER_SYNC_COPY, sync_all_buf) };
+        unsafe {
+            sync_buffers(
+                host,
+                &self.list,
+                &[(&to.buffer, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COMMON)],
+                D3D12_BARRIER_SYNC_COPY,
+                sync_all_buf,
+            );
+        }
         self.note_uav_dirty();
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -360,8 +440,7 @@ impl HostList {
         }?;
         let offset = found.offset_in(address)?;
         let gpu = found.gpu(address);
-        // SAFETY: live D3D12 buffer owned by `found`.
-        let width = unsafe { found.buffer.GetDesc().Width };
+        let width = found.width();
         if gpu.is_multiple_of(256) && offset.checked_add(cbv_size)? <= width {
             return Some((found.buffer.clone(), gpu));
         }
@@ -374,9 +453,25 @@ impl HostList {
         let sync_all_buf = D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY;
         // SAFETY: open list, live buffers, ranges validated inside both buffers.
         unsafe {
-            sync_buffers(host, &self.list, &[&found.buffer], sync_all_buf, D3D12_BARRIER_SYNC_COPY);
+            sync_buffers(
+                host,
+                &self.list,
+                &[(&found.buffer, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE)],
+                sync_all_buf,
+                D3D12_BARRIER_SYNC_COPY,
+            );
             self.list.CopyBufferRegion(&cbv_buf, at, &found.buffer, offset, copy_len);
-            sync_buffers(host, &self.list, &[&cbv_buf], D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL_SHADING);
+            sync_buffers(
+                host,
+                &self.list,
+                &[(
+                    &cbv_buf,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_CONSTANT_BUFFER | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                )],
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+            );
         }
         Some((cbv_buf, cbv_gpu + at))
     }
@@ -424,7 +519,13 @@ impl HostList {
         let sync_all_buf = D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY;
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            sync_buffers(host, &self.list, &[&from.buffer], sync_all_buf, D3D12_BARRIER_SYNC_COPY);
+            sync_buffers(
+                host,
+                &self.list,
+                &[(&from.buffer, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE)],
+                sync_all_buf,
+                D3D12_BARRIER_SYNC_COPY,
+            );
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         }

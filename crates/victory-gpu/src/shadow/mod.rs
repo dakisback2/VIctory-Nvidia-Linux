@@ -362,6 +362,16 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// Device-local VRAM reserved by [`by_address`] title-memory mirrors.
+pub(crate) fn by_address_bytes() -> u64 {
+    BY_ADDRESS_USED.load(Ordering::Relaxed)
+}
+
+/// Device-local VRAM held by window shadows (both `DEFAULT` and `GPU_UPLOAD`).
+pub(crate) fn window_card_bytes() -> u64 {
+    WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+}
+
 /// Lock-free memory snapshot for the performance overlay:
 /// `[card_buffer_bytes, card_before_hash_bytes, window_card_bytes, window_mapped_bytes]`.
 pub(crate) fn overlay_memory() -> [u64; 4] {

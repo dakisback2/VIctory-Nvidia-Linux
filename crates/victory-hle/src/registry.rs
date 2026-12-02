@@ -1,5 +1,6 @@
 //! The table of everything we implement.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::modules;
@@ -25,13 +26,14 @@ pub struct HleModule {
 
 impl HleModule {
     pub fn serves(&self, dll: &str) -> bool {
-        let dll = dll.to_ascii_lowercase();
-        self.dlls
-            .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
-            })
+        self.dlls.iter().any(|pattern| match pattern.strip_suffix('*') {
+            Some(prefix) => {
+                dll.len() >= prefix.len()
+                    && dll.is_char_boundary(prefix.len())
+                    && dll[..prefix.len()].eq_ignore_ascii_case(prefix)
+            }
+            None => dll.eq_ignore_ascii_case(pattern),
+        })
     }
 }
 
@@ -48,18 +50,31 @@ macro_rules! hle_export {
 
 static REGISTRY: LazyLock<Vec<HleModule>> = LazyLock::new(modules::all);
 
+/// Export name -> `(module_index, address)` in registry precedence order.
+static BY_NAME: LazyLock<HashMap<&'static str, Vec<(usize, usize)>>> = LazyLock::new(|| {
+    let mut map: HashMap<&'static str, Vec<(usize, usize)>> = HashMap::new();
+    for (module_idx, module) in REGISTRY.iter().enumerate() {
+        for export in &module.exports {
+            map.entry(export.name)
+                .or_default()
+                .push((module_idx, export.address));
+        }
+    }
+    map
+});
+
 /// All modules we implement.
 pub fn registry() -> &'static [HleModule] {
     &REGISTRY
 }
 
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
-    registry()
+    let candidates = BY_NAME.get(name)?;
+    let modules = registry();
+    candidates
         .iter()
-        .filter(|m| m.serves(dll))
-        .flat_map(|m| m.exports.iter())
-        .find(|e| e.name == name)
-        .map(|e| e.address)
+        .find(|&&(module_idx, _)| modules[module_idx].serves(dll))
+        .map(|&(_, address)| address)
 }
 
 #[cfg(test)]
@@ -91,5 +106,27 @@ mod tests {
         };
         assert!(m.serves("API-MS-WIN-CORE-LIBRARYLOADER-L1-2-0.dll"));
         assert!(!m.serves("api-ms-win-core-file-l1-1-0.dll"));
+    }
+
+    #[test]
+    fn indexed_lookup_matches_linear_scan() {
+        for module in registry() {
+            let sample_dll = module
+                .dlls
+                .first()
+                .map(|d| d.replace('*', "l1-1-0.dll"))
+                .unwrap_or_default();
+            let upper_dll = sample_dll.to_ascii_uppercase();
+            for export in &module.exports {
+                let linear = registry()
+                    .iter()
+                    .filter(|m| m.serves(&upper_dll))
+                    .flat_map(|m| m.exports.iter())
+                    .find(|e| e.name == export.name)
+                    .map(|e| e.address);
+                assert_eq!(lookup(&upper_dll, export.name), linear);
+            }
+        }
+        assert_eq!(lookup("kernel32.dll", "DefinitelyNotImplemented"), None);
     }
 }

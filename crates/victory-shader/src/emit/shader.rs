@@ -756,6 +756,31 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        // Vertex outputs stored where their values are made, not at the
+        // console's export ([`super::bitcode::Module::hoist_vertex_stores`]);
+        // only where every lane is a vertex (mesh `t[0] <= max_vertices` or
+        // vertex stage), so a lane writes only its own in-bounds vertex.
+        // `VICTORY_MESH_EARLY_STORES=0` keeps the stores at the export.
+        let early_stores_moved = if let (Some(mesh), Some(t)) = (self.mesh, self.threads)
+            && t[0] <= mesh.max_vertices
+            && mesh_early_stores()
+        {
+            self.m.hoist_vertex_stores()
+        } else if self.mesh.is_none()
+            && self.geometry.is_none()
+            && self.threads.is_none()
+            && !self.pixel
+            && mesh_early_stores()
+        {
+            self.m.hoist_vs_output_stores()
+        } else {
+            0
+        };
+        if early_stores_moved > 0 && passes & super::bitcode::opt::DEAD != 0 {
+            self.m.drop_dead();
+        }
+        if passes != 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1297,6 +1322,14 @@ fn reconcile_row_interp(elems: &mut [SigElement]) {
             e.interp = mode;
         }
     }
+}
+
+/// Mesh/vertex output stores moved to their values ([`Shader::finish`]): on
+/// unless `VICTORY_MESH_EARLY_STORES=0` (automatically keyed in the shader
+/// cache via `victory-shader/build.rs`).
+fn mesh_early_stores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_MESH_EARLY_STORES").is_ok_and(|v| v.trim() == "0"))
 }
 
 #[cfg(test)]

@@ -89,12 +89,12 @@ pub(super) fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_H
     })
 }
 
-/// Thread-owned batch of `CBV_BATCH` (64) CPU-only staging view slots for
+/// Thread-owned batch of `CBV_BATCH` (256) CPU-only staging view slots for
 /// bulk `CreateConstantBufferView` + coalesced `CopyDescriptors` in
 /// `descriptor::constant_slots`. Honors `VICTORY_VIEW_COPY=0`.
 pub(super) fn staged_cbv_batch() -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, usize)> {
     const THREADS: u32 = 128;
-    const CBV_BATCH: usize = 64;
+    const CBV_BATCH: usize = 256;
     struct BatchStage {
         start: usize,
         step: usize,
@@ -359,30 +359,68 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     }
 }
 
-/// The title memory the host slot of buffer view `view` is made on
-/// (address, bytes): the whole buffer the view is of, which is what
-/// [`make`] finds the host copy by. [`buffer_range`] is the part of it the
-/// view reads.
-pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
-    match view {
-        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
-            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
-            Some((data as u64, len))
-        }
-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-        )),
-        _ => None,
-    }
-}
-
 /// Whether a buffer view is brought up to date in the host copy its slot
 /// shows ([`buffer_copy`]). On by default; `VICTORY_VIEW_EXTENT=0` looks the
 /// copy up by the view's range alone, as before.
 pub(super) fn view_extent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").is_none_or(|v| v != "0"))
+}
+
+/// Single-pass decode of a buffer view's `(range_start, range_len, extent_base, extent_width, (stride, raw, format))`.
+fn buffer_view_info(view: &View) -> Option<(u64, u64, u64, u64, (u32, bool, u32))> {
+    const BUFFER: u32 = 1;
+    let (base, width, words, unordered): (u64, u64, &[u32; 10], bool) = match view {
+        View::Shader(r, Some(desc)) if desc[1] == BUFFER => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            (data as u64, len, desc, false)
+        }
+        View::Unordered(r, _, Some(desc)) if desc[1] == BUFFER => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            (data as u64, len, desc, true)
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == BUFFER => (
+            u64::from(desc[10]) | u64::from(desc[11]) << 32,
+            u64::from(resource[4]) | u64::from(resource[5]) << 32,
+            desc[..10].try_into().ok()?,
+            *unordered,
+        ),
+        _ => return None,
+    };
+    let (first, count, stride, raw, format) = if unordered {
+        let d = uav_desc(words);
+        // SAFETY: buffer UAV union member.
+        let b = unsafe { d.Anonymous.Buffer };
+        (
+            b.FirstElement,
+            b.NumElements,
+            b.StructureByteStride,
+            b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
+            d.Format.0 as u32,
+        )
+    } else {
+        let d = srv_desc(words);
+        // SAFETY: buffer SRV union member.
+        let b = unsafe { d.Anonymous.Buffer };
+        (
+            b.FirstElement,
+            b.NumElements,
+            b.StructureByteStride,
+            b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+            d.Format.0 as u32,
+        )
+    };
+    let element = if stride > 0 {
+        u64::from(stride)
+    } else if raw {
+        4
+    } else {
+        let bytes = crate::resource::element(format).map(|(b, _)| b);
+        if unordered { bytes? } else { bytes.unwrap_or(0) }
+    };
+    let address = base + first * element;
+    let len = u64::from(count) * element;
+    Some((address, len, base, width, (stride, raw, format)))
 }
 
 /// The host copy buffer view `view` reads, and the title range (address,
@@ -397,21 +435,22 @@ pub(super) fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
-    let (address, len) = buffer_range(view)?;
+    let (address, len, base, width, elements) = buffer_view_info(view)?;
     if len == 0 {
         return None;
     }
-    if view_extent()
-        && let Some((base, width)) = buffer_extent(view)
+    let shadow = if view_extent()
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::find(base, width)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
-    }
-    let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+        shadow
+    } else {
+        crate::shadow::find(address, len)?
+    };
+    let shadow = view_home_exact(&shadow, address, len, elements).unwrap_or(shadow);
+    Some((shadow, address, len))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -571,8 +610,7 @@ pub(super) fn buffer_srv(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
-    if !std::sync::Arc::ptr_eq(&home, &shadow) {
+    if let Some(home) = view_home_exact(&shadow, start, u64::from(own.NumElements) * unit, kind) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
         own.FirstElement = 0;
@@ -688,16 +726,15 @@ pub(super) fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
     let mut address = address;
-    if !std::sync::Arc::ptr_eq(&home, &shadow) {
+    if let Some(home) = view_home_exact(&shadow, start, u64::from(own.NumElements) * unit, kind) {
         // Its own bytes: it begins where they do.
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
     // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+    let buf_desc = unsafe { shadow.buffer.GetDesc() };
+    if buf_desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
@@ -736,8 +773,7 @@ pub(super) fn buffer_uav(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     desc.Format = bit_exact_format(desc.Format);
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let width = buf_desc.Width;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -1642,21 +1678,44 @@ pub(super) fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// shortcut: slots with no view at all (kind unknown) get this null 2D
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
-/// Permanent 2-descriptor CPU-only heap holding one pre-created null Texture2D
-/// SRV (slot 0) and one pre-created null raw buffer SRV (slot 1), so clearing
-/// slots (`make_null`, `clear_twin`, `null_raw_at`) does a single
-/// `CopyDescriptorsSimple` instead of calling `CreateShaderResourceView` + copy
-/// thousands of times per frame.
+/// Permanent 18-descriptor CPU-only heap holding pre-created immutable null
+/// views across all SRV dimensions, CBV, and UAV dimensions so clearing or
+/// deferring any slot (`make_null`, `clear_twin`, `null_raw_at`, `null_raw_uav_at`,
+/// `null_for`) performs a single `CopyDescriptorsSimple` instead of calling
+/// `Create*View` + copy thousands of times per frame.
 struct NullViews {
     _heap: ID3D12DescriptorHeap,
-    texture: usize,
-    buffer: usize,
+    base: usize,
+    step: usize,
 }
 
 // SAFETY: non-shader-visible CPU descriptor heap read immutably after init.
 unsafe impl Send for NullViews {}
 // SAFETY: descriptors inside the CPU-only heap are never mutated after init.
 unsafe impl Sync for NullViews {}
+
+impl NullViews {
+    const BUFFER_SRV: usize = 0;
+    /// Texture SRVs for D3D12_SRV_DIMENSION 2..=10 (`dim - 2`).
+    const TEX_SRV_BASE: usize = 1;
+    const TEX2D_SRV: usize = Self::TEX_SRV_BASE + 2; // dim == 4
+    const CBV: usize = 10;
+    const BUFFER_UAV: usize = 11;
+    const RAW_BUFFER_UAV: usize = 12;
+    const TEX1D_UAV: usize = 13;
+    const TEX1D_ARRAY_UAV: usize = 14;
+    const TEX2D_UAV: usize = 15;
+    const TEX2D_ARRAY_UAV: usize = 16;
+    const TEX3D_UAV: usize = 17;
+    const COUNT: u32 = 18;
+
+    #[inline]
+    fn handle(&self, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.base + slot * self.step,
+        }
+    }
+}
 
 fn cached_null_views() -> Option<&'static NullViews> {
     static CACHED: std::sync::OnceLock<Option<NullViews>> = std::sync::OnceLock::new();
@@ -1668,7 +1727,7 @@ fn cached_null_views() -> Option<&'static NullViews> {
             let heap: ID3D12DescriptorHeap = unsafe {
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: 2,
+                    NumDescriptors: NullViews::COUNT,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                     NodeMask: 0,
                 })
@@ -1681,25 +1740,136 @@ fn cached_null_views() -> Option<&'static NullViews> {
                     host.device.GetDescriptorHandleIncrementSize(kind) as usize,
                 )
             };
-            let tex = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base };
-            let buf = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + step };
-            null_view(tex);
-            null_buffer_view(buf);
+            let at = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + slot * step };
+            null_buffer_view(at(NullViews::BUFFER_SRV));
+            for dim in 2..=10u32 {
+                let mut w = [0u32; 10];
+                w[1] = dim;
+                null_like(&w, at(NullViews::TEX_SRV_BASE + (dim - 2) as usize));
+            }
+            let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            let buf_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            };
+            let raw_buf_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 1,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            let tex_uavs = [
+                (NullViews::TEX1D_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE1D.0 as u32)),
+                (NullViews::TEX1D_ARRAY_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY.0 as u32)),
+                (NullViews::TEX2D_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32)),
+                (NullViews::TEX2D_ARRAY_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32)),
+                (NullViews::TEX3D_UAV, Some(D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32)),
+            ];
+            // SAFETY: slots inside our CPU-only heap; null resource allowed with desc.
+            unsafe {
+                host.device.CreateConstantBufferView(Some(&cbv), at(NullViews::CBV));
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&buf_uav),
+                    at(NullViews::BUFFER_UAV),
+                );
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&raw_buf_uav),
+                    at(NullViews::RAW_BUFFER_UAV),
+                );
+                for (slot, dim) in tex_uavs {
+                    let uav = null_uav_desc(dim);
+                    host.device.CreateUnorderedAccessView(
+                        None::<&ID3D12Resource>,
+                        None::<&ID3D12Resource>,
+                        Some(&uav),
+                        at(slot),
+                    );
+                }
+            }
             Some(NullViews {
                 _heap: heap,
-                texture: tex.ptr,
-                buffer: buf.ptr,
+                base,
+                step,
             })
         })
         .as_ref()
 }
 
 pub(super) fn cached_null_view() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-    cached_null_views().map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: n.texture })
+    cached_null_views().map(|n| n.handle(NullViews::TEX2D_SRV))
 }
 
 pub(super) fn cached_null_buffer_view() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-    cached_null_views().map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: n.buffer })
+    cached_null_views().map(|n| n.handle(NullViews::BUFFER_SRV))
+}
+
+pub(super) fn cached_null_raw_uav() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    cached_null_views().map(|n| n.handle(NullViews::RAW_BUFFER_UAV))
+}
+
+/// Returns a pre-created immutable CPU null descriptor matching `null_for(view)`.
+pub(super) fn cached_null_for(view: &View) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    let nulls = cached_null_views()?;
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let slot = match view {
+        View::Unordered(r, _, desc) => {
+            if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) {
+                NullViews::BUFFER_UAV
+            } else {
+                match desc.map(|d| D3D12_UAV_DIMENSION(d[1] as i32)) {
+                    Some(D3D12_UAV_DIMENSION_TEXTURE1D) => NullViews::TEX1D_UAV,
+                    Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => NullViews::TEX1D_ARRAY_UAV,
+                    Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => NullViews::TEX2D_ARRAY_UAV,
+                    Some(D3D12_UAV_DIMENSION_TEXTURE3D) => NullViews::TEX3D_UAV,
+                    _ => NullViews::TEX2D_UAV,
+                }
+            }
+        }
+        View::Placed(true, resource, desc) => {
+            if resource[0] == 1 {
+                NullViews::BUFFER_UAV
+            } else {
+                match D3D12_UAV_DIMENSION(desc[1] as i32) {
+                    D3D12_UAV_DIMENSION_TEXTURE1D => NullViews::TEX1D_UAV,
+                    D3D12_UAV_DIMENSION_TEXTURE1DARRAY => NullViews::TEX1D_ARRAY_UAV,
+                    D3D12_UAV_DIMENSION_TEXTURE2DARRAY => NullViews::TEX2D_ARRAY_UAV,
+                    D3D12_UAV_DIMENSION_TEXTURE3D => NullViews::TEX3D_UAV,
+                    _ => NullViews::TEX2D_UAV,
+                }
+            }
+        }
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
+            NullViews::BUFFER_SRV
+        }
+        View::Placed(false, resource, _) if resource[0] == 1 => NullViews::BUFFER_SRV,
+        View::Shader(_, Some(desc)) => {
+            if (2..=10).contains(&desc[1]) {
+                NullViews::TEX_SRV_BASE + (desc[1] - 2) as usize
+            } else {
+                NullViews::TEX2D_SRV
+            }
+        }
+        View::Placed(false, _, desc) => {
+            if (2..=10).contains(&desc[1]) {
+                NullViews::TEX_SRV_BASE + (desc[1] - 2) as usize
+            } else {
+                NullViews::TEX2D_SRV
+            }
+        }
+        View::Constant(..) => NullViews::CBV,
+        _ => NullViews::TEX2D_SRV,
+    };
+    Some(nulls.handle(slot))
 }
 
 pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {

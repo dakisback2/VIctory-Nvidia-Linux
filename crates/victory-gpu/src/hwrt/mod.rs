@@ -9,7 +9,7 @@
 //! the GPU with a tiny compute shader, and hands host TLAS GPU VAs to lifted
 //! `RayQuery` trace shaders.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -87,9 +87,19 @@ pub(crate) fn overlay_stats() -> (bool, u64, u64, u64) {
     (active(), blas, tlas, prep_us)
 }
 
-/// Live DXR 1.1 acceleration-structure (BLAS + TLAS) VRAM bytes currently held.
+/// Live + idle-pooled DXR 1.1 acceleration-structure (BLAS + TLAS) VRAM bytes currently held.
 pub(crate) fn vram_bytes() -> u64 {
-    BVH_BYTES.load(Ordering::Relaxed)
+    BVH_BYTES.load(Ordering::Relaxed) + BVH_POOL_BYTES.load(Ordering::Relaxed)
+}
+
+/// Idle pooled BLAS VRAM bytes currently ready for reuse.
+pub(crate) fn bvh_pool_bytes() -> u64 {
+    BVH_POOL_BYTES.load(Ordering::Relaxed)
+}
+
+/// Shared DXR scratch + TLAS instance + postbuild + stats VRAM bytes currently held.
+pub(crate) fn scratch_bytes() -> u64 {
+    SCRATCH_BYTES.load(Ordering::Relaxed)
 }
 
 /// Live cached decoded meshlet UPLOAD index-buffer bytes currently held.
@@ -210,9 +220,135 @@ unsafe impl Send for HostAs {}
 // SAFETY: as above.
 unsafe impl Sync for HostAs {}
 
+/// Largest BLAS buffer pooled for reuse; larger BLASes remain dedicated.
+const BLAS_POOL_MAX_ITEM: u64 = 16 << 20;
+/// Minimum BLAS pool bucket size (matches D3D12 64 KiB default-heap alignment).
+const BLAS_POOL_MIN_ITEM: u64 = 64 << 10;
+/// Maximum idle VRAM retained in [`BLAS_POOL`] when VRAM is not pressured.
+const BLAS_POOL_MAX_BYTES: u64 = 128 << 20;
+
+fn blas_alloc_size(need: u64) -> u64 {
+    if need <= BLAS_POOL_MAX_ITEM {
+        need.max(BLAS_POOL_MIN_ITEM).next_power_of_two()
+    } else {
+        need
+    }
+}
+
+fn blas_poolable(size: u64) -> bool {
+    (BLAS_POOL_MIN_ITEM..=BLAS_POOL_MAX_ITEM).contains(&size) && size.is_power_of_two()
+}
+
+struct PooledBlas {
+    ready_sub: u64,
+    size: u64,
+    buffer: ID3D12Resource,
+    gpu_va: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; accessed under `BLAS_POOL` mutex.
+unsafe impl Send for PooledBlas {}
+
+struct BlasPool {
+    buckets: BTreeMap<u64, VecDeque<PooledBlas>>,
+    bytes: u64,
+    last_ready_sub: u64,
+}
+
+impl BlasPool {
+    const fn new() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            bytes: 0,
+            last_ready_sub: 0,
+        }
+    }
+
+    fn take(&mut self, size: u64, finished: u64) -> Option<(ID3D12Resource, u64)> {
+        let q = self.buckets.get_mut(&size)?;
+        if q.front().is_some_and(|e| e.ready_sub <= finished) {
+            let entry = q.pop_front()?;
+            self.bytes = self.bytes.saturating_sub(entry.size);
+            BVH_POOL_BYTES.fetch_sub(entry.size, Ordering::Relaxed);
+            return Some((entry.buffer, entry.gpu_va));
+        }
+        None
+    }
+
+    fn give(&mut self, mut entry: PooledBlas, cap: u64) -> Vec<ID3D12Resource> {
+        let mut evicted = Vec::new();
+        // Clamp `ready_sub` monotonically so shrinking `queue::queued()` never
+        // orders a newer entry ahead of an older one in any bucket queue.
+        entry.ready_sub = entry.ready_sub.max(self.last_ready_sub);
+        self.last_ready_sub = entry.ready_sub;
+        let sz = entry.size;
+        self.bytes = self.bytes.saturating_add(sz);
+        BVH_POOL_BYTES.fetch_add(sz, Ordering::Relaxed);
+        self.buckets.entry(sz).or_default().push_back(entry);
+        while self.bytes > cap {
+            let oldest_bucket = self
+                .buckets
+                .iter()
+                .filter_map(|(&bsize, q)| q.front().map(|e| (e.ready_sub, bsize)))
+                .min_by_key(|&(sub, _)| sub)
+                .map(|(_, bsize)| bsize);
+            let Some(bsize) = oldest_bucket else {
+                break;
+            };
+            if let Some(q) = self.buckets.get_mut(&bsize)
+                && let Some(old) = q.pop_front()
+            {
+                self.bytes = self.bytes.saturating_sub(old.size);
+                BVH_POOL_BYTES.fetch_sub(old.size, Ordering::Relaxed);
+                evicted.push(old.buffer);
+            }
+        }
+        evicted
+    }
+
+    fn trim_ready(&mut self, finished: u64, target_bytes: u64) -> Vec<ID3D12Resource> {
+        let mut dropped = Vec::new();
+        if self.bytes <= target_bytes {
+            return dropped;
+        }
+        for q in self.buckets.values_mut() {
+            while self.bytes > target_bytes && q.front().is_some_and(|e| e.ready_sub <= finished) {
+                if let Some(old) = q.pop_front() {
+                    self.bytes = self.bytes.saturating_sub(old.size);
+                    BVH_POOL_BYTES.fetch_sub(old.size, Ordering::Relaxed);
+                    dropped.push(old.buffer);
+                }
+            }
+        }
+        dropped
+    }
+}
+
+static BLAS_POOL: Mutex<BlasPool> = Mutex::new(BlasPool::new());
+
 impl Drop for HostAs {
     fn drop(&mut self) {
         BVH_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+        if self.kind == AsKind::Blas && blas_poolable(self.size) {
+            let (started, _) = crate::host::submissions();
+            let ready_sub = started
+                .saturating_add(crate::queue::queued())
+                .saturating_add(crate::host::bury_lag());
+            let entry = PooledBlas {
+                ready_sub,
+                size: self.size,
+                buffer: self.buffer.clone(),
+                gpu_va: self.gpu_va,
+            };
+            let evicted = BLAS_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(entry, BLAS_POOL_MAX_BYTES);
+            if !evicted.is_empty() {
+                crate::host::retire_resources(evicted);
+            }
+            return;
+        }
         // Defer GPU resource release past in-flight submissions.
         retire_resource(self.buffer.clone());
     }
@@ -306,6 +442,8 @@ unsafe impl Send for HwRtManager {}
 unsafe impl Sync for HwRtManager {}
 
 static BVH_BYTES: AtomicU64 = AtomicU64::new(0);
+static BVH_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_BYTES: AtomicU64 = AtomicU64::new(0);
 static DECODED_IB_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVENESS_SAMPLES: AtomicU64 = AtomicU64::new(0);
 /// Eviction breakdown: `[0: console_overlap, 1: unmapped_sweep, 2: idle_lru]`.
@@ -385,6 +523,7 @@ impl HwRtManager {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )?;
+        SCRATCH_BYTES.fetch_add(65536 + STATS_TOTAL_BYTES, Ordering::Relaxed);
         let stats_rb = {
             let mut res: Option<ID3D12Resource> = None;
             // SAFETY: plain readback buffer creation + persistent map.
@@ -589,7 +728,9 @@ impl HwRtManager {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )
         .ok()?;
-        if let Some((old, _)) = pool.scratch.replace((buf.clone(), alloc)) {
+        SCRATCH_BYTES.fetch_add(alloc, Ordering::Relaxed);
+        if let Some((old, old_cap)) = pool.scratch.replace((buf.clone(), alloc)) {
+            SCRATCH_BYTES.fetch_sub(old_cap, Ordering::Relaxed);
             retire_resource(old);
         }
         list.keep(&buf);
@@ -613,7 +754,9 @@ impl HwRtManager {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )
         .ok()?;
-        if let Some((old, _)) = pool.instances.replace((buf.clone(), alloc)) {
+        SCRATCH_BYTES.fetch_add(alloc, Ordering::Relaxed);
+        if let Some((old, old_cap)) = pool.instances.replace((buf.clone(), alloc)) {
+            SCRATCH_BYTES.fetch_sub(old_cap, Ordering::Relaxed);
             retire_resource(old);
         }
         list.keep(&buf);
@@ -657,22 +800,38 @@ impl HwRtManager {
                 return Some(existing.clone());
             }
         }
-        // Round TLAS capacity up to a power of two so per-frame instance count
-        // fluctuations reuse the same VRAM buffer and host GPU VA in place.
+        // Round TLAS and poolable BLAS capacities up to power-of-two buckets so
+        // fluctuations and reclaimed BLAS slots reuse existing VRAM buffers
+        // instead of churning thousands of committed D3D12 DEFAULT allocations.
         let alloc_size = if kind == AsKind::Tlas {
             need.next_power_of_two().max(4096)
         } else {
-            need
+            blas_alloc_size(need)
         };
-        let buffer = create_default_buffer(
-            &self.device,
-            alloc_size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )
-        .ok()?;
-        // SAFETY: live resource.
-        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let pooled = if kind == AsKind::Blas && blas_poolable(alloc_size) {
+            let finished = crate::host::submissions().1;
+            BLAS_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(alloc_size, finished)
+        } else {
+            None
+        };
+        let (buffer, gpu_va) = match pooled {
+            Some(reused) => reused,
+            None => {
+                let buffer = create_default_buffer(
+                    &self.device,
+                    alloc_size,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+                .ok()?;
+                // SAFETY: live resource.
+                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+                (buffer, gpu_va)
+            }
+        };
         BVH_BYTES.fetch_add(alloc_size, Ordering::Relaxed);
         let entry = Arc::new(HostAs {
             kind,
@@ -687,54 +846,15 @@ impl HwRtManager {
             geom_keys,
             num_descs,
         });
-        let mut evicted: Vec<Arc<HostAs>> = Vec::new();
-        {
+        // Replace only exact `console_va` matches: console BLAS footprints can be
+        // smaller than NVIDIA's `ResultDataMaxSizeInBytes`, so range-overlap
+        // eviction would falsely evict live neighboring BLASes referenced by
+        // active TLASes (causing `remap_missed` and GPU page-fault / Xid 109 hangs).
+        let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-            // When the title sub-allocates a fresh BLAS inside a persistent console
-            // BVH heap, any older BLAS strictly inside `[console_va, console_va + console_size)`
-            // or whose own known console footprint overlaps `console_va` has been
-            // overwritten in console memory and can be reclaimed safely.
-            if kind == AsKind::Blas {
-                if console_size > 256 {
-                    let hi = console_va.saturating_add(console_size);
-                    let inside: Vec<u64> = map
-                        .range((console_va.saturating_add(1))..hi)
-                        .filter(|(_, e)| e.kind == AsKind::Blas)
-                        .map(|(&va, _)| va)
-                        .collect();
-                    for va in inside {
-                        if let Some(old) = map.remove(&va) {
-                            evicted.push(old);
-                        }
-                    }
-                }
-                let prev_overlap = map
-                    .range(..console_va)
-                    .next_back()
-                    .and_then(|(&va, e)| {
-                        (e.kind == AsKind::Blas
-                            && e.console_size > 256
-                            && va.saturating_add(e.console_size) > console_va)
-                            .then_some(va)
-                    });
-                if let Some(va) = prev_overlap
-                    && let Some(old) = map.remove(&va)
-                {
-                    evicted.push(old);
-                }
-            }
-            if let Some(replaced) = map.insert(console_va, entry.clone()) {
-                // Drop replaced `Arc<HostAs>` outside the `as_map` write lock.
-                drop(map);
-                drop(replaced);
-            }
-        }
-        let overlap_n = evicted.len() as u64;
-        drop(evicted);
-        if overlap_n > 0 {
-            STATS[5].fetch_add(overlap_n, Ordering::Relaxed);
-            EVICT_KINDS[0].fetch_add(overlap_n, Ordering::Relaxed);
-        }
+            map.insert(console_va, entry.clone())
+        };
+        drop(replaced);
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
         } else {
@@ -869,8 +989,8 @@ impl HwRtManager {
         let now_ms = crate::host::coarse_ms();
 
         // 1. Bound & sweep cached dynamic meshlet UPLOAD IBs.
-        const IB_IDLE_MS: u64 = 30_000;
-        const IB_MAX_ENTRIES: usize = 512;
+        const IB_IDLE_MS: u64 = 60_000;
+        const IB_MAX_ENTRIES: usize = 4096;
         const IB_MAX_BYTES: u64 = 32 << 20;
         let dropped_ibs: Vec<Arc<DecodedIb>> = {
             let mut dropped = Vec::new();
@@ -983,22 +1103,31 @@ impl HwRtManager {
             EVICT_KINDS[1].fetch_add(unmapped_n, Ordering::Relaxed);
         }
 
-        // 4. Under VRAM pressure (or above 1.5 GiB BVH), LRU-evict BLASes that
-        //    have not been referenced by any sampled TLAS for >= 45 seconds.
-        if LIVENESS_SAMPLES.load(Ordering::Relaxed) == 0 {
-            return;
-        }
+        // 4. Trim idle pooled BLAS buffers under VRAM pressure, and once enough
+        //    coprime TLAS liveness samples cover all active TLASes, LRU-evict
+        //    cold BLASes not observed in any TLAS for >= 60 s.
         let pressured = crate::host::host()
             .and_then(|h| h.video_memory())
             .is_some_and(|[budget, used, ..]| {
                 budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 78
             });
-        let target_bvh: u64 = if pressured { 512 << 20 } else { 1536 << 20 };
+        if pressured {
+            let finished = crate::host::submissions().1;
+            let trimmed = BLAS_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .trim_ready(finished, 16 << 20);
+            drop(trimmed);
+        }
+        if LIVENESS_SAMPLES.load(Ordering::Relaxed) < 16 {
+            return;
+        }
+        let target_bvh: u64 = if pressured { 384 << 20 } else { 1024 << 20 };
         let cur_bvh = BVH_BYTES.load(Ordering::Relaxed);
         if cur_bvh <= target_bvh {
             return;
         }
-        const BLAS_IDLE_MS: u64 = 45_000;
+        const BLAS_IDLE_MS: u64 = 60_000;
         let mut to_reclaim = cur_bvh - target_bvh;
         let mut lru_evicted: Vec<Arc<HostAs>> = Vec::new();
         {

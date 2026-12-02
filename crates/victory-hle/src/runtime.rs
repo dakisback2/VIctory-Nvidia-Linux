@@ -1,7 +1,7 @@
 //! Process-wide state the implementations need.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -20,7 +20,7 @@ pub fn main_image() -> Option<usize> {
 }
 
 /// Original file of each title image we mapped, by base address.
-static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
+static IMAGE_PATHS: RwLock<Vec<(usize, PathBuf)>> = RwLock::new(Vec::new());
 
 /// Records the file a title image was mapped from: the title asks for its
 /// own path (`GetModuleFileName`) to find its data, and must not get our
@@ -34,19 +34,19 @@ pub fn set_image_path(base: usize, path: &Path) {
     } else {
         std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
     };
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = IMAGE_PATHS.write().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
     paths.push((base, path));
 }
 
 /// Forgets a title image that was unmapped again.
 pub fn forget_image(base: usize) {
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = IMAGE_PATHS.write().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
 }
 
 pub fn image_path(base: usize) -> Option<PathBuf> {
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = IMAGE_PATHS.read().unwrap_or_else(|e| e.into_inner());
     paths
         .iter()
         .find(|(b, _)| *b == base)
@@ -55,7 +55,7 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
 
 /// The title image whose original file is called `file` (any case).
 pub fn image_named(file: &str) -> Option<usize> {
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = IMAGE_PATHS.read().unwrap_or_else(|e| e.into_inner());
     paths
         .iter()
         .find(|(_, p)| {
@@ -224,16 +224,16 @@ fn tag_end(text: &str) -> Option<usize> {
     None
 }
 
-static TITLE: Mutex<Option<Title>> = Mutex::new(None);
+static TITLE: RwLock<Option<Title>> = RwLock::new(None);
 
 pub fn set_title(title: Title) {
-    *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
+    *TITLE.write().unwrap_or_else(|e| e.into_inner()) = Some(title);
 }
 
 /// The running title; the default (id 0, no storage) until set.
 pub fn title() -> Title {
     TITLE
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_default()
@@ -278,7 +278,23 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+    set_half_ms_timer_resolution();
     ahead_of_other_programs();
+}
+
+/// Best-effort 0.5 ms system timer resolution via `ntdll!NtSetTimerResolution`
+/// so short `Sleep(1)` / audio / frame-pacing waits avoid 1–2 ms overshoot.
+#[cfg(windows)]
+fn set_half_ms_timer_resolution() {
+    type NtSetTimerResolution = extern "system" fn(u32, u8, *mut u32) -> i32;
+    let Some(addr) = crate::host::function("ntdll.dll", "NtSetTimerResolution") else {
+        return;
+    };
+    let mut current = 0u32;
+    // SAFETY: `ntdll!NtSetTimerResolution(DesiredResolution, SetResolution, CurrentResolution)`.
+    let set: NtSetTimerResolution = unsafe { std::mem::transmute(addr) };
+    let status = set(5_000, 1, &mut current);
+    tracing::debug!(status, current_100ns = current, "NtSetTimerResolution(0.5ms)");
 }
 
 /// The title's streaming thread runs below normal priority (on the console

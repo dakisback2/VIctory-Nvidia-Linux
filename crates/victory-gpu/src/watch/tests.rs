@@ -7,7 +7,7 @@ mod parts_tests {
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
-            written: BTreeMap::new(),
+            written: WrittenPages::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,
@@ -29,6 +29,45 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+
+    #[test]
+    fn written_pages_stripe_insert_collect_all_le_and_remove() {
+        let mut wp = WrittenPages::new();
+        assert!(wp.is_empty());
+        // Cross 64-page (4 MiB) stripe boundaries at 64 and 128.
+        assert_eq!(wp.insert(62, 10), 0);
+        assert_eq!(wp.insert(63, 20), 0);
+        assert_eq!(wp.insert(64, 15), 0);
+        assert_eq!(wp.insert(130, 30), 0);
+        assert_eq!(wp.insert(63, 25), 20);
+        assert_eq!(wp.collect_range(62, 66), vec![(62, 10), (63, 25), (64, 15)]);
+        assert_eq!(wp.collect_range(63, 65), vec![(63, 25), (64, 15)]);
+        assert_eq!(wp.collect_range(65, 130), Vec::new());
+
+        let taken = [10u64, 25, 15, 0];
+        assert!(wp.all_le(62, 66, &taken, 0));
+        let stale = [10u64, 24, 15, 0];
+        assert!(!wp.all_le(62, 66, &stale, 0));
+        // `ranged` covers the whole stripe even when `taken` is lower.
+        assert!(wp.all_le(62, 66, &stale, 25));
+
+        let mut seen = vec![0u64; 4];
+        let mut out = Vec::new();
+        wp.diff_into_seen(62, 66, 62, 62 * PAGE, 66 * PAGE, 62 * PAGE, 66 * PAGE, &mut seen, &mut out);
+        assert_eq!(out, vec![(62, 0), (63, 0), (64, 0)]);
+        assert_eq!(seen, vec![10, 25, 15, 0]);
+        out.clear();
+        wp.diff_into_seen(62, 66, 62, 62 * PAGE, 66 * PAGE, 62 * PAGE, 66 * PAGE, &mut seen, &mut out);
+        assert!(out.is_empty());
+
+        wp.remove_range(63, 65);
+        assert!(wp.contains_key(&62));
+        assert!(!wp.contains_key(&63));
+        assert!(!wp.contains_key(&64));
+        assert!(wp.contains_key(&130));
+        wp.remove_range(0, 200);
+        assert!(wp.is_empty());
     }
 }
 
@@ -1111,6 +1150,71 @@ use super::*;
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
+    }
+
+    /// DirectStorage physical-page writes (`title_memory_written(..., true)`)
+    /// note exact 4 KiB written parts in `JOURNAL` without opening
+    /// `PAGE_READONLY` guards, so both `writes` and `Tracked::take` see the
+    /// exact sub-pages written with zero `VirtualProtect` churn.
+    #[test]
+    fn title_memory_written_pages_keeps_guards_and_records_exact_parts() {
+        let (section, one, two) = two_views(2 * BLOCK);
+        let tracked = track(one, 2 * BLOCK, true).expect("view is tracked");
+        assert_eq!(tracked.take(one, one + 2 * BLOCK), vec![(one, one + 2 * BLOCK)]);
+        assert!(tracked.take(one, one + 2 * BLOCK).is_empty());
+        assert!(!writable(one), "view is guarded read-only");
+        assert!(published(one, one + 2 * BLOCK));
+
+        // DirectStorage writes 8 KiB at offset +12 KiB inside block 0 (4 KiB parts 3..5).
+        let write_at = one + 3 * KERNEL_PAGE;
+        let write_len = 2 * KERNEL_PAGE;
+        title_memory_written(write_at, write_len, true);
+
+        // Guard stays read-only and published (zero VirtualProtect).
+        assert!(!writable(one), "title_memory_written must not unprotect guarded blocks");
+        assert!(published(one, one + 2 * BLOCK));
+        // Both the primary view and its alias report the exact 4 KiB parts written.
+        assert_eq!(tracked.take(one, one + 2 * BLOCK), vec![(write_at, write_at + write_len)]);
+        assert!(tracked.take(one, one + 2 * BLOCK).is_empty());
+
+        let tracked_two = track(two, 2 * BLOCK, true).expect("alias view is tracked");
+        let _ = tracked_two.take(two, two + 2 * BLOCK);
+        title_memory_written(one + BLOCK + KERNEL_PAGE, KERNEL_PAGE, true);
+        assert_eq!(
+            tracked_two.take(two, two + 2 * BLOCK),
+            vec![(two + BLOCK + KERNEL_PAGE, two + BLOCK + 2 * KERNEL_PAGE)]
+        );
+        drop_views(section, &[one, two], 2 * BLOCK);
+    }
+
+    /// Writing through an unguarded alias (`writing` when `other` itself is
+    /// not `PROTECTED`) must still invalidate guarded aliases of those same
+    /// physical pages so discrete host copies do not stay stale.
+    #[test]
+    fn writing_through_unguarded_alias_invalidates_guarded_view() {
+        let (section, guarded, other) = two_views(BLOCK);
+        let page = guarded / PAGE;
+        let gblock = guarded / BLOCK;
+        assert_eq!(guard(guarded, guarded + BLOCK), Some(vec![page]));
+        assert_eq!(guard(guarded, guarded + BLOCK), Some(Vec::new()));
+        // Unprotect `other` without changing `guarded`'s protection, then put
+        // `guarded` back in `clean` + `PUBLISHED` while `other` stays unguarded
+        // (no `PROTECTED` bit on `other`).
+        let _ = open_range(other, other + BLOCK, false);
+        assert!(writable(other));
+        assert!(!writable(guarded));
+        {
+            let mut g = guard_lock(guard_shard(gblock));
+            g.clean.insert(gblock);
+            PUBLISHED.set(gblock);
+        }
+        assert!(published(guarded, guarded + BLOCK));
+        // `writing(other)` skips `open_range` because `other` is not `PROTECTED`,
+        // yet must still invalidate `guarded` via `invalidate_aliases`.
+        writing(other, BLOCK);
+        assert!(!published(guarded, guarded + BLOCK), "unguarded alias write must clear PUBLISHED");
+        assert_eq!(guard(guarded, guarded + BLOCK), Some(vec![page]));
+        drop_views(section, &[guarded, other], BLOCK);
     }
 }
 

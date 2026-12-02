@@ -11,7 +11,10 @@
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
 
@@ -85,13 +88,76 @@ pub extern "system" fn XGSuggestSwizzleMode(
     }
 }
 
+#[derive(Default)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Canonical cache key covering every field that determines `Texture` and
+/// `LayoutOut` (a title reuses a few hundred distinct shapes across tens of
+/// thousands of streamed textures).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CacheKey {
+    dimension: u32,
+    width: u32,
+    height: u32,
+    depth_or_array: u16,
+    mips: u16,
+    format: u32,
+    samples: u32,
+    swizzle: u32,
+    depth_flag: bool,
+}
+
+struct CachedLayout {
+    mips: u32,
+    texture: Texture,
+    layout_out: Box<LayoutOut>,
+}
+
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+static LAYOUT_CACHE: LazyLock<RwLock<HashMap<CacheKey, Arc<CachedLayout>, FastBuildHasher>>> =
+    LazyLock::new(|| RwLock::new(HashMap::with_hasher(FastBuildHasher)));
+
 #[repr(C)]
 pub struct Computer {
     vtable: &'static Vtable,
     refs: AtomicU32,
     desc: ResourceDesc,
-    mips: u32,
-    texture: Texture,
+    cached: Arc<CachedLayout>,
 }
 
 type This = *mut Computer;
@@ -109,7 +175,7 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
-    let Some(texture) = texture(&desc) else {
+    let Some(cached) = cached_layout(&desc) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
     };
@@ -118,23 +184,21 @@ pub extern "system" fn XGCreateTextureComputer(
         height = desc.height,
         format = desc.format,
         layout = format_args!("{:#x}", desc.layout),
-        size = texture.size,
+        size = cached.texture.size,
         "texture computer"
     );
-    let mips = texture.planes[0].layout.mips.len() as u32;
     let computer = Box::new(Computer {
         vtable: &VTABLE,
         refs: AtomicU32::new(1),
         desc,
-        mips,
-        texture,
+        cached,
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(computer)) };
     S_OK
 }
 
-fn texture(desc: &ResourceDesc) -> Option<Texture> {
+fn parse_desc(desc: &ResourceDesc) -> Option<(CacheKey, TextureDesc)> {
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
         3 => Dimension::Tex2d,
@@ -147,19 +211,94 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };
-    let texture = Texture::new(&TextureDesc {
+    let width = u32::try_from(desc.width).ok()?;
+    let samples = desc.samples.max(1);
+    let key = CacheKey {
+        dimension: desc.dimension,
+        width,
+        height: desc.height,
+        depth_or_array: desc.depth_or_array,
+        mips: desc.mips,
+        format: desc.format,
+        samples,
+        swizzle: swizzle.0,
+        depth_flag: desc.flags & ALLOW_DEPTH_STENCIL != 0,
+    };
+    let tex_desc = TextureDesc {
         dimension,
-        width: u32::try_from(desc.width).ok()?,
+        width,
         height: desc.height,
         depth_or_array: u32::from(desc.depth_or_array),
         mips: u32::from(desc.mips),
         format: desc.format,
-        samples: desc.samples.max(1),
+        samples,
         swizzle,
-    })
-    .ok()?;
+    };
+    Some((key, tex_desc))
+}
+
+fn build_layout_out(desc: &ResourceDesc, texture: &Texture, mips: u32) -> Box<LayoutOut> {
+    // SAFETY: every field in `LayoutOut` is plain integer data; zero is valid.
+    let mut out: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+    out.size = texture.size;
+    out.alignment = texture.alignment;
+    out.mips = mips;
+    out.planes = texture.planes.len() as u32;
+    out.dimension = desc.dimension;
+    // The library calls a depth plane "depth" only beside stencil or
+    // without mips.
+    let depth = desc.flags & ALLOW_DEPTH_STENCIL != 0 && (texture.planes.len() > 1 || mips == 1);
+    for (plane, p) in out.plane.iter_mut().zip(&texture.planes) {
+        let l = &p.layout;
+        plane.usage = match (p.stencil, depth) {
+            (true, _) => 8,
+            (false, true) => 7,
+            (false, false) => 1,
+        };
+        plane.size = l.size;
+        plane.slice_size = l.slice_size;
+        plane.offset = p.offset;
+        plane.alignment = l.alignment;
+        plane.element_bytes = l.desc.element_bytes;
+        plane.standard_mips = l.first_tail_mip;
+        plane.tail_mips = mips - l.first_tail_mip;
+        for (i, mip) in plane.mips.iter_mut().take(l.mips.len()).enumerate() {
+            *mip = mip_out(desc, l, i);
+        }
+    }
+    out
+}
+
+fn cached_layout(desc: &ResourceDesc) -> Option<Arc<CachedLayout>> {
+    let (key, tex_desc) = parse_desc(desc)?;
+    if let Some(hit) = LAYOUT_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some(hit);
+    }
+    let texture = Texture::new(&tex_desc).ok()?;
     // The layout struct has room for 15 mips.
-    (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
+    if texture.planes[0].layout.mips.len() > MIPS {
+        return None;
+    }
+    let mips = texture.planes[0].layout.mips.len() as u32;
+    let layout_out = build_layout_out(desc, &texture, mips);
+    let entry = Arc::new(CachedLayout {
+        mips,
+        texture,
+        layout_out,
+    });
+    let mut cache = LAYOUT_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.get(&key) {
+        return Some(existing.clone());
+    }
+    if cache.len() < MAX_CACHE_ENTRIES {
+        cache.insert(key, entry.clone());
+    }
+    Some(entry)
 }
 
 const MIPS: usize = 15;
@@ -294,38 +433,10 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
         return E_INVALIDARG;
     }
     let c = computer(this);
-    // SAFETY: the title passes room for the layout; every field is plain
-    // data, so zeroes are a valid start.
-    let out = unsafe {
-        out.write_bytes(0, 1);
-        &mut *out
-    };
-    out.size = c.texture.size;
-    out.alignment = c.texture.alignment;
-    out.mips = c.mips;
-    out.planes = c.texture.planes.len() as u32;
-    out.dimension = c.desc.dimension;
-    // The library calls a depth plane "depth" only beside stencil or
-    // without mips.
-    let depth =
-        c.desc.flags & ALLOW_DEPTH_STENCIL != 0 && (c.texture.planes.len() > 1 || c.mips == 1);
-    for (plane, p) in out.plane.iter_mut().zip(&c.texture.planes) {
-        let l = &p.layout;
-        plane.usage = match (p.stencil, depth) {
-            (true, _) => 8,
-            (false, true) => 7,
-            (false, false) => 1,
-        };
-        plane.size = l.size;
-        plane.slice_size = l.slice_size;
-        plane.offset = p.offset;
-        plane.alignment = l.alignment;
-        plane.element_bytes = l.desc.element_bytes;
-        plane.standard_mips = l.first_tail_mip;
-        plane.tail_mips = c.mips - l.first_tail_mip;
-        for (i, mip) in plane.mips.iter_mut().take(l.mips.len()).enumerate() {
-            *mip = mip_out(&c.desc, l, i);
-        }
+    // SAFETY: the title passes room for one `LayoutOut`; `layout_out` is a
+    // precomputed plain-data copy owned by our immutable cache entry.
+    unsafe {
+        std::ptr::copy_nonoverlapping(&*c.cached.layout_out, out, 1);
     }
     S_OK
 }
@@ -347,9 +458,9 @@ fn copy_args(
     row: u32,
     depth: u32,
 ) -> Option<CopyArgs<'_>> {
-    let p = c.texture.planes.get(plane as usize)?;
+    let p = c.cached.texture.planes.get(plane as usize)?;
     let l = &p.layout;
-    let (mip, slice) = (subresource % c.mips, subresource / c.mips);
+    let (mip, slice) = (subresource % c.cached.mips, subresource / c.cached.mips);
     let m = l.mips.get(mip as usize)?;
     let bytes = m.width as usize * l.desc.element_bytes as usize;
     let depths = l.subresource_depth(mip) as usize;
@@ -388,7 +499,7 @@ extern "system" fn copy_into(
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
+    let offset = c.cached.texture.planes[plane as usize].offset as usize;
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -425,7 +536,7 @@ extern "system" fn copy_from(
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
+    let offset = c.cached.texture.planes[plane as usize].offset as usize;
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -477,7 +588,7 @@ extern "system" fn tiling(
     out: *mut SubresourceTiling,
 ) -> HRESULT {
     let c = computer(this);
-    let l = &c.texture.planes[0].layout;
+    let l = &c.cached.texture.planes[0].layout;
     if l.alignment != TILE {
         return E_FAIL;
     }
@@ -485,10 +596,10 @@ extern "system" fn tiling(
         return E_NOTIMPL;
     }
     let standard = l.first_tail_mip;
-    let tail = standard < c.mips;
+    let tail = standard < c.cached.mips;
     let tail_tiles = match standard {
         0 => l.slice_size / TILE,
-        s if s < c.mips => l.mips[s as usize - 1].offset / TILE,
+        s if s < c.cached.mips => l.mips[s as usize - 1].offset / TILE,
         _ => 0,
     };
     let block = l.desc.block;
@@ -501,7 +612,7 @@ extern "system" fn tiling(
         if let Some(p) = packed.as_mut() {
             *p = PackedMips {
                 standard: standard as u8,
-                packed: (c.mips - standard) as u8,
+                packed: (c.cached.mips - standard) as u8,
                 tiles: tail_tiles as u32,
                 start: 0,
             };
@@ -556,7 +667,7 @@ extern "system" fn element_offset(
         // SAFETY: the caller passes room for the bit position or null.
         unsafe { bit.write(0) };
     }
-    let Some(p) = computer(this).texture.planes.get(plane as usize) else {
+    let Some(p) = computer(this).cached.texture.planes.get(plane as usize) else {
         return 0;
     };
     let x = u32::try_from(x).unwrap_or(u32::MAX);
@@ -780,5 +891,42 @@ mod tests {
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         assert!(module().exports.len() == 2);
+    }
+
+    #[test]
+    fn layout_cache_shares_immutable_layouts_with_independent_refcounts() {
+        let d = desc(512, 512, 0, 98, 0x10a);
+        let a = create(&d);
+        let b = create(&d);
+        assert_ne!(a, b);
+        // SAFETY: live computers created above.
+        let (ca, cb) = unsafe { (&(*a).cached, &(*b).cached) };
+        assert!(Arc::ptr_eq(ca, cb));
+        let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(a, 2);
+        // SAFETY: plain data filled by `layout`.
+        let mut la: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        // SAFETY: plain data filled by `layout`.
+        let mut lb: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        assert_eq!(get(a, &mut *la), S_OK);
+        assert_eq!(get(b, &mut *lb), S_OK);
+        assert_eq!(la.size, lb.size);
+        assert_eq!(la.mips, lb.mips);
+        assert_eq!(la.plane[0].mips[0].offset, lb.plane[0].mips[0].offset);
+
+        // Depth flag changes plane usage and must not alias in the cache.
+        let mut depth_desc = desc(256, 256, 1, 40, 0x118);
+        let plain = create(&depth_desc);
+        depth_desc.flags = ALLOW_DEPTH_STENCIL;
+        let depth = create(&depth_desc);
+        assert_eq!(get(plain, &mut *la), S_OK);
+        assert_eq!(get(depth, &mut *lb), S_OK);
+        assert_eq!((la.plane[0].usage, lb.plane[0].usage), (1, 7));
+
+        assert_eq!(add_ref(a), 2);
+        assert_eq!(release(a), 1);
+        assert_eq!(release(a), 0);
+        assert_eq!(release(b), 0);
+        assert_eq!(release(plain), 0);
+        assert_eq!(release(depth), 0);
     }
 }

@@ -118,9 +118,24 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`], or
+/// system RAM otherwise). Keeping 768 MiB on >32 GiB hosts prevents per-frame
+/// upload-buffer thrashing across 16+ in-flight submissions (`landed_lag`).
 fn kept() -> u64 {
-    256 << 20
+    if on_card() || crate::residency::limited_host_ram() {
+        256 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// Drops idle upload buffers kept in [`SPARE`] when host memory is pressured.
+pub(super) fn trim_spare() {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *spare)
+    };
+    drop(freed);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -159,14 +174,22 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     })
 }
 
-/// The submission has run.
+/// The submission has run: keep recently used upload buffers up to [`kept`],
+/// evicting the oldest entries first and dropping COM resources outside the lock.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let limit = kept();
+    let mut evicted = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        while total > limit && !spare.is_empty() {
+            let old = spare.remove(0);
+            total = total.saturating_sub(old.size);
+            evicted.push(old);
+        }
     }
+    drop(evicted);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,

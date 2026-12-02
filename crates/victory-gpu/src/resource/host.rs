@@ -146,6 +146,91 @@ pub(crate) fn want_level(this: This, first: u32) {
     hosted_filled().remove(&(this as usize));
 }
 
+/// Number of replaced `HostTexture` wrappers waiting in `REPLACED` for the 1 s sweep.
+#[cfg(windows)]
+pub(crate) fn replaced_len() -> usize {
+    REPLACED.try_lock().map_or(0, |r| r.len())
+}
+
+/// Exact live COM-lifetime VRAM bytes across all non-pooled committed host
+/// textures (render targets, depth buffers, depth twins, and unpooled filled
+/// textures), tracked until D3D12 releases the final COM reference.
+#[cfg(windows)]
+static COMMITTED_TEX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn committed_tex_bytes() -> u64 {
+    COMMITTED_TEX_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub(super) fn track_committed_texture(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::core::{GUID, HRESULT as WinHr, IUnknown, Interface};
+
+    #[repr(C)]
+    struct Guard {
+        methods: &'static [*const (); 3],
+        references: AtomicU32,
+        bytes: u64,
+    }
+    struct Methods([*const (); 3]);
+    // SAFETY: static function pointers only.
+    unsafe impl Sync for Methods {}
+
+    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> WinHr {
+        const E_NOINTERFACE: WinHr = WinHr(0x8000_4002_u32 as i32);
+        // SAFETY: COM contract arguments.
+        unsafe {
+            if out.is_null() {
+                return WinHr(0x8000_4003_u32 as i32);
+            }
+            if iid.as_ref().is_some_and(|iid| *iid == IUnknown::IID) {
+                add_ref(this);
+                *out = this;
+                return WinHr(0);
+            }
+            *out = std::ptr::null_mut();
+        }
+        E_NOINTERFACE
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: live `Guard` allocation while refcount > 0.
+        unsafe { (*this.cast::<Guard>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: frees `Guard` on final COM release.
+        unsafe {
+            let left = (*this.cast::<Guard>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+            if left == 0 {
+                let gone = Box::from_raw(this.cast::<Guard>());
+                COMMITTED_TEX_BYTES.fetch_sub(gone.bytes, Ordering::Relaxed);
+            }
+            left
+        }
+    }
+
+    static GUARD_VTABLE: Methods = Methods([query as *const (), add_ref as *const (), release as *const ()]);
+    const KEY: GUID = GUID::from_u128(0x9c4a_1e72_8b31_4d59_a207_3f8c_6d1b_4e9a);
+    let bytes = host_bytes(texture);
+    if bytes == 0 {
+        return;
+    }
+    COMMITTED_TEX_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    let raw = Box::into_raw(Box::new(Guard {
+        methods: &GUARD_VTABLE.0,
+        references: AtomicU32::new(1),
+        bytes,
+    }));
+    // SAFETY: valid COM object with 1 initial ref consumed by `IUnknown::from_raw`;
+    // `SetPrivateDataInterface` adds its own ref while `texture` lives (on error,
+    // `object` drops here and subtracts `bytes` once).
+    unsafe {
+        let object = IUnknown::from_raw(raw.cast());
+        let _ = texture.SetPrivateDataInterface(&KEY, &object);
+    }
+}
+
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
 /// their bytes; made again after that and their bytes; and host copies made
@@ -1535,6 +1620,7 @@ pub(super) fn host_texture(
                     crate::host::name(&t, || {
                         format!("texture {}x{} f{} flags {:#x} (castable)", d.width, d.height, d.format, d.flags)
                     });
+                    track_committed_texture(&t);
                     return Some((t, true, 0));
                 }
             }
@@ -1578,6 +1664,7 @@ pub(super) fn host_texture(
     crate::host::name(&t, || {
         format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
     });
+    track_committed_texture(&t);
     Some((t, false, init))
 }
 

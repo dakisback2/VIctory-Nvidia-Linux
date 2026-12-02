@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context, Result};
 
@@ -26,10 +28,26 @@ impl CacheKey {
     }
 }
 
+#[derive(Debug)]
+struct Inflight {
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
+#[derive(Debug)]
+struct CacheInner {
+    root: PathBuf,
+    /// 256-bit set of `00..ff` hex shard directories already confirmed created.
+    created_dirs: [AtomicU64; 4],
+    /// Single-flight deduplication so concurrent pipeline workers missing on
+    /// the same key convert it once instead of N times in parallel.
+    inflight: Mutex<HashMap<CacheKey, Arc<Inflight>>>,
+}
+
 /// Content-addressed store under the user's cache directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
-    root: PathBuf,
+    inner: Arc<CacheInner>,
 }
 
 impl Cache {
@@ -38,12 +56,75 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            inner: Arc::new(CacheInner {
+                root,
+                created_dirs: [const { AtomicU64::new(0) }; 4],
+                inflight: Mutex::new(HashMap::new()),
+            }),
+        })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        let hex = key.0.to_hex();
+        let s = hex.as_str();
+        let mut path = PathBuf::with_capacity(self.inner.root.as_os_str().len() + 66);
+        path.push(&self.inner.root);
+        path.push(&s[..2]);
+        path.push(&s[2..]);
+        path
+    }
+
+    fn ensure_shard_dir(&self, shard: u8, dir: &Path) -> io::Result<()> {
+        let word = (shard >> 6) as usize;
+        let bit = 1u64 << (shard & 63);
+        if self.inner.created_dirs[word].load(Ordering::Acquire) & bit != 0 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        self.inner.created_dirs[word].fetch_or(bit, Ordering::Release);
+        Ok(())
+    }
+
+    fn convert_and_publish(
+        &self,
+        converter: &dyn Converter,
+        input: &[u8],
+        key: CacheKey,
+        path: PathBuf,
+    ) -> Result<PathBuf> {
+        let output = converter
+            .convert(input)
+            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let dir = path.parent().expect("hashed path has a parent");
+        let shard = key.0.as_bytes()[0];
+        self.ensure_shard_dir(shard, dir)?;
+        // Write-then-rename so readers never see partial output.
+        let (tmp, mut file) = match tempfile_in(dir) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let word = (shard >> 6) as usize;
+                let bit = 1u64 << (shard & 63);
+                self.inner.created_dirs[word].fetch_and(!bit, Ordering::Relaxed);
+                self.ensure_shard_dir(shard, dir)?;
+                tempfile_in(dir)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let written = file.write_all(&output);
+        drop(file);
+        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(err) = published {
+            let _ = std::fs::remove_file(&tmp);
+            // Another process may have published the identical content-addressed
+            // file concurrently (on Windows rename fails over an existing open
+            // target). Never accept a directory (`is_file`).
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(err.into());
+        }
+        Ok(path)
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -51,24 +132,80 @@ impl Cache {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
         if path.is_file() {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            tracing::trace!(converter = converter.id(), key = %key.0.to_hex(), "cache hit");
             return Ok(path);
         }
-        let output = converter
-            .convert(input)
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-        let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output.
-        let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
-        drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        loop {
+            enum Role {
+                Leader(Arc<Inflight>),
+                Follower(Arc<Inflight>),
+            }
+            let role = {
+                let mut inflight = self
+                    .inner
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = inflight.get(&key) {
+                    Role::Follower(existing.clone())
+                } else {
+                    let gate = Arc::new(Inflight {
+                        done: Mutex::new(false),
+                        ready: Condvar::new(),
+                    });
+                    inflight.insert(key, gate.clone());
+                    Role::Leader(gate)
+                }
+            };
+            match role {
+                Role::Follower(gate) => {
+                    let mut done = gate.done.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*done {
+                        done = gate.ready.wait(done).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if path.is_file() {
+                        tracing::trace!(
+                            converter = converter.id(),
+                            key = %key.0.to_hex(),
+                            "cache hit (coalesced)"
+                        );
+                        return Ok(path);
+                    }
+                }
+                Role::Leader(gate) => {
+                    struct Guard<'a> {
+                        inner: &'a CacheInner,
+                        key: CacheKey,
+                        gate: Arc<Inflight>,
+                    }
+                    impl Drop for Guard<'_> {
+                        fn drop(&mut self) {
+                            self.inner
+                                .inflight
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&self.key);
+                            *self.gate.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                            self.gate.ready.notify_all();
+                        }
+                    }
+                    let _guard = Guard {
+                        inner: &self.inner,
+                        key,
+                        gate,
+                    };
+                    if path.is_file() {
+                        tracing::trace!(
+                            converter = converter.id(),
+                            key = %key.0.to_hex(),
+                            "cache hit"
+                        );
+                        return Ok(path);
+                    }
+                    return self.convert_and_publish(converter, input, key, path);
+                }
+            }
         }
-        published?;
-        Ok(path)
     }
 }
 
@@ -232,5 +369,74 @@ mod tests {
     fn refuses_cache_inside_repo() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
         assert!(Cache::open(inside).is_err());
+    }
+
+    #[test]
+    fn concurrent_misses_coalesce_to_single_conversion() {
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        struct SlowUpper {
+            runs: AtomicUsize,
+        }
+        impl Converter for SlowUpper {
+            fn id(&self) -> &'static str {
+                "test.slow_upper"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(input.to_ascii_uppercase())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Arc::new(SlowUpper {
+            runs: AtomicUsize::new(0),
+        });
+        const THREADS: usize = 16;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let cache = cache.clone();
+            let conv = conv.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache.get_or_convert(conv.as_ref(), b"shared_shader").unwrap()
+            }));
+        }
+        let paths: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for p in &paths {
+            assert_eq!(p, &paths[0]);
+            assert_eq!(std::fs::read(p).unwrap(), b"SHARED_SHADER");
+        }
+        assert_eq!(
+            conv.runs.load(Ordering::SeqCst),
+            1,
+            "16 concurrent misses must coalesce into a single conversion"
+        );
+    }
+
+    #[test]
+    fn recreates_shard_dir_if_deleted_externally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let first = cache.get_or_convert(&conv, b"alpha").unwrap();
+        let shard_dir = first.parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(&shard_dir).unwrap();
+        assert!(!shard_dir.exists());
+        let again = cache.get_or_convert(&conv, b"alpha").unwrap();
+        assert_eq!(first, again);
+        assert_eq!(std::fs::read(&again).unwrap(), b"ALPHA");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 2);
     }
 }

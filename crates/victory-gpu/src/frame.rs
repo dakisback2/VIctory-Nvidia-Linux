@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::config::FramePace;
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 /// What a wait returns when its time is up first.
@@ -24,6 +25,56 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+
+/// Converts a target refresh rate in Hz (`fps >= 1`) into its frame duration.
+fn interval_for_fps(fps: u32) -> Duration {
+    let fps = u64::from(fps.max(1));
+    Duration::from_nanos((1_000_000_000 + fps / 2) / fps)
+}
+
+/// Applies `VICTORY_FPS` (`FramePace`) to a title's `SetFrameIntervalX` request.
+fn resolve_interval(requested_us: u32, pace: FramePace) -> Duration {
+    let requested = match requested_us {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    };
+    match pace {
+        FramePace::Native => requested,
+        FramePace::AtLeast(fps) => requested.min(interval_for_fps(fps)),
+        FramePace::Target(fps) => interval_for_fps(fps),
+        FramePace::Uncapped => Duration::ZERO,
+    }
+}
+
+/// Rounded microsecond representation of `interval` for overlay/telemetry (`0` when uncapped).
+fn interval_us(interval: Duration) -> u64 {
+    if interval.is_zero() {
+        0
+    } else {
+        ((interval.as_nanos() + 500) / 1000) as u64
+    }
+}
+
+/// Sleeps for `wait` while avoiding OS/Wine timer overshoot on sub-20 ms frame intervals.
+fn sleep_precise(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    const SPIN_TAIL: Duration = Duration::from_micros(1_500);
+    if let Some(coarse) = wait.checked_sub(SPIN_TAIL)
+        && !coarse.is_zero()
+    {
+        std::thread::sleep(coarse);
+    }
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rem > Duration::from_micros(200) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -50,12 +101,14 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let requested = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    TARGET_INTERVAL_US.store(interval.as_micros() as u64, Ordering::Relaxed);
-    tracing::info!(?interval, "frame interval");
+    let pace = crate::config::get().frame_pace;
+    let interval = resolve_interval(length, pace);
+    TARGET_INTERVAL_US.store(interval_us(interval), Ordering::Relaxed);
+    tracing::info!(?requested, ?interval, ?pace, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -108,9 +161,12 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: resolve_interval(0, crate::config::get().frame_pace),
         first: 0,
     });
+    if c.interval.is_zero() {
+        return (last(kind).load(Ordering::Relaxed) + 1, Duration::ZERO);
+    }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =
@@ -152,10 +208,12 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_precise(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -257,5 +315,21 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn resolve_interval_unlocks_30hz_and_respects_overrides() {
+        assert_eq!(resolve_interval(33_333, FramePace::Native), Duration::from_micros(33_333));
+        assert_eq!(resolve_interval(0, FramePace::Native), SIXTIETH);
+        // Default production mode unlocks 30/60 Hz titles up to 240 Hz without slowing faster titles.
+        let unlocked = resolve_interval(33_333, FramePace::AtLeast(240));
+        assert_eq!(interval_us(unlocked), 4_167);
+        assert_eq!(resolve_interval(2_000, FramePace::AtLeast(240)), Duration::from_micros(2_000));
+        // Explicit targets override both slower and faster title requests.
+        assert_eq!(interval_us(resolve_interval(33_333, FramePace::Target(60))), 16_667);
+        assert_eq!(interval_us(resolve_interval(16_667, FramePace::Target(30))), 33_333);
+        assert_eq!(interval_us(resolve_interval(33_333, FramePace::Target(120))), 8_333);
+        assert_eq!(resolve_interval(33_333, FramePace::Uncapped), Duration::ZERO);
+        assert_eq!(interval_us(Duration::ZERO), 0);
     }
 }

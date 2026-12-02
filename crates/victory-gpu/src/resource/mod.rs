@@ -37,9 +37,10 @@ use format::*;
 pub(crate) use host::{card_accounting, copy_state, host_made, placed_known};
 #[cfg(windows)]
 pub(crate) use host::{
-    HELD, HOST_TEXTURES, KINDS, SWEPT_US, alias_of, aliases_of_addr, first_mip, has_aliases, has_target_at, held_only, host_copy, host_resource,
-    host_transition, host_waits, is_resource, let_go_idle, made_copy, placed_bytes_from,
-    pool_reuse_room, read_from, room, room_for_bake, texture_format, texture_memory, title_fills,
+    HELD, HOST_TEXTURES, KINDS, SWEPT_US, alias_of, aliases_of_addr, committed_tex_bytes,
+    first_mip, has_aliases, has_target_at, held_only, host_copy, host_resource, host_transition,
+    host_waits, is_resource, let_go_idle, made_copy, placed_bytes_from, pool_reuse_room,
+    read_from, replaced_len, room, room_for_bake, texture_format, texture_memory, title_fills,
     want_level,
 };
 pub(crate) use host::buffer_bytes;

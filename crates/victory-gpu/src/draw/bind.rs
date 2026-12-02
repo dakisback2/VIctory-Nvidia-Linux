@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Pipeline facts returned by [`State::prepare_for`] so callers avoid a second
+/// `host_pipeline` lookup right after every draw or mesh dispatch.
+#[derive(Clone, Copy)]
+pub(super) struct Prepared {
+    pub(super) stores: bool,
+    pub(super) rects: bool,
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
@@ -466,24 +474,22 @@ impl State {
         self.host_pipeline = 0;
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    pub(super) fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    /// Brings the host list up to date for a draw; returns pipeline properties
+    /// if the draw can run on the host.
+    pub(super) fn prepare(&mut self, list: &HostList, indexed: bool) -> Option<Prepared> {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    pub(super) fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    pub(super) fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<Prepared> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            return None;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -501,40 +507,46 @@ impl State {
             self.replay(list);
         }
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         let l = &list.list;
-        // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        let mut needs_vb = false;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
+        // Vertex buffers the input layout reads (skip stack zeroing & 32-slot
+        // scan completely for mesh shaders and procedural draws where `p.slots == 0`).
+        if p.slots != 0 {
+            let count = 32 - p.slots.leading_zeros() as usize;
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut needs_vb = false;
+            let mut rem = p.slots;
+            while rem != 0 {
+                let slot = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let v = self.vertex[slot];
+                let view = &mut views[slot];
+                if v.address != 0 && v.size != 0
+                    && let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size))
+                {
+                    shadow.refresh(list, v.address, u64::from(v.size));
+                    *view = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: shadow.gpu(v.address),
+                        SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                        StrideInBytes: v.stride,
+                    };
+                }
+                let key = (view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
+                if self.host_vertex_mask & (1 << slot) == 0 || self.host_vertex[slot] != key {
+                    needs_vb = true;
+                }
             }
-            count = slot + 1;
-            if v.address != 0 && v.size != 0
-                && let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size))
-            {
-                shadow.refresh(list, v.address, u64::from(v.size));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                    StrideInBytes: v.stride,
-                };
-            }
-            let key = (view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
-            if self.host_vertex_mask & (1 << slot) == 0 || self.host_vertex[slot] != key {
-                needs_vb = true;
-            }
-        }
-        if count > 0 && needs_vb {
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
-            let cleared = 1u32.checked_shl(count as u32).map_or(u32::MAX, |b| b - 1);
-            self.host_vertex_mask &= !cleared;
-            for (slot, view) in views.iter().enumerate().take(count) {
-                if p.slots & (1 << slot) != 0 {
+            if needs_vb {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
+                let cleared = 1u32.checked_shl(count as u32).map_or(u32::MAX, |b| b - 1);
+                self.host_vertex_mask &= !cleared;
+                let mut rem = p.slots;
+                while rem != 0 {
+                    let slot = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let view = views[slot];
                     self.host_vertex[slot] = (view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
                     self.host_vertex_mask |= 1 << slot;
                 }
@@ -542,9 +554,7 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
-            };
+            let shadow = crate::shadow::find_any(v.address, u64::from(v.size))?;
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -592,7 +602,10 @@ impl State {
         if target_count > 0 {
             crate::list::ensure_states(list, &target_states[..target_count]);
         }
-        true
+        Some(Prepared {
+            stores: p.stages.iter().any(|stage| stage.translated().stores),
+            rects: p.rects,
+        })
     }
 
     /// A descriptor a shader reads through a table: its host slot made if

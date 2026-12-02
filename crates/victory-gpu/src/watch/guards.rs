@@ -131,7 +131,16 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
+#[cfg(test)]
 pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard_with_publishable(start, end).map(|(written, _)| written)
+}
+
+/// Like [`guard`], additionally returning the subset of blocks in `[start, end)`
+/// that became `clean` or `held` during this call and can be published into
+/// [`PUBLISHED`] once the journal notes `written` (skipping resting, foreign,
+/// and `left_alone` blocks so callers do not re-lock `GUARDS` needlessly).
+pub(super) fn guard_with_publishable(start: usize, end: usize) -> Option<(Vec<usize>, Vec<usize>)> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -146,6 +155,7 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         && (PROTECTED.any(first, first + 1)
             || PLACEHOLDERS.any(first, first + 1)
             || VIEW_BLOCKS.any(first, first + 1)
+            || crate::views::is_mapped_view(start, end.saturating_sub(start))
             || {
                 let g = guard_lock_timed(guard_shard(first));
                 g.protected.contains(first) || g.absent.contains(first)
@@ -156,6 +166,7 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     install();
     let rest = rest();
     let mut all_written = Vec::new();
+    let mut all_publishable = Vec::new();
     let mut all_clean = true;
     // Process `[first, last)` one 4 MiB shard stripe at a time so concurrent
     // refresh, landing, heap-sync, and VEH threads run `VirtualProtect` in
@@ -181,7 +192,9 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         if !unsure.is_empty() {
             drop(g);
             let mut came: Vec<(usize, bool)> = Vec::new();
+            let mut hold: Vec<usize> = Vec::new();
             let mut uncommitted_until = cur;
+            let hold_holes = known_holes();
             for block in unsure {
                 // One question for the blocks of a region.
                 if block >= uncommitted_until {
@@ -193,9 +206,19 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                     // The hole may have been given up, and its address be the
                     // title's heap's, or code's, now: not ours to guard.
                     came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+                } else if hold_holes && placeholder_checked(block, true) {
+                    hold.push(block);
                 }
             }
             g = guard_lock_timed(s);
+            for block in hold {
+                if g.absent.contains(block) && !g.held.contains(block) {
+                    g.held.insert(block);
+                    if light_on {
+                        all_publishable.push(block);
+                    }
+                }
+            }
             for &(block, view) in &came {
                 if g.absent.remove(block) && !view {
                     g.foreign.insert(block);
@@ -220,6 +243,9 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 }
                 if cover_in_shard(&mut g, s, block, block + 1, &mut deferred_aliases) {
                     g.clean.insert(block);
+                    if light_on {
+                        all_publishable.push(block);
+                    }
                 }
             } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
                 need.push(block);
@@ -227,6 +253,13 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         if !need.is_empty() {
             protect_needed_in_shard(&mut g, s, &need, &mut deferred_aliases);
+            if light_on {
+                for &block in &need {
+                    if g.clean.contains(block) || g.held.contains(block) {
+                        all_publishable.push(block);
+                    }
+                }
+            }
         }
         drop(g);
         if !deferred_aliases.is_empty() {
@@ -248,6 +281,9 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 }
                 if covered {
                     set.shard_mut(s).clean.insert(block);
+                    if light_on {
+                        all_publishable.push(block);
+                    }
                 }
             }
         }
@@ -257,7 +293,7 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     #[cfg(feature = "diagnostics")]
     tally(if all_clean { 3 } else { 4 }, 1);
     let _ = all_clean;
-    Some(all_written)
+    Some((all_written, all_publishable))
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -273,6 +309,9 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// copied a frame for them, 255 copies a frame reading around holes).
 /// `VICTORY_GUARD_HOLES=0` looks at the first address only, as before.
 pub(super) fn is_view(start: usize, end: usize) -> bool {
+    if start < end && crate::views::is_mapped_view(start, end - start) {
+        return true;
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
@@ -510,8 +549,16 @@ pub(super) fn protect_alias(g: &mut Guards, block: usize) -> bool {
 
 /// [`protect`] for one range, without the other views of its pages.
 pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+        VirtualProtect, VirtualQuery,
+    };
+    if from >= to {
+        return;
+    }
     let set = |from: usize, to: usize| {
+        // Ahead of the protection (`PROTECTED`).
+        PROTECTED.set_range(from, to);
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -531,6 +578,9 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
         }
+        if !done {
+            PROTECTED.clear_range(from, to);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);
@@ -543,33 +593,114 @@ pub(super) fn protect_here(g: &mut Guards, from: usize, to: usize) {
         g.clean.insert_all(from..to);
         VIEW_BLOCKS.set_range(from, to);
     };
-    // Ahead of the protection (`PROTECTED`).
-    (from..to).for_each(|block| PROTECTED.set(block));
+    let mark_absent = |g: &mut Guards, from: usize, to: usize| {
+        g.absent.insert_all(from..to);
+        VIEW_BLOCKS.set_range(from, to);
+        if known_holes() {
+            if PLACEHOLDERS.all(from, to) {
+                g.held.insert_all(from..to);
+            } else {
+                for block in from..to {
+                    if placeholder_checked(block, true) {
+                        g.held.insert(block);
+                    }
+                }
+            }
+        }
+    };
+    let protect_fallback = |g: &mut Guards, from: usize, to: usize| {
+        let mut block = from;
+        while block < to {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+            #[cfg(feature = "diagnostics")]
+            tally(9, 1);
+            if n == 0 {
+                block += 1;
+                continue;
+            }
+            let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK;
+            if matches!(info.State, MEM_RESERVE | MEM_FREE) {
+                if region_end > block {
+                    let run_end = region_end.min(to);
+                    mark_absent(g, block, run_end);
+                    block = run_end;
+                } else {
+                    // Partly uncommitted 64 KiB block: leave unguarded and not absent.
+                    block += 1;
+                }
+                continue;
+            }
+            if info.State == MEM_COMMIT {
+                if matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY) {
+                    if region_end > block {
+                        let run_end = region_end.min(to);
+                        if set(block, run_end) {
+                            note(g, block, run_end);
+                        } else {
+                            for b in block..run_end {
+                                if set(b, b + 1) {
+                                    note(g, b, b + 1);
+                                }
+                            }
+                        }
+                        block = run_end;
+                    } else {
+                        // First sub-page committed, rest of 64 KiB block differs: probe single block.
+                        if set(block, block + 1) {
+                            note(g, block, block + 1);
+                        }
+                        block += 1;
+                    }
+                } else {
+                    // Foreign protection (code / guard / NOACCESS): skip without altering it.
+                    block = region_end.max(block + 1).min(to);
+                }
+                continue;
+            }
+            block += 1;
+        }
+    };
+    // Partly-mapped placeholder stripes: split lock-free by `views::MAPPED_VIEWS`
+    // so mapped runs take 1 `VirtualProtect` each and holes never trigger a
+    // failing stripe-wide `VirtualProtect` + 63 per-block fallback syscalls.
+    if to - from > 1 {
+        let (any_mapped, all_mapped) = crate::views::mapped_blocks_state(from, to);
+        if any_mapped && !all_mapped {
+            let mut cur = from;
+            for (r_from, r_to) in crate::views::mapped_runs_in_blocks(from, to) {
+                if cur < r_from {
+                    protect_fallback(g, cur, r_from);
+                }
+                if set(r_from, r_to) {
+                    note(g, r_from, r_to);
+                } else {
+                    protect_fallback(g, r_from, r_to);
+                }
+                cur = r_to;
+            }
+            if cur < to {
+                protect_fallback(g, cur, to);
+            }
+            return;
+        }
+    }
     if set(from, to) {
         note(g, from, to);
         return;
     }
-    let mut uncommitted_until = from;
-    for block in from..to {
-        // (Not one question a block of a region that is not there.)
-        if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
-            continue;
+    if to - from == 1 {
+        let u = uncommitted_end(from);
+        #[cfg(feature = "diagnostics")]
+        tally(9, 1);
+        if from < u {
+            mark_absent(g, from, from + 1);
         }
-        PROTECTED.clear(block);
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
-        }
-        if block < uncommitted_until {
-            g.absent.insert(block);
-            VIEW_BLOCKS.set(block);
-            if known_holes() && placeholder_checked(block, true) {
-                g.held.insert(block);
-            }
-        }
+        return;
     }
+    protect_fallback(g, from, to);
 }
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.

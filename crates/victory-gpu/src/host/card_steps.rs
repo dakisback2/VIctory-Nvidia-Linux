@@ -80,18 +80,16 @@ pub(super) fn stage() -> u32 {
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
 /// what is done on the card in front of the lists if that stands behind it in
-/// them (`VICTORY_PLACED_ORDER=1`; off: wherever it stands), and a
-/// submission where it does is cut behind the copy's list ([`cut_for`]). Off:
-/// the case did not come up once in runs submit-1 to submit-3, so it has only
-/// its tests behind it.
+/// them (`VICTORY_PLACED_ORDER`, on by default; `=0`: wherever it stands), and
+/// a submission where it does is cut behind the copy's list ([`cut_for`]).
 ///
 /// The fills of constant buffers read the title's ring (7,500 a frame in the
 /// opening), and one copy of a few hundred bytes a frame writes into it at its
-/// place in a list. The whole submission was refused for it, and stood 40 to
-/// 60 ms until the flights had landed (run n19).
+/// place in a list. Without ordering, the whole submission was refused for it,
+/// and stood 40 to 60 ms until the flights had landed (run n19).
 fn placed_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER").is_none_or(|v| v != "0"))
 }
 
 /// Why [`plan`] refuses for [`place`].
@@ -1483,28 +1481,53 @@ fn record(
             let mut compute_sources: Vec<*mut std::ffi::c_void> = Vec::with_capacity(sources.len());
             let mut dst_jobs = job_ptr.cast::<[u32; 4]>();
             let mut written_jobs: u32 = 0;
-            for &src_buf in &sources {
+            if sources.len() == 1 {
+                let src_buf = sources[0];
                 let raw = src_buf.as_raw();
-                let group_start = written_jobs;
                 for &r in reads {
-                    if r.0.as_raw() != raw {
-                        continue;
-                    }
                     if is_compute(&r) {
                         dst_jobs.write([r.1 as u32, r.2 as u32, r.3 as u32, 0]);
                         dst_jobs = dst_jobs.add(1);
                         written_jobs += 1;
                     } else {
                         copy_reads.push(r);
+                        if copy_sources.is_empty() {
+                            copy_sources.push(raw);
+                        }
+                    }
+                }
+                if written_jobs > 0 {
+                    compute_sources.push(raw);
+                    groups.push((src_buf, 0, written_jobs));
+                }
+            } else {
+                let mut by_source: Vec<Vec<usize>> = (0..sources.len()).map(|_| Vec::new()).collect();
+                for (ri, r) in reads.iter().enumerate() {
+                    let raw = r.0.as_raw();
+                    if is_compute(r) {
+                        if let Some(si) = sources.iter().position(|s| s.as_raw() == raw) {
+                            by_source[si].push(ri);
+                        }
+                    } else {
+                        copy_reads.push(*r);
                         if !copy_sources.contains(&raw) {
                             copy_sources.push(raw);
                         }
                     }
                 }
-                let group_cnt = written_jobs - group_start;
-                if group_cnt > 0 {
-                    compute_sources.push(raw);
-                    groups.push((src_buf, group_start * 16, group_cnt));
+                for (&src_buf, indices) in sources.iter().zip(by_source) {
+                    if indices.is_empty() {
+                        continue;
+                    }
+                    let group_start = written_jobs;
+                    for ri in indices {
+                        let r = &reads[ri];
+                        dst_jobs.write([r.1 as u32, r.2 as u32, r.3 as u32, 0]);
+                        dst_jobs = dst_jobs.add(1);
+                        written_jobs += 1;
+                    }
+                    compute_sources.push(src_buf.as_raw());
+                    groups.push((src_buf, group_start * 16, written_jobs - group_start));
                 }
             }
             if first {
@@ -2363,27 +2386,41 @@ impl Host {
             PHASE_US[2].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
             phase_t = std::time::Instant::now();
         }
-        // (11,000 slots a frame in a street, two descriptors each: on
+        // (11,000+ slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order, pre-bucketed so each worker locks `SHADER_HEAPS` and `RETIRED` once.)
-        let parts = if ops.len() < 32 { 1 } else { (ops.len() / 32).min(8) };
+        let parts = if ops.len() < 32 { 1 } else { (ops.len() / 32).min(16) };
         let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
             (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
+        let mut slot_ops = 0usize;
+        let mut copies = 0usize;
+        let mut total_bytes = 0u64;
         for op in &ops {
-            if let To::Slot(heap, index) = &op.to {
-                let bucket = *index as usize / 64 % parts;
-                buckets[bucket].push((*heap, *index, gpu + op.at, op.len as u32));
+            total_bytes += op.len as u64;
+            match &op.to {
+                To::Slot(heap, index) => {
+                    let bucket = *index as usize / 64 % parts;
+                    buckets[bucket].push((*heap, *index, gpu + op.at, op.len as u32));
+                    slot_ops += 1;
+                }
+                To::Copy(..) | To::Refresh(..) => {
+                    copies += 1;
+                }
+                To::Buffer(..) => {}
             }
         }
-        crate::land::each_under(parts, &|part| {
-            crate::descriptor::constant_slots(&buckets[part], &own.between, gpu);
-        });
+        if slot_ops > 0 {
+            crate::land::each_under(parts, &|part| {
+                if !buckets[part].is_empty() {
+                    crate::descriptor::constant_slots(&buckets[part], &own.between, gpu);
+                }
+            });
+        }
         #[cfg(feature = "diagnostics")]
         PHASE_US[3].fetch_add(phase_t.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..) | To::Refresh(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
-        DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        DONE[2].fetch_add(total_bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops, &shadow_pool);
         let mut bits_by_list: Vec<Vec<u64>> = vec![Vec::new(); runs.len()];

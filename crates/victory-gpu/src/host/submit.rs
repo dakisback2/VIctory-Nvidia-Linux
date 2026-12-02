@@ -1147,33 +1147,57 @@ impl Host {
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
         if let Some(differs) = differs {
-            let mut seen = std::collections::HashSet::new();
+            type FastSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<AddressHash>>;
+            let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
+            let mut flagged: FastSet<(usize, u32)> = FastSet::default();
+            let has_had = fetch.as_ref().is_some_and(|f| !f.had.is_empty());
+            let mut total_compared = 0u64;
             for &(plan, behind) in plans {
-                let flags: Vec<(usize, u32, bool)> = plan
-                    .ranges
-                    .iter()
-                    .flat_map(|r| {
-                        (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d & 1 != 0);
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, flagged)
-                        })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                flagged.clear();
+                for r in &plan.ranges {
+                    total_compared += u64::from(r.span.pieces);
+                    let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                    if !r.compared {
+                        for p in 0..r.span.pieces {
+                            flagged.insert((copy, r.span.first + p));
+                        }
+                    } else {
+                        let base = r.at as usize;
+                        let count = r.span.pieces as usize;
+                        if base + count <= differs.len() {
+                            for (p, &d) in differs[base..base + count].iter().enumerate() {
+                                if d & 1 != 0 {
+                                    flagged.insert((copy, r.span.first + p as u32));
+                                }
+                            }
+                        } else {
+                            for p in 0..r.span.pieces {
+                                if differs.get(base + p as usize).is_none_or(|&d| d & 1 != 0) {
+                                    flagged.insert((copy, r.span.first + p));
+                                }
+                            }
+                        }
+                    }
+                }
+                if flagged.is_empty() {
+                    continue;
+                }
                 for r in &plan.ranges {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
-                        if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
+                        if !flagged.contains(&(copy, r.span.first + p)) {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
-                            let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
-                            if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
-                                land::count(land::stat::HAD, 1);
-                                land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
-                                if land::skip_on() {
-                                    continue;
+                            if has_had {
+                                let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
+                                if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
+                                    land::count(land::stat::HAD, 1);
+                                    land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
+                                    if land::skip_on() {
+                                        continue;
+                                    }
                                 }
                             }
                             seen.insert((copy, lo, hi));
@@ -1181,8 +1205,10 @@ impl Host {
                             total += (hi - lo) as u64;
                         }
                     }
-                    crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
+            }
+            if total_compared > 0 {
+                crate::shadow::CARD_STATS[2].fetch_add(total_compared, Ordering::Relaxed);
             }
         }
         if land::on() {
@@ -1245,8 +1271,20 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in &pieces {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let mut i = 0;
+                while i < pieces.len() {
+                    let (ref shadow, lo, mut hi, at) = pieces[i];
+                    let mut j = i + 1;
+                    while j < pieces.len()
+                        && std::sync::Arc::ptr_eq(shadow, &pieces[j].0)
+                        && pieces[j].1 == hi
+                        && pieces[j].3 == at + (hi - lo) as u64
+                    {
+                        hi = pieces[j].2;
+                        j += 1;
+                    }
+                    list.CopyBufferRegion(&buffer, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
+                    i = j;
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -1306,27 +1344,29 @@ impl Host {
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
-            let all_notes: Vec<Mutex<land::Notes>> = (0..jobs.len()).map(|_| Mutex::new(land::Notes::default())).collect();
+            let all_notes: Vec<Mutex<Option<land::Notes>>> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 let mut notes = land::Notes::default();
+                let mut addressed: Vec<(usize, usize, usize)> = Vec::new();
+                let mut my_put = 0u64;
                 for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
-                    let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                    addressed.clear();
+                    addressed.extend(run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)));
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    my_put += unsafe { run[0].0.land_card(&addressed, after, &mut notes) };
                 }
-                if !notes.is_empty() {
-                    *all_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
+                if my_put != 0 {
+                    put.fetch_add(my_put, Ordering::Relaxed);
                 }
+                *all_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = Some(notes);
                 land::spent(land::stat::CARD_ALL, working);
             });
             let batch_notes: Vec<land::Notes> = all_notes
                 .into_iter()
-                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-                .filter(|n| !n.is_empty())
+                .filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
                 .collect();
             land::Notes::flush_batch(batch_notes);
             land::count(land::stat::JOBS, jobs.len() as u64);
@@ -1343,7 +1383,7 @@ impl Host {
         }
         land::spent(land::stat::CARD, merging);
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
-        if let Some(f) = fetch.as_mut() {
+        if ahead > 0 && let Some(f) = fetch.as_mut() {
             f.had.fetched(
                 ahead,
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
@@ -1586,8 +1626,21 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                    let mut p = 0;
+                    while p < pieces.len() {
+                        let (i, lo, mut hi, at) = pieces[p];
+                        let shadow = &plan.ranges[i].shadow;
+                        let mut q = p + 1;
+                        while q < pieces.len()
+                            && std::sync::Arc::ptr_eq(shadow, &plan.ranges[pieces[q].0].shadow)
+                            && pieces[q].1 == hi
+                            && pieces[q].3 == at + (hi - lo) as u64
+                        {
+                            hi = pieces[q].2;
+                            q += 1;
+                        }
+                        list.CopyBufferRegion(fetched, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
+                        p = q;
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -1764,7 +1817,12 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        land();
+        // When `victory-late-wait` is running alongside the relay, let it
+        // recycle `line.landed` off the critical `victory-submit` thread
+        // (`relay_land` pokes `LINE_MOVED` on every landing wave).
+        if !LATE_HELPER_UP.load(Ordering::Acquire) || !relay() {
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a

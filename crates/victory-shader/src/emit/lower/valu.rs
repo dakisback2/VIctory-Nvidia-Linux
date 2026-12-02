@@ -395,6 +395,38 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
+        // Exact fast path when any two operands are finite constants:
+        // `med3(x, lo, hi)` with finite `lo <= hi` is bit-for-bit identical to
+        // `FMin(FMax(x, lo), hi)` across all 2^32 bit patterns of `x` (when `x`
+        // is NaN, DXIL `FMax(NaN, lo) = lo` and `FMin(lo, hi) = lo = min(lo, hi)`).
+        let fin_const = |v: V| {
+            self.s
+                .m
+                .float_k(v)
+                .filter(|&bits| (bits & 0x7F80_0000) != 0x7F80_0000)
+        };
+        let pairs = [(a, b, third), (a, third, b), (b, third, a)];
+        for (c1, c2, x) in pairs {
+            if let (Some(b1), Some(b2)) = (fin_const(c1), fin_const(c2)) {
+                if b1 == b2 {
+                    return c1;
+                }
+                let (f1, f2) = (f32::from_bits(b1), f32::from_bits(b2));
+                if f1 != f2 {
+                    let ((lo_b, lo_v), (hi_b, hi_v)) = if f1 < f2 {
+                        ((b1, c1), (b2, c2))
+                    } else {
+                        ((b2, c2), (b1, c1))
+                    };
+                    // `med3(x, +0.0, 1.0)` is identically `Saturate(x)` (including `NaN -> +0.0`).
+                    if lo_b == 0 && hi_b == 1.0f32.to_bits() {
+                        return self.unary(7, x);
+                    }
+                    let t = self.binary(35, x, lo_v);
+                    return self.binary(36, t, hi_v);
+                }
+            }
+        }
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);

@@ -134,13 +134,29 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/victory/<name>` on Windows/Proton; on Unix without
+/// `LOCALAPPDATA`, uses XDG data (`$XDG_DATA_HOME` / `~/.local/share`) for
+/// persistent `"data"` and XDG cache (`$XDG_CACHE_HOME` / `~/.cache`) for
+/// derived `"cache"`.
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
+    default_dir_with(name, |k| std::env::var_os(k))
+}
+
+fn default_dir_with(
+    name: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let nonempty = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(local_app_data) = nonempty("LOCALAPPDATA") {
+        return Ok(local_app_data.join("victory").join(name));
+    }
+    let base = if name == "data" {
+        nonempty("XDG_DATA_HOME")
+            .or_else(|| nonempty("HOME").map(|h| h.join(".local").join("share")))
+    } else {
+        nonempty("XDG_CACHE_HOME").or_else(|| nonempty("HOME").map(|h| h.join(".cache")))
+    }
+    .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
 }
 
@@ -232,5 +248,55 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.data_subdir("x").is_err());
+    }
+
+    #[test]
+    fn default_dirs_separate_xdg_data_and_cache_and_ignore_empty_env() {
+        let unix_home = |k: &str| match k {
+            "XDG_DATA_HOME" | "XDG_CACHE_HOME" => Some(OsString::new()),
+            "HOME" => Some(OsString::from("/home/tester")),
+            _ => None,
+        };
+        assert_eq!(
+            default_dir_with("data", unix_home).unwrap(),
+            PathBuf::from("/home/tester/.local/share/victory/data")
+        );
+        assert_eq!(
+            default_dir_with("cache", unix_home).unwrap(),
+            PathBuf::from("/home/tester/.cache/victory/cache")
+        );
+
+        let unix_xdg = |k: &str| match k {
+            "XDG_DATA_HOME" => Some(OsString::from("/srv/data")),
+            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/cache")),
+            "HOME" => Some(OsString::from("/home/tester")),
+            _ => None,
+        };
+        assert_eq!(
+            default_dir_with("data", unix_xdg).unwrap(),
+            PathBuf::from("/srv/data/victory/data")
+        );
+        assert_eq!(
+            default_dir_with("cache", unix_xdg).unwrap(),
+            PathBuf::from("/tmp/cache/victory/cache")
+        );
+
+        let windows = |k: &str| match k {
+            "LOCALAPPDATA" => Some(OsString::from("C:\\Users\\t\\AppData\\Local")),
+            "HOME" => Some(OsString::from("/home/tester")),
+            _ => None,
+        };
+        assert_eq!(
+            default_dir_with("data", windows).unwrap(),
+            PathBuf::from("C:\\Users\\t\\AppData\\Local")
+                .join("victory")
+                .join("data")
+        );
+        assert_eq!(
+            default_dir_with("cache", windows).unwrap(),
+            PathBuf::from("C:\\Users\\t\\AppData\\Local")
+                .join("victory")
+                .join("cache")
+        );
     }
 }
