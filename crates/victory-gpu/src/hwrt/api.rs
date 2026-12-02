@@ -327,6 +327,16 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
 }
 
+/// Once-per-second idle sweep for DXR acceleration structures and cached IBs.
+pub(crate) fn let_go_idle() {
+    if !requested() {
+        return;
+    }
+    if let Some(mgr) = existing_manager() {
+        mgr.let_go_idle();
+    }
+}
+
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
 ///
@@ -337,20 +347,22 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
-    let Some(mgr) = manager() else { return };
+    let Some(mgr) = existing_manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
 
     let has_as = {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-        !map.is_empty() && map.keys().any(|&va| lo <= va && va < hi)
+        map.range(lo..hi).next().is_some()
     };
     if has_as {
-        let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
-        let before = map.len();
-        map.retain(|&va, _| !(lo <= va && va < hi));
-        let removed = before - map.len();
-        drop(map);
+        let removed_as: Vec<Arc<HostAs>> = {
+            let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<u64> = map.range(lo..hi).map(|(&va, _)| va).collect();
+            keys.into_iter().filter_map(|va| map.remove(&va)).collect()
+        };
+        let removed = removed_as.len();
+        drop(removed_as);
         if removed > 0 {
             mgr.as_map_version.fetch_add(1, Ordering::Release);
             STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
@@ -362,8 +374,16 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         !ibs.is_empty() && ibs.keys().any(|&(ib_va, ..)| lo <= ib_va && ib_va < hi)
     };
     if has_ib {
-        let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+        let removed_ibs: Vec<Arc<DecodedIb>> = {
+            let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<_> = ibs
+                .keys()
+                .copied()
+                .filter(|&(ib_va, ..)| lo <= ib_va && ib_va < hi)
+                .collect();
+            keys.into_iter().filter_map(|k| ibs.remove(&k)).collect()
+        };
+        drop(removed_ibs);
     }
 
     let has_vib = {

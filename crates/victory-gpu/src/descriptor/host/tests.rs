@@ -1181,11 +1181,13 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     }
 
     /// On a view heap capped at 1,000,000 (NVIDIA), `VICTORY_DYNAMIC_SLOTS`
-    /// sets the dynamic slots between 2^18 and half the heap.
+    /// sets the dynamic slots between 2^18 and half the heap, defaulting to
+    /// `3 << 17` (393,216) on 1M-view heaps.
     #[test]
     fn capped_heaps_take_the_dynamic_slots_asked_for_up_to_half() {
         let null = 999_999;
-        assert_eq!(capped_dynamic_slots(None, null), DYNAMIC);
+        assert_eq!(capped_dynamic_slots(None, null), 3 << 17);
+        assert_eq!(capped_dynamic_slots(None, 500_000), DYNAMIC);
         assert_eq!(capped_dynamic_slots(Some(524_288), null), 499_999);
         assert_eq!(capped_dynamic_slots(Some(400_000), null), 400_000);
         assert_eq!(capped_dynamic_slots(Some(1_000), null), DYNAMIC);

@@ -336,6 +336,37 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            {
+                let [dxgi_budget, dxgi_used, _, shared_used] = host().and_then(|h| h.video_memory()).unwrap_or([0; 4]);
+                let filled_mb = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20;
+                let targets_mb = crate::resource::HOST_TEXTURES[1]
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(crate::resource::KINDS[1].load(Ordering::Relaxed))
+                    >> 20;
+                let (pool_held, pool_free, total_blk, empty_blk, resting) =
+                    crate::pool::texture_pool_detail().unwrap_or((0, 0, 0, 0, 0));
+                let bvh_mb = crate::hwrt::vram_bytes() >> 20;
+                let decoded_ib_mb = crate::hwrt::decoded_ib_bytes() >> 20;
+                tracing::info!(
+                    "vram breakdown: dxgi {}/{} MB (shared {} MB), targets {} MB, tex_filled {} MB, \
+                     tex_pool {}/{} MB ({} MB free, {}/{} empty blocks, {} resting), \
+                     card_shadows {} MB, hwrt_bvh {} MB ({} MB upload IBs)",
+                    dxgi_used >> 20,
+                    dxgi_budget >> 20,
+                    shared_used >> 20,
+                    targets_mb,
+                    filled_mb,
+                    pool_held >> 20,
+                    (pool_held + pool_free) >> 20,
+                    pool_free >> 20,
+                    empty_blk,
+                    total_blk,
+                    resting,
+                    card[8] >> 20,
+                    bvh_mb,
+                    decoded_ib_mb,
+                );
+            }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \

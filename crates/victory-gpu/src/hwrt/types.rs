@@ -551,19 +551,22 @@ void remap(uint3 tid : SV_DispatchThreadID) {
         uint c_hi = d3.w;
         uint h_lo = 0;
         uint h_hi = 0;
+        uint hit_slot = 0;
 
         if ((c_lo | c_hi) != 0) {
             uint slot = hash_u64(c_lo, c_hi) & table_mask;
             // Probe up to 64 slots (table load factor <= 0.5).
             [loop]
             for (uint step = 0; step < 64; ++step) {
-                uint4 entry = g_table.Load4(((slot + step) & table_mask) * 16);
+                uint probe = (slot + step) & table_mask;
+                uint4 entry = g_table.Load4(probe * 16);
                 if ((entry.x | entry.y) == 0) {
                     break;
                 }
                 if (entry.x == c_lo && entry.y == c_hi) {
                     h_lo = entry.z;
                     h_hi = entry.w;
+                    hit_slot = probe;
                     found = true;
                     break;
                 }
@@ -573,12 +576,23 @@ void remap(uint3 tid : SV_DispatchThreadID) {
         if (found) {
             d3.z = h_lo;
             d3.w = h_hi;
+            // Bit 1 of `record_stats`: stamp `hit_slot` into the 16 KiB BLAS
+            // liveness bitset at `g_stats[16..16400)` (up to 131,072 slots).
+            // Pre-checking the bit avoids atomic contention on shared BLASes.
+            if ((record_stats & 2u) != 0u && hit_slot < 131072u) {
+                uint word_off = 16u + (hit_slot >> 5) * 4u;
+                uint bit = 1u << (hit_slot & 31u);
+                if ((g_stats.Load(word_off) & bit) == 0u) {
+                    uint dummy;
+                    g_stats.InterlockedOr(word_off, bit, dummy);
+                }
+            }
         } else {
             // Mask off InstanceMask (high 8 bits of dword 12 = d3.x) and clear VA.
             d3.x &= 0x00FFFFFFu;
             d3.z = 0;
             d3.w = 0;
-            if (record_stats != 0u && (c_lo | c_hi) != 0) {
+            if ((record_stats & 1u) != 0u && (c_lo | c_hi) != 0) {
                 uint prev;
                 g_stats.InterlockedAdd(4, 1, prev);
                 if (prev == 0) {
@@ -593,7 +607,7 @@ void remap(uint3 tid : SV_DispatchThreadID) {
         g_dst.Store4(dst_off + 48, d3);
     }
 
-    if (record_stats != 0u) {
+    if ((record_stats & 1u) != 0u) {
         uint wave_matched = WaveActiveCountBits(found);
         if (WaveIsFirstLane() && wave_matched != 0u) {
             uint dummy;

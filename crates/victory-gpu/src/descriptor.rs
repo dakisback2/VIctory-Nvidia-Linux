@@ -1803,15 +1803,16 @@ mod tests {
         assert_eq!(outside, b + 256);
         host_heap.release(outside, 1);
         // Trimming returns the unused tail (256 - 20 = 236 slots) immediately,
-        // leaving `DYNAMIC - 24` contiguous free slots past `c + 12`.
+        // leaving `total - 24` contiguous free slots past `c + 12`.
+        let total = host_heap.dynamic_usage().1;
         state.trim_dynamic_slab();
-        let all_rest = host_heap.dynamic(host::DYNAMIC - 24).expect("reclaimed slab tail");
+        let all_rest = host_heap.dynamic(total - 24).expect("reclaimed slab tail");
         assert_eq!(all_rest, c + 12);
-        host_heap.release(all_rest, host::DYNAMIC - 24);
+        host_heap.release(all_rest, total - 24);
         // Final release frees the remaining 24 used slots cleanly.
         state.tables_done();
-        let whole = host_heap.dynamic(host::DYNAMIC).expect("all dynamic slots reclaimed");
-        host_heap.release(whole, host::DYNAMIC);
+        let whole = host_heap.dynamic(total).expect("all dynamic slots reclaimed");
+        host_heap.release(whole, total);
         drop(state);
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
     }

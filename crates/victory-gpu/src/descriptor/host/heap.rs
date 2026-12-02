@@ -331,10 +331,14 @@ pub(super) fn dynamic_slots(count: u32, null: u32) -> u32 {
 }
 
 /// [`dynamic_slots`] on a capped view heap ending at `null`, for a value
-/// of `VICTORY_DYNAMIC_SLOTS`: [`DYNAMIC`] unless asked for more, and at
-/// most half the heap.
+/// of `VICTORY_DYNAMIC_SLOTS`: `393,216` (`3 << 17`) on 1M-view heaps unless
+/// explicitly overridden (leaving `~606k` title in-place slots while giving
+/// +50% dynamic headroom for world-entry frames under `VICTORY_THIN=1`), and
+/// clamped to `[DYNAMIC, max(null / 2, DYNAMIC)]`.
 pub(super) fn capped_dynamic_slots(asked: Option<u32>, null: u32) -> u32 {
-    asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, (null / 2).max(DYNAMIC))
+    const CAPPED_DEFAULT: u32 = 3 << 17;
+    let default = if null >= 900_000 { CAPPED_DEFAULT } else { DYNAMIC };
+    asked.unwrap_or(default).clamp(DYNAMIC, (null / 2).max(DYNAMIC))
 }
 
 impl HostHeap {
@@ -629,6 +633,14 @@ impl HostHeap {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
+        // Reclaim any already-completed flights or ready held queues before
+        // consulting the fast-fail gate or stalling.
+        crate::queue::release_held(false);
+        if crate::host::drain_landed() > 0
+            && let Some(first) = self.try_dynamic(n)
+        {
+            return Some(first);
+        }
         let mut epoch = self.wait_gate.epoch();
         if self.wait_gate.should_fast_fail(epoch, crate::host::flying()) {
             self.note_dynamic_refused(n, 0, true);
@@ -667,6 +679,12 @@ impl HostHeap {
                 break;
             }
             let flying = crate::host::flying();
+            if !flying {
+                crate::queue::release_held(false);
+                if crate::host::drain_landed() > 0 {
+                    continue;
+                }
+            }
             let line_active = crate::queue::line_active();
             if !flying && !line_active {
                 let since = *idle_since.get_or_insert_with(std::time::Instant::now);

@@ -48,8 +48,8 @@ pub(crate) use present::{legal_for, legal_state, transition};
 #[cfg(feature = "diagnostics")]
 pub(crate) use relay::wide_write;
 pub(crate) use relay::{
-    flying, joinable, joins, late, late_free_present, late_met, late_met_known, late_signal,
-    relay, settle_for_fence, settle_for_present, settle_now, will_meet,
+    drain_landed, flying, joinable, joins, late, late_free_present, late_met, late_met_known,
+    late_signal, relay, settle_for_fence, settle_for_present, settle_now, will_meet,
 };
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -190,8 +190,8 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
 /// of the card (`used`: actual D3D12 local usage plus what is kept free for
-/// buffers and targets) is under 86 % of its budget, else enough to come
-/// down to 82 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
+/// buffers and targets) is under 80 % of its budget, else enough to come
+/// down to 76 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
 /// all that are idle; `=1`: that rule with its two longer times.
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
@@ -201,12 +201,12 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(86) {
+    if used < share(80) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(94) {
-        (IDLE_MS, used - share(82))
+    } else if used < share(88) {
+        (IDLE_MS, used - share(76))
     } else {
-        (SHORT_MS, used - share(82))
+        (SHORT_MS, used - share(76))
     }
 }
 
@@ -445,9 +445,9 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    // 60 s keeps recently-freed windows/staging safe from transient GPU reads
-    // without accumulating 15–20 GiB of stale streaming windows in RSS.
-    const KEPT_MS: u64 = 60_000;
+    // 20 s keeps recently-freed windows/staging safe from transient GPU reads
+    // (10x longer than flight time) without accumulating multi-GiB stale RSS.
+    const KEPT_MS: u64 = 20_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
@@ -548,6 +548,7 @@ fn sweep_once() {
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
+    crate::hwrt::let_go_idle();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();

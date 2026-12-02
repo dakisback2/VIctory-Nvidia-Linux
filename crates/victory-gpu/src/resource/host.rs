@@ -714,7 +714,7 @@ pub(crate) fn pool_reuse_room(_memory: Option<[u64; 4]>) -> bool {
 
 /// Like [`room`], for a one-shot decoration/ped texture bake whose inputs
 /// cannot be retried later: allows creating required host textures up to an
-/// emergency VRAM ceiling (`95%` of budget, ignoring speculative reserves)
+/// emergency VRAM ceiling (`88%` of budget, ignoring speculative reserves)
 /// so a bake never permanently bakes a stale or missing skin texture when
 /// normal prefetching has paused at [`room_percent`].
 #[cfg(windows)]
@@ -723,7 +723,7 @@ pub(crate) fn room_for_bake(memory: Option<[u64; 4]>) -> bool {
         return true;
     }
     match memory {
-        Some([budget, used, ..]) if budget > 0 => used < budget / 100 * room_percent().max(95),
+        Some([budget, used, ..]) if budget > 0 => used < budget / 100 * room_percent().max(88),
         _ => true,
     }
 }
@@ -761,10 +761,11 @@ pub(crate) fn targets_room_kept() -> u64 {
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 84 unless
+/// textures picked by index are made ([`room`]): 78 unless
 /// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). Staying below
-/// [`crate::host::vram_keep`]'s 86% eviction trigger keeps a hysteresis band
-/// so uploads pause before eviction starts thrashing live textures.
+/// [`crate::host::vram_keep`]'s 80% eviction trigger keeps a hysteresis band
+/// so uploads pause before eviction starts thrashing live textures and leaves
+/// physical VRAM headroom for driver overhead, pipelines, and HWRT BVHs.
 #[cfg(windows)]
 pub(super) fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -772,7 +773,7 @@ pub(super) fn room_percent() -> u64 {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(84, |percent| percent.clamp(50, 97))
+            .map_or(78, |percent| percent.clamp(50, 97))
     })
 }
 
@@ -1045,7 +1046,7 @@ pub(crate) fn let_go_idle() {
     // Phase 1: scan ONLY `HOSTED_FILLED` (live filled HostTextures, ~4k-12k)
     // instead of the 150k+ `TEXTURES` set, and never hold any global lock
     // across `VirtualQuery` or `HostHeap` calls.
-    const UNMAPPED_CHECK_LIMIT: usize = 512;
+    const UNMAPPED_CHECK_LIMIT: usize = 2048;
     const UNMAPPED_IDLE_MS: u64 = 3_000;
     static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut unmapped_candidates: Vec<(usize, u64, usize)> = Vec::new();
@@ -1172,6 +1173,11 @@ pub(crate) fn let_go_idle() {
     let mut evicted_unmapped: Vec<usize> = Vec::new();
     for (at, addr, len) in unmapped_candidates {
         if alias_of(at as This).is_some() {
+            continue;
+        }
+        // Fast path: check our in-memory physical-view map before issuing a
+        // Win32/Wine `VirtualQuery` syscall (`mapped_bytes`).
+        if crate::views::shown_bytes(addr as usize, len).is_some_and(|b| b > 0) {
             continue;
         }
         if crate::texture::mapped_bytes(addr as *const u8, len) > 0 {

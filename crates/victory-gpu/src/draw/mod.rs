@@ -532,6 +532,9 @@ impl State {
                 return Some(base);
             }
         }
+        // Return any unused tail of a prior slab before waiting or allocating
+        // a large table (`n >= SLAB`) so fragmented tail slots are immediately reusable.
+        self.trim_dynamic_slab();
         let first = host.dynamic_or_wait(n)?;
         if let Some(last) = self.dynamic.last_mut()
             && last.0 == heap_key

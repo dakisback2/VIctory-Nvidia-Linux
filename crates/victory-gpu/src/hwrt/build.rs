@@ -15,9 +15,11 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Option<(u64, u32)> {
         let key = (ib_va & !3, icount, vertex_count, flip_winding);
+        let now_ms = crate::host::coarse_ms();
         {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get(&key) {
+                entry.last_used_ms.store(now_ms, Ordering::Relaxed);
                 list.keep(&entry.buffer);
                 return Some((entry.gpu_va, entry.icount));
             }
@@ -57,16 +59,22 @@ impl HwRtManager {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
             buffer.Unmap(0, None);
             let gpu_va = buffer.GetGPUVirtualAddress();
+            DECODED_IB_BYTES.fetch_add(width, Ordering::Relaxed);
             Arc::new(DecodedIb {
                 buffer,
                 gpu_va,
                 icount: decoded_icount,
+                bytes: width,
+                last_used_ms: AtomicU64::new(now_ms),
             })
         };
         list.keep(&entry.buffer);
         let ret = (entry.gpu_va, entry.icount);
-        let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert(key, entry);
+        let replaced = {
+            let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, entry)
+        };
+        drop(replaced);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Some(ret)
     }
@@ -314,12 +322,19 @@ impl HwRtManager {
                     }
                 };
                 match plan {
-                    RefitPlan::Ready(src_as, dest_as, uf, us) => Some((src_as, dest_as, uf, us)),
-                    RefitPlan::AllocDest(src_as) => self
-                        .alloc_or_reuse_as(
+                    RefitPlan::Ready(src_as, dest_as, uf, us) => {
+                        let now_ms = crate::host::coarse_ms();
+                        src_as.last_used_ms.store(now_ms, Ordering::Relaxed);
+                        dest_as.last_used_ms.store(now_ms, Ordering::Relaxed);
+                        Some((src_as, dest_as, uf, us))
+                    }
+                    RefitPlan::AllocDest(src_as) => {
+                        src_as.last_used_ms.store(crate::host::coarse_ms(), Ordering::Relaxed);
+                        self.alloc_or_reuse_as(
                             pb.dest_va,
                             AsKind::Blas,
                             src_as.size,
+                            src_as.console_size,
                             src_as.allow_update,
                             src_as.base_flags,
                             src_as.update_scratch,
@@ -331,7 +346,8 @@ impl HwRtManager {
                             let uf = src_as.base_flags | PERFORM_UPDATE;
                             let us = src_as.update_scratch;
                             (src_as, dest_as, uf, us)
-                        }),
+                        })
+                    }
                     RefitPlan::None => None,
                 }
             } else {
@@ -374,10 +390,16 @@ impl HwRtManager {
                     } else {
                         0
                     };
+                    let console_size = if pb.exact_console_size {
+                        info.ResultDataMaxSizeInBytes
+                    } else {
+                        256
+                    };
                     let Some(dest_as) = self.alloc_or_reuse_as(
                         pb.dest_va,
                         AsKind::Blas,
                         info.ResultDataMaxSizeInBytes,
+                        console_size,
                         allow_update,
                         cur_base_flags,
                         update_scratch,
@@ -446,6 +468,15 @@ impl HwRtManager {
             let was_update_req = (flags.0 as u32
                 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32)
                 != 0;
+            let dynamic_blas = !b.is_rehydrate
+                && ((flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0) != 0
+                    || was_update_req);
+            let exact_console_size = !b.is_rehydrate
+                && !was_update_req
+                && (!want_compaction
+                    || (b.flags
+                        & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32)
+                        != 0);
             // Clear PERFORM_UPDATE during geometry preparation; `flush_blas_batch`
             // re-enables it only when DXR 1.1 flag/topology parity is verified.
             flags.0 &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
@@ -557,9 +588,10 @@ impl HwRtManager {
                                 if index_buffer == 0 || index_count < 3 {
                                     continue;
                                 }
-                                if !b.is_rehydrate {
-                                    // Dynamic/skinned BLASes rebuild every frame with the same
-                                    // immutable meshlet IB: cache the decoded buffer once.
+                                if dynamic_blas {
+                                    // Dynamic/skinned (`ALLOW_UPDATE`) BLASes rebuild/refit every
+                                    // frame with the same immutable meshlet IB: cache the decoded
+                                    // buffer once (static one-shot BLASes pack into `stage` below).
                                     let Some((ib_gpu, decoded_icount)) = self.cached_meshlet_ib(
                                         list,
                                         index_buffer,
@@ -679,7 +711,7 @@ impl HwRtManager {
                                             .max()
                                             .unwrap_or(0)
                                         };
-                                        if !b.is_rehydrate {
+                                        if dynamic_blas {
                                             self.validated_ibs
                                                 .write()
                                                 .unwrap_or_else(|e| e.into_inner())
@@ -827,6 +859,7 @@ impl HwRtManager {
                     #[cfg(feature = "diagnostics")]
                     is_rehydrate: b.is_rehydrate,
                     was_update_req,
+                    exact_console_size,
                     flags,
                     geoms: host_geoms,
                     patches,
@@ -896,32 +929,71 @@ impl HwRtManager {
                 let Some(dst_inst_buf) = self.ensure_instances(list, ibytes) else {
                     return;
                 };
+                let next_tlas = STATS[2].load(Ordering::Relaxed) + 1;
+                if next_tlas.is_multiple_of(30) {
+                    self.harvest_used_sample();
+                }
+                let record_counts = next_tlas <= 5 || next_tlas.is_multiple_of(600);
                 // Snapshot-at-submit hash table of all currently live BLAS mappings!
                 // Rebuilt in cached CPU RAM only when `as_map_version` changes and
                 // sequentially copied into the upload chunk (zero WC memory reads).
                 let approx_blas = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
+
+                let (stats_buf, sample_plan) = {
+                    let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    list.keep(&pool.stats);
+                    let want_sample = next_tlas >= 30
+                        && next_tlas.is_multiple_of(30)
+                        && pool.pending_sample.is_none();
+                    let plan = if want_sample
+                        && let (Some((rb, _)), Some(zero)) = (&pool.stats_rb, &pool.zero_buf)
+                    {
+                        let rb = rb.clone();
+                        let zero = zero.clone();
+                        list.keep(&rb);
+                        list.keep(&zero);
+                        let words = (cap as usize).min((USED_BITSET_BYTES as usize) * 8).div_ceil(32);
+                        let bitset_bytes = (words as u64 * 4).min(USED_BITSET_BYTES);
+                        let ready_at_sub = Arc::new(AtomicU64::new(0));
+                        let vas = Arc::new(Mutex::new(Vec::new()));
+                        pool.pending_sample = Some(UsedSample {
+                            ready_at_sub: ready_at_sub.clone(),
+                            vas: vas.clone(),
+                            words,
+                            recorded_at_ms: crate::host::coarse_ms(),
+                        });
+                        Some((rb, zero, bitset_bytes, ready_at_sub, vas))
+                    } else {
+                        None
+                    };
+                    (pool.stats.clone(), plan)
+                };
+                let sample_used = sample_plan.is_some();
+                let (sample_ready, sample_vas) = match &sample_plan {
+                    Some((_, _, _, r, v)) => (Some(r.clone()), Some(v.clone())),
+                    None => (None, None),
+                };
                 let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
-                    mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
+                    mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2], sample_vas.as_deref());
+                    if let Some(ref ready) = sample_ready {
+                        ready.store(crate::host::submissions().0.saturating_add(2), Ordering::Release);
+                    }
                     STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                 }) else {
+                    if sample_used {
+                        self.pool.lock().unwrap_or_else(|e| e.into_inner()).pending_sample = None;
+                    }
                     return;
                 };
                 list.keep(&table_buf);
 
-                let stats_buf = {
-                    let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                    list.keep(&pool.stats);
-                    pool.stats.clone()
-                };
-
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
-                // Only record `g_stats` atomics on periodic log frames (1 of 600).
-                let next_tlas = STATS[2].load(Ordering::Relaxed) + 1;
-                let record_stats = u32::from(next_tlas <= 5 || next_tlas.is_multiple_of(600));
+                // Bit 0: `g_stats[0..16)` counts (1 of 600); bit 1: `g_stats[16..)` BLAS liveness bitset (1 of 30).
+                let record_stats = u32::from(record_counts) | (u32::from(sample_used) << 1);
                 let params: [u32; 4] = [n, cap - 1, src_bias, record_stats];
                 let inst_to_read = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -942,6 +1014,39 @@ impl HwRtManager {
                 list.gpu_breadcrumb("hwrt_remap", "remap", [n, cap, src_bias]);
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
+                    if let Some((_, ref zero_buf, bitset_bytes, _, _)) = sample_plan {
+                        let stats_to_dest = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(
+                                    D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(&stats_buf),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+                                    },
+                                ),
+                            },
+                        };
+                        let stats_to_uav = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(
+                                    D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(&stats_buf),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    },
+                                ),
+                            },
+                        };
+                        list4.ResourceBarrier(&[stats_to_dest]);
+                        list4.CopyBufferRegion(&stats_buf, USED_BITSET_OFFSET, zero_buf, 0, bitset_bytes);
+                        list4.ResourceBarrier(&[stats_to_uav]);
+                    }
                     if list.is_uav_dirty() {
                         list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                         list.note_uav_clean();
@@ -954,7 +1059,41 @@ impl HwRtManager {
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
                     list4.Dispatch(n.div_ceil(64), 1, 1);
-                    list4.ResourceBarrier(&[inst_to_read]);
+                    if let Some((ref rb, _, bitset_bytes, _, _)) = sample_plan {
+                        let stats_to_src = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(
+                                    D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(&stats_buf),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    },
+                                ),
+                            },
+                        };
+                        let stats_to_uav = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(
+                                    D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::transmute_copy(&stats_buf),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    },
+                                ),
+                            },
+                        };
+                        list4.ResourceBarrier(&[inst_to_read, stats_to_src]);
+                        list4.CopyBufferRegion(rb, USED_BITSET_OFFSET, &stats_buf, USED_BITSET_OFFSET, bitset_bytes);
+                        list4.ResourceBarrier(&[stats_to_uav]);
+                    } else {
+                        list4.ResourceBarrier(&[inst_to_read]);
+                    }
                     host_inst_va = dst_inst_buf.GetGPUVirtualAddress();
                 }
                 state.clobber_compute();
@@ -980,6 +1119,7 @@ impl HwRtManager {
                 b.dest_va,
                 AsKind::Tlas,
                 info.ResultDataMaxSizeInBytes,
+                256,
                 allow_update,
                 flags.0,
                 0,
@@ -1089,6 +1229,8 @@ impl HwRtManager {
                     }
                 };
                 let live = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
+                let decoded_ibs = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).len();
+                let active_blas = self.pool.lock().unwrap_or_else(|e| e.into_inner()).active_blas_last;
                 tracing::info!(
                     tlas_builds = tlas_n,
                     blas_builds = STATS[0].load(Ordering::Relaxed),
@@ -1100,10 +1242,17 @@ impl HwRtManager {
                     rehydrates = STATS[3].load(Ordering::Relaxed),
                     copies = STATS[4].load(Ordering::Relaxed),
                     evictions = STATS[5].load(Ordering::Relaxed),
+                    ev_ov = EVICT_KINDS[0].load(Ordering::Relaxed),
+                    ev_unmap = EVICT_KINDS[1].load(Ordering::Relaxed),
+                    ev_idle = EVICT_KINDS[2].load(Ordering::Relaxed),
                     tlas_hits = STATS[6].load(Ordering::Relaxed),
                     tlas_misses = STATS[7].load(Ordering::Relaxed),
                     q24_vbs = STATS[8].load(Ordering::Relaxed),
                     meshlet_ibs = STATS[9].load(Ordering::Relaxed),
+                    decoded_ibs,
+                    decoded_ib_mb = DECODED_IB_BYTES.load(Ordering::Relaxed) >> 20,
+                    bvh_mb = BVH_BYTES.load(Ordering::Relaxed) >> 20,
+                    active_blas,
                     remap_matched,
                     remap_missed,
                     first_missed_blas = format_args!("{first_missed_blas:#x}"),
@@ -1231,17 +1380,22 @@ impl HwRtManager {
             return;
         }
         let mut is_blas = false;
-        {
+        let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
+                existing.last_used_ms.store(crate::host::coarse_ms(), Ordering::Relaxed);
                 is_blas = existing.kind == AsKind::Blas;
                 // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
                 // so a future build/update at `src` allocates a fresh buffer without
                 // mutating `dest`!
-                map.insert(dest, existing);
+                let old = map.insert(dest, existing);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
+                old
+            } else {
+                None
             }
-        }
+        };
+        drop(replaced);
         if is_blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
         }

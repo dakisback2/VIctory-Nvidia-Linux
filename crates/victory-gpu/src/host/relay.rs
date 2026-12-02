@@ -973,6 +973,21 @@ pub(super) fn land() {
     }
 }
 
+/// Immediately recycles all already-completed flights held in `line.landed`
+/// (bypassing `landed_lag`) to reclaim scratch chunks and list resources under
+/// dynamic-descriptor or memory pressure.
+pub(crate) fn drain_landed() -> usize {
+    let landed = {
+        let mut line = line();
+        std::mem::take(&mut line.landed)
+    };
+    let n = landed.len();
+    for (lists, order) in landed {
+        crate::list::recycle(lists, &order);
+    }
+    n
+}
+
 pub(super) static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The thread that settles the flights once the card has run them all

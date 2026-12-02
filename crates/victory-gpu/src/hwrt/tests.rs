@@ -594,3 +594,139 @@ g_out.Store4(0, uint4(q.CommittedStatus(), asuint(q.CommittedRayT()), q.Committe
     assert_eq!(hit2[2], 0xBBB, "refitted tri B must now be closest hit");
     let _ = (&verts_a, &verts_b, &insts);
 }
+
+#[test]
+fn hwrt_overlap_eviction_and_static_vs_dynamic_meshlet_ib_cache() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !supported(&host.device) {
+        return;
+    }
+    let mgr = manager().expect("HwRtManager init");
+
+    // Build a valid minimal Rockstar meshlet IB (1 meshlet, 1 triangle -> 3 u16 indices).
+    // Header: w0 = num_meshlets(1), w1 = num_packed_tris(1), w2 = 0
+    // Meshlet[0] (16 bytes): m0=0, m1=0 (base_vi=0), m2=0, m3=0
+    // PackedTri[0] (4 bytes): i0=0 | (i1=1 << 7) | (i2=2 << 14) | (meshlet_id=0 << 21)
+    // VertexIndices: [0u16, 1u16, 2u16]
+    let mut mib = vec![0u8; 12 + 16 + 4 + 8];
+    mib[0..4].copy_from_slice(&1u32.to_le_bytes());
+    mib[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let packed_tri: u32 = (1 << 7) | (2 << 14);
+    mib[28..32].copy_from_slice(&packed_tri.to_le_bytes());
+    mib[32..34].copy_from_slice(&0u16.to_le_bytes());
+    mib[34..36].copy_from_slice(&1u16.to_le_bytes());
+    mib[36..38].copy_from_slice(&2u16.to_le_bytes());
+    let verts: Box<[f32; 9]> = Box::new([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+
+    let make_geom = || OwnedGeometry::Triangles {
+        flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32,
+        transform3x4: 0,
+        index_format: ROCKSTAR_MESHLET_IFMT,
+        vertex_format: DXGI_FORMAT_R32G32B32_FLOAT.0 as u32,
+        index_count: 3,
+        vertex_count: 3,
+        index_buffer: mib.as_ptr() as u64,
+        vertex_buffer: verts.as_ptr() as u64,
+        vertex_stride: 12,
+    };
+
+    let ib_cache_before = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).len();
+    let list = host.new_list().expect("new_list");
+    // 1. Static (!ALLOW_UPDATE) non-rehydrate meshlet BLAS must NOT cache into `decoded_ibs`.
+    let base_va = 0x5100_0000u64;
+    let inner_va = base_va + 256;
+    mgr.execute_blas_batch(
+        &list,
+        &[
+            OwnedBuild {
+                dest_va: inner_va,
+                source_va: 0,
+                is_tlas: false,
+                is_rehydrate: false,
+                flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+                num_descs: 1,
+                instance_descs_va: 0,
+                geometries: vec![make_geom()],
+                postbuild: Vec::new(),
+            },
+        ],
+    );
+    assert_eq!(
+        mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).len(),
+        ib_cache_before,
+        "static (!ALLOW_UPDATE) meshlet BLAS must pack into batch stage, not leak decoded_ibs"
+    );
+    assert!(mgr.as_map.read().unwrap_or_else(|e| e.into_inner()).contains_key(&inner_va));
+
+    // 2. Fresh non-rehydrate BLAS at `base_va` whose `console_size` spans `inner_va`
+    //    must safely evict the superseded `inner_va` entry.
+    mgr.execute_blas_batch(
+        &list,
+        &[
+            OwnedBuild {
+                dest_va: base_va,
+                source_va: 0,
+                is_tlas: false,
+                is_rehydrate: false,
+                flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32,
+                num_descs: 1,
+                instance_descs_va: 0,
+                geometries: vec![make_geom()],
+                postbuild: Vec::new(),
+            },
+        ],
+    );
+    {
+        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        let base_entry = map.get(&base_va).expect("base BLAS inserted");
+        if base_entry.console_size > 256 {
+            assert!(
+                !map.contains_key(&inner_va),
+                "superseded BLAS inside [base_va, base_va + console_size) must be evicted"
+            );
+        }
+    }
+
+    // 3. Dynamic (ALLOW_UPDATE) meshlet BLAS DOES cache into `decoded_ibs` and
+    //    is swept by `let_go_idle()` once idle past 30 s.
+    let dyn_va = 0x5200_0000u64;
+    mgr.execute_blas_batch(
+        &list,
+        &[OwnedBuild {
+            dest_va: dyn_va,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags: (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0
+                | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0)
+                as u32,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries: vec![make_geom()],
+            postbuild: Vec::new(),
+        }],
+    );
+    assert_eq!(
+        mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).len(),
+        ib_cache_before + 1,
+        "dynamic (ALLOW_UPDATE) meshlet BLAS should cache its decoded IB"
+    );
+    let ib_key = (mib.as_ptr() as u64 & !3, 3u32, 3u32, false);
+    if let Some(entry) = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).get(&ib_key) {
+        entry.last_used_ms.store(0, Ordering::Relaxed);
+    }
+    // Age > 30s relative to `coarse_ms()` only works if process uptime >= 30s;
+    // when fresh (< 30s), verify `title_memory_freed` cleans up cleanly too.
+    unsafe { list.list.Close().expect("Close") };
+    host.execute(&[&list]);
+    mgr.let_go_idle();
+    title_memory_freed(mib.as_ptr() as usize, mib.len());
+    title_memory_freed(base_va as usize, 0x0200_0000);
+    assert!(
+        !mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).contains_key(&ib_key),
+        "decoded_ibs entry must be reclaimed on free"
+    );
+    let _ = (&mib, &verts);
+}
