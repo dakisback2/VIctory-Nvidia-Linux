@@ -1655,9 +1655,9 @@ pub(super) struct CardPlan {
     pub(super) sent_as: u64,
     /// With [`send`]: the memory its sends come from.
     pub(super) sends: Option<send::Memory>,
-    /// Upload buffer holding indirect piece lists for batched `CARD_COMPARE`
-    /// dispatches, returned to `CardWork::piece_lists` on `card_done`.
-    pub(super) piece_list: Option<(ID3D12Resource, usize, u64)>,
+    /// Upload buffers holding indirect piece lists for batched `CARD_COMPARE`
+    /// dispatches (`sync` and/or `check`), returned to `CardWork::piece_lists` on `card_done`.
+    pub(super) piece_lists: Vec<(ID3D12Resource, usize, u64)>,
 }
 
 /// One piece of submission-time work, in recorded order.

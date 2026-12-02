@@ -849,21 +849,37 @@ pub(super) fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> 
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
 /// 12 MB this way and finds 80,000 runs.
 pub(super) fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    word_runs_into(at, title, held, &mut out);
+    out
+}
+
+/// Reusable-buffer variant of [`word_runs`]: appends `(offset, len)` runs into
+/// `out` after clearing it, avoiding per-page heap allocations in hot loops.
+pub(super) fn word_runs_into(at: usize, title: &[u8], held: &[u8], out: &mut Vec<(usize, usize)>) {
+    out.clear();
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_avx2(title, held) };
+        unsafe { word_runs_avx2_into(title, held, out) };
+        return;
     }
-    dword_runs(at, title, held, 0)
+    for (from, n) in changed_runs(held, title) {
+        let lo = ((at + from) & !3).max(at) - at;
+        let hi = ((at + from + n + 3) & !3).min(at + title.len()) - at;
+        match out.last_mut() {
+            Some((a, len)) if lo <= *a + *len => *len = (*len).max(hi - *a),
+            _ => out.push((lo, hi - lo)),
+        }
+    }
 }
 
 /// # Safety
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+pub(super) unsafe fn word_runs_avx2_into(title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
@@ -899,7 +915,6 @@ pub(super) unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, us
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -1040,16 +1055,29 @@ pub(super) fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize)
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 pub(super) fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
-            None => false,
-            Some(0) => true,
-            Some(&at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+    stale_pages_taken_in(base, copied, a, e, written).into_iter().map(|(p, _)| p).collect()
+}
+
+/// Linear two-pointer variant of [`stale_pages_in`] returning `(page, taken)`
+/// pairs in ascending page order (`taken == 0` means the copy never took it).
+pub(super) fn stale_pages_taken_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<(usize, u64)> {
+    let first = (a / PAGE).max(base);
+    let last = e.div_ceil(PAGE).min(base + copied.len());
+    if first >= last {
+        return Vec::new();
+    }
+    let mut wi = written.partition_point(|&(p, _)| p < first);
+    let mut out = Vec::new();
+    for page in first..last {
+        let taken = copied[page - base];
+        while wi < written.len() && written[wi].0 < page {
+            wi += 1;
+        }
+        if taken == 0 || (wi < written.len() && written[wi].0 == page && written[wi].1 > taken) {
+            out.push((page, taken));
+        }
+    }
+    out
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages

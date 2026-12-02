@@ -548,6 +548,46 @@ impl Batch {
         self.last_ahead = (0, 0, 0);
         self.textures.retain(|_, &mut (at, to)| !hits(at, to));
     }
+}
+
+/// Pre-collected `refresh_front` refresh spans and candidate texture stagings
+/// gathered during the submission's `pre_ask_ranges` pass so `refresh_front`
+/// avoids re-locking and re-scanning all lists when `card_steps` did not alter
+/// `Step::Refresh` / `Step::GpuWrite` ordering.
+pub(super) struct PreFront {
+    pub(super) spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    pub(super) textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+}
+
+impl Batch {
+    /// Runs [`Self::refresh_front`] using spans/textures already collected in
+    /// the submission's single pre-scan pass, folding in `own.list()`'s
+    /// refreshes when present.
+    pub(super) fn refresh_front_precollected(&mut self, pre: PreFront, own: Option<&card_steps::Taken>) {
+        let mut spans = pre.spans;
+        if let Some(own) = own {
+            for step in &own.list().deferred().copies {
+                if let Step::Refresh(shadow, at, len) = step {
+                    let end = *at + *len;
+                    if let Some((_, from, to)) = spans.iter_mut().find(|(s, ..)| std::sync::Arc::ptr_eq(s, shadow)) {
+                        *from = (*from).min(*at);
+                        *to = (*to).max(end);
+                    } else {
+                        spans.push((shadow.clone(), *at, end));
+                    }
+                }
+            }
+        }
+        let mut due = Vec::new();
+        if wide_textures() {
+            for staging in pre.textures {
+                if self.texture_due_staging(&staging) {
+                    due.push(staging);
+                }
+            }
+        }
+        self.refresh_front_exec(spans, due);
+    }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
@@ -609,10 +649,18 @@ impl Batch {
                 }
             }
         }
-        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = entries
+        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = entries
             .into_iter()
             .filter_map(|(shadow, from, to, _)| (from < to).then_some((shadow, from, to)))
             .collect();
+        self.refresh_front_exec(spans, due);
+    }
+
+    fn refresh_front_exec(
+        &mut self,
+        mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) {
         self.front = true;
         self.ahead.reserve(spans.len());
         for (shadow, from, to) in &spans {
@@ -874,7 +922,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if wide_refresh() && self.refreshes.len() >= 2 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.

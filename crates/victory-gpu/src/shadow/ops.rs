@@ -639,13 +639,36 @@ impl Shadow {
                 note_stale(1);
                 return true;
             };
-            let stale: Vec<usize> = {
+            let stale: Vec<(usize, u64)> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                stale_pages_taken_in(base, &copied, a, e, &written)
             };
             if stale.is_empty() {
                 continue;
             }
+            // For write-watched copies, query 4 KiB dirty bitmasks once so
+            // unchanged sub-pages are skipped (guarded views report WHOLE).
+            let page_parts: Vec<u16> = if self.watched.load(Ordering::Relaxed) == 1 {
+                let known: Vec<(usize, u64)> = stale.iter().copied().filter(|&(_, t)| t != 0).collect();
+                if known.is_empty() {
+                    Vec::new()
+                } else {
+                    let got = crate::watch::parts_written(&known);
+                    let mut out = Vec::with_capacity(stale.len());
+                    let mut gi = 0usize;
+                    for &(_, t) in &stale {
+                        if t == 0 {
+                            out.push(u16::MAX);
+                        } else {
+                            out.push(got[gi]);
+                            gi += 1;
+                        }
+                    }
+                    out
+                }
+            } else {
+                Vec::new()
+            };
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -665,37 +688,75 @@ impl Shadow {
                 note_stale(3);
                 return true;
             }
-            // A page's part in the range, compared and put in: the runs it
-            // changed; none for a page that is not there (left as it is, and
-            // looked at again next time) or that had too many. Chunk into at
-            // most 8 buckets so we don't allocate a `Mutex` per page.
-            let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
+            // A page's part in the range, compared and put in: each worker
+            // writes shadow-relative coalesced runs straight into a flat sorted
+            // Vec (zero per-page Vec allocations and O(1) slice append to `card.dirty`).
+            let cap = (*runs_left).min(i64::MAX as usize) as i64;
+            let left = std::sync::atomic::AtomicI64::new(cap);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let use_wide = stale.len() > 2 && under_wide();
-            let parts = if use_wide { stale.len().min(8) } else { 1 };
-            let chunk_size = stale.len().div_ceil(parts);
-            type BucketDone = Vec<(usize, Vec<(usize, usize)>)>;
-            let buckets: Vec<Mutex<BucketDone>> = (0..parts).map(|_| Mutex::new(Vec::new())).collect();
+            let max_parts = if use_wide { stale.len().min(8) } else { 1 };
+            let chunk_size = stale.len().div_ceil(max_parts);
+            let parts = stale.len().div_ceil(chunk_size);
+            #[derive(Default)]
+            struct MergeBucket {
+                runs: Vec<(usize, usize)>,
+                taken: Vec<usize>,
+                pages: u64,
+                run_count: u64,
+                bytes: u64,
+            }
+            let buckets: Vec<Mutex<MergeBucket>> = (0..parts).map(|_| Mutex::new(MergeBucket::default())).collect();
+            let words_under = crate::host::words_under();
             let run_part = |part: usize| {
                 let first = part * chunk_size;
+                if first >= stale.len() {
+                    return;
+                }
                 let last = (first + chunk_size).min(stale.len());
-                let mut local: BucketDone = Vec::with_capacity(last.saturating_sub(first));
-                for i in first..last {
-                    let (lo, hi) = page_of(i);
+                let mut local = MergeBucket {
+                    runs: Vec::with_capacity((last - first) * 8),
+                    taken: Vec::with_capacity(last - first),
+                    pages: 0,
+                    run_count: 0,
+                    bytes: 0,
+                };
+                for (offset, &(page, _)) in stale[first..last].iter().enumerate() {
+                    let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                     if lo < hi && !over.load(Ordering::Relaxed) {
+                        let mask = page_parts.get(first + offset).copied().unwrap_or(u16::MAX);
                         // SAFETY: the reference holds the copy's bytes at the
                         // copy's offsets, and these are in a declared range; the
                         // locks held above keep out what else writes them, and
                         // no two pages are the same.
-                        match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) } {
-                            Ok(Some(runs)) => local.push((i, runs)),
-                            Ok(None) => {}
+                        match unsafe {
+                            self.merge_page_under_writes(
+                                lo,
+                                hi - lo,
+                                mask,
+                                held as *mut u8,
+                                &left,
+                                words_under,
+                                &mut local.runs,
+                                &mut local.run_count,
+                                &mut local.bytes,
+                            )
+                        } {
+                            Ok(true) => {
+                                local.pages += 1;
+                                // Taken, if the range holds all of the page that is in the
+                                // copy; else the rest of it is the refresh's, which notes
+                                // only whole pages, and the page is looked at again.
+                                if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
+                                    local.taken.push(page);
+                                }
+                            }
+                            Ok(false) => {}
                             Err(()) => over.store(true, Ordering::Relaxed),
                         }
                     }
                 }
-                if !local.is_empty() {
+                if local.pages > 0 || !local.runs.is_empty() || !local.taken.is_empty() {
                     *buckets[part].lock().unwrap_or_else(|e| e.into_inner()) = local;
                 }
             };
@@ -706,42 +767,42 @@ impl Shadow {
             } else {
                 run_part(0);
             }
-            *runs_left = left.into_inner().max(0) as usize;
-            let mut taken = Vec::new();
-            let (mut total_runs, mut total_bytes) = (0u64, 0u64);
-            let mut done_runs: Vec<(usize, Vec<(usize, usize)>)> = Vec::with_capacity(stale.len());
-            for bucket in buckets {
-                for (i, runs) in bucket.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                    if !runs.is_empty() {
-                        total_runs += runs.len() as u64;
-                        total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
-                        done_runs.push((lo - start, runs));
-                    }
-                    // Taken, if the range holds all of the page that is in the
-                    // copy; else the rest of it is the refresh's, which notes
-                    // only whole pages, and the page is looked at again.
-                    if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
-                        taken.push(stale[i]);
-                    }
-                }
+            let used = (cap - left.into_inner().max(0)) as usize;
+            *runs_left = runs_left.saturating_sub(used);
+            let done_buckets: Vec<MergeBucket> = buckets
+                .into_iter()
+                .map(|b| b.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            let (mut total_pages, mut total_runs, mut total_bytes) = (0u64, 0u64, 0u64);
+            for b in &done_buckets {
+                total_pages += b.pages;
+                total_runs += b.run_count;
+                total_bytes += b.bytes;
+            }
+            if total_pages > 0 {
+                MERGED[0].fetch_add(total_pages, Ordering::Relaxed);
             }
             if total_runs > 0 {
                 MERGED[1].fetch_add(total_runs, Ordering::Relaxed);
                 MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
-                self.card_changed_runs(
-                    done_runs
-                        .into_iter()
-                        .flat_map(|(base_off, runs)| runs.into_iter().map(move |(r, m)| (base_off + r, base_off + r + m))),
-                );
+                if self.card.is_some() {
+                    let slices: Vec<&[(usize, usize)]> = done_buckets
+                        .iter()
+                        .filter(|b| !b.runs.is_empty())
+                        .map(|b| b.runs.as_slice())
+                        .collect();
+                    self.card_changed_runs_slices(&slices);
+                }
             }
             drop(before);
             drop(merging);
-            {
+            if done_buckets.iter().any(|b| !b.taken.is_empty()) {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                for page in taken {
-                    if let Some(at) = copied.get_mut(page - base) {
-                        *at = now;
+                for b in &done_buckets {
+                    for &page in &b.taken {
+                        if let Some(at) = copied.get_mut(page - base) {
+                            *at = now;
+                        }
                     }
                 }
             }
@@ -754,56 +815,130 @@ impl Shadow {
     }
 
     /// Of [`Shadow::merge_under_writes`]: title memory `[lo, lo + n)`, in one
-    /// page, compared with the reference, which begins at `held`, and put in.
-    /// The runs that changed, none if it cannot be read, and an error if
-    /// there were more to copy one by one than `left`.
+    /// page (restricted to 4 KiB sub-pages set in `parts`), compared with the
+    /// reference starting at `held`, and put in. Appends coalesced
+    /// shadow-relative runs directly to `out_runs` (when carded). Returns
+    /// `Ok(true)` if the page was read and merged, `Ok(false)` if unreadable,
+    /// and `Err(())` if `left` ran out.
     ///
     /// # Safety
     /// The reference holds the copy's length, and nothing else writes these
     /// bytes of it during the call.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn merge_page_under_writes(
         &self,
         lo: usize,
         n: usize,
+        parts: u16,
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
-    ) -> Result<Option<Vec<(usize, usize)>>, ()> {
+        words_under: bool,
+        out_runs: &mut Vec<(usize, usize)>,
+        run_count: &mut u64,
+        byte_count: &mut u64,
+    ) -> Result<bool, ()> {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            static PAGE_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SUB_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
-            let title = &mut title[..n];
-            if !crate::host::read_into(lo as *const u8, title) {
-                return Ok(None);
-            }
-            MERGED[0].fetch_add(1, Ordering::Relaxed);
-            let at = lo - self.start as usize;
-            // SAFETY: the caller's.
-            let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
-            if self.card.is_some() {
-                // Whole words go up as pairs, all of them in one
-                // dispatch: only what is a copy of its own counts.
-                let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
-                let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
-                let copies = runs.iter().filter(own).count() as i64;
-                if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
-                    return Err(());
+        TITLE.with_borrow_mut(|title_buf| {
+            PAGE_RUNS.with_borrow_mut(|runs| {
+                title_buf.resize(PAGE, 0);
+                runs.clear();
+                let title = &mut title_buf[..n];
+                let at = lo - self.start as usize;
+                // SAFETY: the caller's.
+                let held_slice = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+                let carded = self.card.is_some();
+                if parts == u16::MAX {
+                    if !crate::host::read_into(lo as *const u8, title) {
+                        return Ok(false);
+                    }
+                    if carded && words_under {
+                        word_runs_into(lo, title, held_slice, runs);
+                    } else {
+                        runs.extend(changed_runs(title, held_slice));
+                    }
+                } else {
+                    const PART: usize = PAGE / 16;
+                    let page_base = (lo / PAGE) * PAGE;
+                    let hi = lo + n;
+                    let mut k = 0usize;
+                    while k < 16 {
+                        if parts >> k & 1 == 0 {
+                            k += 1;
+                            continue;
+                        }
+                        let k0 = k;
+                        while k < 16 && parts >> k & 1 != 0 {
+                            k += 1;
+                        }
+                        let sub_lo = (page_base + k0 * PART).max(lo);
+                        let sub_hi = (page_base + k * PART).min(hi);
+                        if sub_lo >= sub_hi {
+                            continue;
+                        }
+                        let rel = sub_lo - lo;
+                        let sub_n = sub_hi - sub_lo;
+                        let sub_title = &mut title[rel..rel + sub_n];
+                        if !crate::host::read_into(sub_lo as *const u8, sub_title) {
+                            return Ok(false);
+                        }
+                        let sub_held = &held_slice[rel..rel + sub_n];
+                        if carded && words_under {
+                            SUB_RUNS.with_borrow_mut(|sub| {
+                                word_runs_into(sub_lo, sub_title, sub_held, sub);
+                                for &(r, m) in sub.iter() {
+                                    let off = rel + r;
+                                    match runs.last_mut() {
+                                        Some(last) if last.0 + last.1 == off => last.1 += m,
+                                        _ => runs.push((off, m)),
+                                    }
+                                }
+                            });
+                        } else {
+                            for (r, m) in changed_runs(sub_title, sub_held) {
+                                let off = rel + r;
+                                match runs.last_mut() {
+                                    Some(last) if last.0 + last.1 == off => last.1 += m,
+                                    _ => runs.push((off, m)),
+                                }
+                            }
+                        }
+                    }
                 }
-                for &(r, m) in &runs {
-                    held[r..r + m].copy_from_slice(&title[r..r + m]);
+                if carded {
+                    // Whole words go up as pairs, all of them in one
+                    // dispatch: only what is a copy of its own counts.
+                    let own = |&&(r, m): &&(usize, usize)| !words_under || !crate::host::goes_as_words(at + r, m);
+                    let copies = runs.iter().filter(own).count() as i64;
+                    if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
+                        return Err(());
+                    }
+                    *run_count += runs.len() as u64;
+                    for &(r, m) in runs.iter() {
+                        held_slice[r..r + m].copy_from_slice(&title[r..r + m]);
+                        *byte_count += m as u64;
+                        let (lo_off, hi_off) = (at + r, at + r + m);
+                        match out_runs.last_mut() {
+                            Some(last) if last.1 == lo_off => last.1 = hi_off,
+                            _ => out_runs.push((lo_off, hi_off)),
+                        }
+                    }
+                    return Ok(true);
                 }
-                return Ok(Some(runs));
-            }
-            let runs = changed_runs(title, held);
-            for &(r, m) in &runs {
-                // SAFETY: inside the copy's mapping. The card may be
-                // writing the copy beside these bytes; they are
-                // written here and nothing around them.
-                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                held[r..r + m].copy_from_slice(&title[r..r + m]);
-            }
-            Ok(Some(runs))
+                *run_count += runs.len() as u64;
+                for &(r, m) in runs.iter() {
+                    // SAFETY: inside the copy's mapping. The card may be
+                    // writing the copy beside these bytes; they are
+                    // written here and nothing around them.
+                    unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                    held_slice[r..r + m].copy_from_slice(&title[r..r + m]);
+                    *byte_count += m as u64;
+                }
+                Ok(true)
+            })
         })
     }
 
@@ -1285,6 +1420,42 @@ impl Shadow {
         // (Under `card.dirty`'s lock: `card_dirty` clears `touched` under the
         // same lock, so a `false -> true` transition always enqueues into
         // `DIRTY_CARDED` without racing a concurrent take.)
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(weak) = card.self_weak.get()
+        {
+            DIRTY_CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+        }
+    }
+
+    /// Bulk-appends pre-coalesced, strictly ascending `(from, to)` slices into
+    /// `card.dirty` using slice copies (joining only slice boundaries).
+    pub(super) fn card_changed_runs_slices(&self, slices: &[&[(usize, usize)]]) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        if total == 0 {
+            return;
+        }
+        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        dirty.reserve(total);
+        for &slice in slices {
+            if slice.is_empty() {
+                continue;
+            }
+            let (first_from, first_to) = slice[0];
+            if let Some(last) = dirty.last_mut()
+                && first_from <= last.1
+                && first_to >= last.0
+            {
+                *last = (last.0.min(first_from), last.1.max(first_to));
+                if slice.len() > 1 {
+                    dirty.extend_from_slice(&slice[1..]);
+                }
+            } else {
+                dirty.extend_from_slice(slice);
+            }
+        }
         if !card.touched.swap(true, Ordering::AcqRel)
             && let Some(weak) = card.self_weak.get()
         {
